@@ -241,8 +241,15 @@ Warnings that were wrongly filed as missing content until 2026-09-09:
 - `DMusicObject` scan failures. The segments are in `mm2aud.ar`; the game
   does not create any DirectMusic object during the first 25 s of a run, so
   the in-race music path is still to be traced.
-- LOD warnings. The `.pkg` files carry all LODs; treat a LOD warning as a
-  loader or renderer question.
+- LOD warnings for main geometry. The `.pkg` files carry all LODs of the
+  primary parts (e.g. `BODY_H/M/L/VL`, `WHL*_H/M/L` inside
+  `geometry/vpbullet.pkg`); a `Missing medium and low LOD's` warning for
+  one of those is a loader or renderer question. The warning is authentic
+  for breakable banger parts, though: `HEADLIGHT*`, `HLIGHT`/`RLIGHT`/
+  `TLIGHT` glows, and `sp_*_BREAK*` sections ship `_H`-only in the
+  packages (verified by decompressing the members — `stored < len` entries
+  are raw DEFLATE streams), so the game prints the warning on a retail
+  install too.
 
 The current target can be fully regenerated from the cracked
 `game/Midtown2.exe`. A decrypted `MIDTOWN2.ICD` PE image with valid imports is

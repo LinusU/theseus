@@ -832,3 +832,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   is a single 4/4 declaration (bigair only) — DirectMusic content is
   complete for the shipped data; remaining backlog is live display
   capture (#4) or external LOD content (#7).
+- 2026-09-14 LOD warnings are authentic for banger parts: What: the
+  `Missing medium and low LOD's` warnings (`*_headlight*`, `sp_*_BREAK*`)
+  were filed as missing content, then questioned by the `.pkg` LOD note.
+  Repro: 55s headless race -> 44 warnings; the loader formats `%s_M`/`%s_L`
+  and probes the package's section table (0x4632b0). Decompressed
+  `geometry/vpbullet.pkg` from `mm2core.ar` (raw DEFLATE members):
+  `BODY_H/M/L/VL` and `WHL0-3_H/M/L` all present, but `HEADLIGHT0/1` are
+  `_H`-only (`HLIGHT_L`/`RLIGHT_L`/`TLIGHT_L` are separate glow parts);
+  `sp_tree1_s.pkg` has `BREAK01-05_H` only; `va_cab_l.pkg` the same. So
+  the shipped data has no banger M/L LODs — the warning is what retail
+  prints. Change: `doc/mm2.md` note split (main-geometry LODs vs
+  `_H`-only banger parts). Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: progressive in-race
+  texture corruption — recheck now that main-geometry LODs are known
+  present; dump bound textures on a corrupted frame.
