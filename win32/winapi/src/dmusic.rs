@@ -17,6 +17,7 @@ use std::{
 };
 
 use runtime::{ContFn, Context, Memory};
+use zerocopy::FromBytes;
 
 use crate::{
     ddraw::GUID,
@@ -170,6 +171,40 @@ const IID_IPersistStream: GUID = GUID::new(
     0x0000,
     0x0000,
     [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+const IID_IDirectMusicTrack: GUID = GUID::new(
+    0xf960_29a1,
+    0x4282,
+    0x11d2,
+    [0x87, 0x17, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+const IID_IDirectMusicTrack8: GUID = GUID::new(
+    0xf960_29a2,
+    0x4282,
+    0x11d2,
+    [0x87, 0x17, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+
+/// `GetTrack`'s wildcard: matches tracks of every class.
+const GUID_DirectMusicAllTypes: GUID = GUID::new(
+    0xd2ac_2899,
+    0xb39b,
+    0x11d1,
+    [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+/// `IsParamSupported`/`SetParam` param GUIDs the game uses to stream a band
+/// track's instruments into the performance before `PlaySegment`.
+const GUID_Download: GUID = GUID::new(
+    0xd2ac_28a7,
+    0xb39b,
+    0x11d1,
+    [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+const GUID_Unload: GUID = GUID::new(
+    0xd2ac_28a8,
+    0xb39b,
+    0x11d1,
+    [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
 );
 
 /// The GUID the single emulated port reports through `EnumPort` and
@@ -505,6 +540,22 @@ fn alloc_doc_to(ctx: &mut Context, ppv: u32, get_vtable: fn(&mut Context) -> u32
     S_OK
 }
 
+/// A track entry parsed out of a `DMSG` document's `LIST trkl`.
+struct DocTrack {
+    /// `trkh` `guidClassID` — the track's CLSID.
+    clsid: GUID,
+    /// `trkh` `dwGroupBits`.
+    group: u32,
+    /// `trkh` `dwPosition`.
+    #[allow(dead_code)]
+    position: u32,
+    /// Byte range of the track's `RIFF DMTK` chunk within `Doc::data`.
+    #[allow(dead_code)]
+    data_off: usize,
+    #[allow(dead_code)]
+    data_len: usize,
+}
+
 /// A loaded DirectMusic document: the raw RIFF chunk bytes `Load` consumed
 /// plus the segment header fields sibling interfaces report back.
 #[derive(Default)]
@@ -515,6 +566,8 @@ struct Doc {
     length: u32,
     /// `segh` `dwRepeats` for `DMSG` documents, else 0.
     repeats: u32,
+    /// Tracks parsed out of the `LIST trkl` list.
+    tracks: Vec<DocTrack>,
 }
 
 /// Documents keyed by the root object's interface address.
@@ -523,6 +576,16 @@ static DOCS: Mutex<BTreeMap<u32, Doc>> = Mutex::new(BTreeMap::new());
 fn docs() -> MutexGuard<'static, BTreeMap<u32, Doc>> {
     DOCS.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// `MAKE_DMHRESULTERROR` — FACILITY_DIRECTMUSIC (0x417) + DMUS_ERRBASE
+/// (0x1000) + the error code.
+const fn dmus_e(code: u32) -> u32 {
+    0x8417_1000 | code
+}
+/// `GetTrack` returns this when no track matches the query.
+const DMUS_E_NOT_FOUND: u32 = dmus_e(0x0161);
+/// `GetParam` on a track stub reports params it does not hold this way.
+const DMUS_E_GET_UNSUPPORTED: u32 = dmus_e(0x0124);
 
 /// `IStream::Read` — vtable index 3 (IUnknown x3, then ISequentialStream).
 const ISTREAM_READ: u32 = 0xC;
@@ -629,9 +692,49 @@ fn parse_doc(data: &[u8]) -> Doc {
             doc.repeats = u32::from_le_bytes(data[body..body + 4].try_into().unwrap());
             doc.length = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
         }
+        if &data[off..off + 4] == b"LIST" && &data[body..body + 4] == b"trkl" {
+            parse_track_list(&mut doc, data, body + 4, body + size);
+        }
         off = body.saturating_add(size).saturating_add(size & 1);
     }
     doc
+}
+
+/// Walk a `LIST trkl` body: each `RIFF DMTK` child is a track whose `trkh`
+/// chunk carries the class GUID and group/position fields.
+fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
+    let end = end.min(data.len());
+    while off + 12 <= end {
+        let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+        let body = off + 8;
+        if &data[off..off + 4] == b"RIFF" && &data[body..body + 4] == b"DMTK" {
+            // trkh = DMUS_IO_TRACK_HEADER: guidClassID, dwPosition,
+            // dwGroupBits, ckid, ccbType — 32 bytes.
+            let mut inner = body + 4;
+            let track_end = (body + size - 4).min(data.len());
+            while inner + 8 <= track_end {
+                let isz =
+                    u32::from_le_bytes(data[inner + 4..inner + 8].try_into().unwrap()) as usize;
+                let ibody = inner + 8;
+                if &data[inner..inner + 4] == b"trkh" && isz >= 32 && ibody + 32 <= data.len() {
+                    let clsid = GUID::read_from_bytes(&data[ibody..ibody + 16]).unwrap();
+                    let position =
+                        u32::from_le_bytes(data[ibody + 16..ibody + 20].try_into().unwrap());
+                    let group =
+                        u32::from_le_bytes(data[ibody + 20..ibody + 24].try_into().unwrap());
+                    doc.tracks.push(DocTrack {
+                        clsid,
+                        group,
+                        position,
+                        data_off: off,
+                        data_len: size + 8,
+                    });
+                }
+                inner = ibody.saturating_add(isz).saturating_add(isz & 1);
+            }
+        }
+        off = body.saturating_add(size).saturating_add(size & 1);
+    }
 }
 
 /// Allocate a bare object on `get_vtable` and write it to `ppv`, refcounted —
@@ -1661,7 +1764,73 @@ pub mod segment {
     stub!(SetRepeats_stub, 2);
     stub_out!(GetDefaultResolution_stub, 2, 1, S_OK, u32);
     stub!(SetDefaultResolution_stub, 2);
-    stub_out!(GetTrack_stub, 5, 4, S_FALSE, u32);
+
+    /// GetTrack(this, rguidType, dwGroupBits, dwIndex, ppTrack): enumerate
+    /// the loaded segment's tracks, filtered by class GUID and group bits,
+    /// returning the `dwIndex`-th match.
+    #[allow(non_snake_case)]
+    pub fn GetTrack_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let rguid = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let group_bits = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let index = ctx.memory.read::<u32>(esp.wrapping_add(16));
+        let ppv = ctx.memory.read::<u32>(esp.wrapping_add(20));
+        let mut ret = S_OK;
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            ret = E_POINTER;
+        } else {
+            let doc = doc_of(ctx, this);
+            let want = read_guid(ctx, rguid);
+            let found = {
+                let docs = docs();
+                docs.get(&doc).and_then(|d| {
+                    let mut seen = 0u32;
+                    d.tracks.iter().enumerate().find_map(|(i, t)| {
+                        let class_ok =
+                            want.is_none_or(|w| w == t.clsid || w == GUID_DirectMusicAllTypes);
+                        if class_ok && t.group & group_bits != 0 {
+                            let hit = seen == index;
+                            seen += 1;
+                            hit.then_some(i)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            match found {
+                Some(i) => match super::track::create(ctx, doc, i as u32) {
+                    Some(track) => {
+                        if crate::Ptr::<u32>::new(ppv)
+                            .write(&mut ctx.memory, track)
+                            .is_none()
+                        {
+                            ret = E_POINTER;
+                        }
+                    }
+                    None => ret = E_OUTOFMEMORY,
+                },
+                None => {
+                    let _ = crate::Ptr::<u32>::new(ppv).write(&mut ctx.memory, 0);
+                    ret = DMUS_E_NOT_FOUND;
+                }
+            }
+        }
+        let out_track = if crate::ddraw::guest_range(ctx, ppv, 4) {
+            ctx.memory.read::<u32>(ppv)
+        } else {
+            0
+        };
+        log::debug!(
+            "dmusic GetTrack idx={index} this={this:#x} -> {out_track:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(6 * 4);
+        ctx.indirect(return_addr)
+    }
+
     stub_out!(GetTrackGroup_stub, 3, 2, S_OK, u32);
     stub!(InsertTrack_stub, 3);
     stub!(RemoveTrack_stub, 2);
@@ -1853,6 +2022,107 @@ pub mod segment {
     /// `QueryInterface`.
     pub fn create_direct(ctx: &mut Context, ppv: u32) -> u32 {
         super::alloc_doc_to(ctx, ppv, get_vtable, 0)
+    }
+}
+
+pub mod track {
+    use super::*;
+
+    query_interface!(
+        QueryInterface_stub,
+        &[IID_IDirectMusicTrack, IID_IDirectMusicTrack8]
+    );
+
+    // Init(this, pSegment, pSegmentState, pDescriptor): accept the init.
+    stub!(Init_stub, 4);
+    // InitPlay(this, pSegmentState, pPerformance, ppStateData, dwVirtualTrackID, dwFlags).
+    stub!(InitPlay_stub, 6);
+    // EndPlay(this, pStateData).
+    stub!(EndPlay_stub, 2);
+    // Play(this, pStateData, mtStart, mtEnd, mtOffset, dwFlags, pPerformance,
+    // pSegmentState, dwVirtualID) — no synthesis path yet.
+    stub!(Play_stub, 9);
+
+    /// GetParam(this, rguidType, mtTime, pmtNext, pParam): zero `pmtNext`
+    /// when supplied and report the param as unsupported.
+    #[allow(non_snake_case)]
+    pub fn GetParam_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let pmt_next = ctx.memory.read::<u32>(esp.wrapping_add(4 * 4));
+        if pmt_next != 0 {
+            let _ = crate::Ptr::<u32>::new(pmt_next).write(&mut ctx.memory, 0);
+        }
+        ctx.cpu.regs.eax = DMUS_E_GET_UNSUPPORTED;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(6 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    // SetParam(this, rguidType, dwGroupBits, pParam): the params the game
+    // streams (`GUID_Download`/`GUID_Unload` with the performance object)
+    // are accepted; there is nothing to stream into yet.
+    stub!(SetParam_stub, 4);
+
+    /// IsParamSupported(this, rguidType): `GUID_Download`/`GUID_Unload` are
+    /// the ones the game asks band tracks about.
+    #[allow(non_snake_case)]
+    pub fn IsParamSupported_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let rguid = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let ret = match read_guid(ctx, rguid) {
+            Some(g) if g == GUID_Download || g == GUID_Unload => S_OK,
+            Some(_) => S_FALSE,
+            None => E_POINTER,
+        };
+        log::debug!("dmusic track IsParamSupported (ret={return_addr:#x}) = {ret:#x}");
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    stub!(AddNotificationType_stub, 2);
+    stub!(RemoveNotificationType_stub, 2);
+
+    // Clone(this, mtStart, mtEnd, ppTrack): no real sub-range yet.
+    stub_out!(Clone_stub, 4, 3, S_OK, u32);
+
+    vtable!(
+        TRACK_VTABLE,
+        get_vtable,
+        0xfafc_6000,
+        [
+            QueryInterface_stub,
+            AddRef_stub,
+            Release_stub,
+            Init_stub,
+            InitPlay_stub,
+            EndPlay_stub,
+            Play_stub,
+            GetParam_stub,
+            SetParam_stub,
+            IsParamSupported_stub,
+            AddNotificationType_stub,
+            RemoveNotificationType_stub,
+            Clone_stub,
+        ]
+    );
+
+    /// Allocate a track object `{vtable, doc, track_index}` for `GetTrack`.
+    pub fn create(ctx: &mut Context, doc: u32, track_index: u32) -> Option<u32> {
+        let vtable = get_vtable(ctx);
+        if vtable == 0 {
+            return None;
+        }
+        let kernel32 = kernel32::lock();
+        let addr = kernel32.process_heap.try_alloc(&mut ctx.memory, 12)?;
+        drop(kernel32);
+        ctx.memory.write(addr, vtable);
+        ctx.memory.write::<u32>(addr + 4, doc);
+        ctx.memory.write::<u32>(addr + 8, track_index);
+        log::debug!("dmusic track::create {addr:#x} vt={vtable:#x} doc={doc:#x} idx={track_index}");
+        register_object(addr);
+        Some(addr)
     }
 }
 
@@ -2119,6 +2389,7 @@ pub mod dmusic_obj {
             ret = E_POINTER;
         } else if let Some(iid) = read_guid(ctx, riid) {
             let class = crate::Ptr::<GUID>::new(this.wrapping_add(CLASS_OFF)).read(&ctx.memory);
+            log::debug!("dmusic obj QI this={this:#x} iid={iid:?} class={class:?}");
             if iid_matches(&iid, &[IID_IDirectMusicObject]) {
                 if crate::Ptr::<u32>::new(ppv)
                     .write(&mut ctx.memory, this)
@@ -2429,6 +2700,7 @@ fn is_track_class(clsid: GUID) -> bool {
 mod tests {
     use super::*;
     use runtime::{BlockCache, CPU, Context, Memory};
+    use zerocopy::IntoBytes;
 
     fn context() -> Context {
         Context {
@@ -2692,6 +2964,98 @@ mod tests {
         let seg = ctx.memory.read::<u32>(PPV);
         call_raw(&mut ctx, segment::GetLength_stub, &[seg, OUT]);
         assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+    }
+
+    #[test]
+    fn get_track_enumerates_loaded_tracks() {
+        // A DMSG doc's trkl LIST feeds GetTrack: class filter + group mask +
+        // index; out-of-range answers DMUS_E_NOT_FOUND and zeroes the out ptr.
+        let mut ctx = context();
+        test_heap();
+        const PPV: u32 = 0x3000;
+        const RIID: u32 = 0x3800;
+        const GSEL: u32 = 0x3900; // rguidType
+        const GDL: u32 = 0x3910; // GUID_Download
+        const OUT: u32 = 0x3920;
+
+        const CLSID_BAND_TRACK: GUID = GUID::new(
+            0xd2ac_2894,
+            0xb39b,
+            0x11d1,
+            [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+        );
+        const CLSID_TEMPO_TRACK: GUID = GUID::new(
+            0xd2ac_2885,
+            0xb39b,
+            0x11d1,
+            [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+        );
+
+        // LIST trkl { RIFF DMTK {trkh} ; RIFF DMTK {trkh} }
+        let mut trkl = b"trkl".to_vec();
+        for (clsid, group) in [
+            (CLSID_BAND_TRACK, 1u32),
+            (CLSID_TEMPO_TRACK, 0xffff_ffffu32),
+        ] {
+            let mut t = b"DMTK".to_vec();
+            t.extend_from_slice(b"trkh\x20\x00\x00\x00");
+            t.extend_from_slice(clsid.as_bytes());
+            t.extend_from_slice(&0u32.to_le_bytes()); // dwPosition
+            t.extend_from_slice(&group.to_le_bytes()); // dwGroupBits
+            t.extend_from_slice(&[0; 8]); // ckid + ccbType
+            let mut chunk = b"RIFF    ".to_vec();
+            chunk.extend_from_slice(&t);
+            let n = chunk.len() as u32 - 8;
+            chunk[4..8].copy_from_slice(&n.to_le_bytes());
+            trkl.extend_from_slice(&chunk);
+        }
+        let mut body = b"DMSG".to_vec();
+        body.extend_from_slice(b"LIST    ");
+        let n = trkl.len() as u32;
+        let at = body.len() - 4;
+        body[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&trkl);
+        let mut data = b"RIFF    ".to_vec();
+        data.extend_from_slice(&body);
+        let n = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&n.to_le_bytes());
+
+        write_guid(&mut ctx, RIID, &IID_IPersistStream);
+        assert_eq!(persist_stream::create(&mut ctx, RIID, PPV), S_OK);
+        let ps = ctx.memory.read::<u32>(PPV);
+        let doc = doc_of(&ctx, ps);
+        docs().insert(doc, parse_doc(&data));
+
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicSegment);
+        assert_eq!(persist_stream::create_for(&mut ctx, RIID, PPV, doc), S_OK);
+        let seg = ctx.memory.read::<u32>(PPV);
+
+        // Band-track query: index 0 exists, index 1 does not.
+        write_guid(&mut ctx, GSEL, &CLSID_BAND_TRACK);
+        call_raw(
+            &mut ctx,
+            segment::GetTrack_stub,
+            &[seg, GSEL, 0xffff_ffff, 0, OUT],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        let track = ctx.memory.read::<u32>(OUT);
+        assert_ne!(track, 0);
+        call_raw(
+            &mut ctx,
+            segment::GetTrack_stub,
+            &[seg, GSEL, 0xffff_ffff, 1, OUT],
+        );
+        assert_eq!(ctx.cpu.regs.eax, DMUS_E_NOT_FOUND);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+
+        // The band track supports the download param.
+        write_guid(&mut ctx, GDL, &GUID_Download);
+        call_raw(&mut ctx, track::IsParamSupported_stub, &[track, GDL]);
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        // An unrecognized param is not supported.
+        write_guid(&mut ctx, GDL, &CLSID_TEMPO_TRACK);
+        call_raw(&mut ctx, track::IsParamSupported_stub, &[track, GDL]);
+        assert_eq!(ctx.cpu.regs.eax, S_FALSE);
     }
 
     #[test]

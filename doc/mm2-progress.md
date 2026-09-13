@@ -583,3 +583,26 @@ Suspects worth a look when the backlog is otherwise blocked:
   still returns S_FALSE — the game iterates segment tracks and calls track
   methods; implementing IDirectMusicTrack objects over the parsed `trkl`
   data is the next step toward audible music.
+- 2026-09-13 GetTrack returns real band tracks: What:
+  `SegmentWrapper::LoadSegmentBands` iterates `seg->GetTrack(BandTrack,-1,
+  i,&t)` then `t->IsParamSupported(GUID_Download)` and `t->SetParam(
+  Download,0,perf)`; with GetTrack=S_FALSE the loop skipped and the band
+  never downloaded. `LoadBand` then does `loader->GetObject(IID_Band)` +
+  `band->Download(perf)` — which landed on the wrong stub because
+  BAND_VTABLE and TRACK_VTABLE both used base 0xfafc_b000, so
+  `indirect(0xfafc_b004)` resolved to `track::InitPlay` and its wider stack
+  cleanup corrupted esi -> OOB read at part_64.rs:17638. Repro: race smoke
+  `track InitPlay this=0x11d6c48 vt=0x11d6c78` + out-of-bounds read.
+  Change: `parse_doc` now walks `LIST trkl` -> `RIFF DMTK` -> `trkh` into
+  `Doc::tracks`; `segment::GetTrack` filters by class GUID + group bits and
+  returns `{vt,doc,idx}` track objects with an IDirectMusicTrack vtable
+  (IsParamSupported answers S_OK for GUID_Download/GUID_Unload, GetParam ->
+  DMUS_E_GET_UNSUPPORTED); TRACK_VTABLE moved to 0xfafc_6000; also fixed
+  stack-pop counts on track GetParam/IsParamSupported. New test
+  `get_track_enumerates_loaded_tracks`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 95s headless race: 7
+  segments enumerate their band track, SetParam(Download) accepted,
+  `band->Download` hits the right stub, `PlaySegment` reached, no OOB, no
+  `missing.txt`. Next: audible music still needs a synth path — the seqt
+  track's MIDI data and DLS instrument downloads (port DownloadInstrument /
+  IDirectMusicDownloadedInstrument) are the next gap.
