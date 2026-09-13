@@ -2402,7 +2402,7 @@ pub mod dmusic_obj {
             } else if iid == IID_IPersistStream || iid == IID_IPersist {
                 ret = super::persist_stream::create_for(ctx, riid, ppv, this);
             } else if class == Some(CLSID_DirectMusicBand) && iid == IID_IDirectMusicBand {
-                ret = super::band::create(ctx, riid, ppv);
+                ret = super::band::create_for(ctx, riid, ppv, this);
             } else if class == Some(CLSID_DirectMusicStyle) && iid == IID_IDirectMusicStyle {
                 ret = super::style::create(ctx, riid, ppv);
             } else if class == Some(CLSID_DirectMusicChordMap) && iid == IID_IDirectMusicChordMap {
@@ -2502,7 +2502,64 @@ pub mod band {
         ctx.indirect(return_addr)
     }
 
-    stub!(Download_stub, 2);
+    /// Count the `LIST lbin` instrument entries under `LIST lbil` in a
+    /// `RIFF DMBD` band document.
+    pub(crate) fn dmbd_instrument_count(data: &[u8]) -> usize {
+        if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"DMBD" {
+            return 0;
+        }
+        let riff_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let top_end = (8 + riff_size).min(data.len());
+        let mut off = 12usize;
+        while off + 8 <= top_end {
+            let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            let body = off + 8;
+            if &data[off..off + 4] == b"LIST"
+                && body + 4 <= data.len()
+                && &data[body..body + 4] == b"lbil"
+            {
+                let lbil_end = (body + 4 + size.saturating_sub(4)).min(data.len());
+                let mut inner = body + 4;
+                let mut count = 0;
+                while inner + 8 <= lbil_end {
+                    let isz =
+                        u32::from_le_bytes(data[inner + 4..inner + 8].try_into().unwrap()) as usize;
+                    if &data[inner..inner + 4] == b"LIST"
+                        && inner + 12 <= data.len()
+                        && &data[inner + 8..inner + 12] == b"lbin"
+                    {
+                        count += 1;
+                    }
+                    inner += 8 + ((isz + 1) & !1);
+                }
+                return count;
+            }
+            off = body + ((size + 1) & !1);
+        }
+        0
+    }
+
+    /// Download(this, pPerformance): walk the loaded band document's
+    /// instrument list. Actual instrument synthesis is not emulated yet;
+    /// reporting the count keeps the band's load meaningful for callers
+    /// and tests.
+    #[allow(non_snake_case)]
+    pub fn Download_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let instruments = docs()
+            .get(&doc_of(ctx, this))
+            .map(|d| dmbd_instrument_count(&d.data))
+            .unwrap_or(0);
+        log::debug!(
+            "dmusic band Download this={this:#x} instruments={instruments} (ret={return_addr:#x})"
+        );
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
     stub!(Unload_stub, 2);
 
     vtable!(
@@ -2520,13 +2577,34 @@ pub mod band {
     );
 
     pub fn create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
-        super::create(ctx, riid, ppv, &[IID_IDirectMusicBand], get_vtable)
+        create_for(ctx, riid, ppv, 0)
+    }
+
+    /// `create` for a sibling interface on an existing object: the new band
+    /// shares `doc`'s loaded `.bnd` data like `persist_stream::create_for`.
+    pub fn create_for(ctx: &mut Context, riid: u32, ppv: u32, doc: u32) -> u32 {
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            return E_POINTER;
+        }
+        let ppv_out = crate::Ptr::<u32>::new(ppv);
+        match read_guid(ctx, riid) {
+            Some(iid) if iid_matches(&iid, &[IID_IDirectMusicBand]) => {
+                super::alloc_doc_to(ctx, ppv, get_vtable, doc)
+            }
+            _ => {
+                if ppv_out.write(&mut ctx.memory, 0).is_none() {
+                    E_POINTER
+                } else {
+                    E_NOINTERFACE
+                }
+            }
+        }
     }
 
     /// Allocate a band for a caller that produces one directly (a style's
     /// `GetBand`) rather than through `QueryInterface`.
     pub fn create_direct(ctx: &mut Context, ppv: u32) -> u32 {
-        super::alloc_to(ctx, ppv, get_vtable)
+        super::alloc_doc_to(ctx, ppv, get_vtable, 0)
     }
 }
 
@@ -2861,6 +2939,65 @@ mod tests {
                 assert_eq!(ctx.cpu.regs.eax, E_NOINTERFACE);
             }
         }
+    }
+
+    #[test]
+    fn band_download_sees_its_loaded_instrument_list() {
+        // A band created through dmusic_obj::QueryInterface shares the
+        // loaded .bnd document, so Download can walk `LIST lbil`'s
+        // `LIST lbin` instrument entries.
+        let mut ctx = context();
+        test_heap();
+
+        // RIFF DMBD { LIST lbil { LIST lbin ; LIST lbin } }
+        let mut lbin = b"lbin".to_vec();
+        lbin.extend_from_slice(b"bins\x28\x00\x00\x00");
+        lbin.extend_from_slice(&[0; 40]);
+        let mut lbil = b"lbil".to_vec();
+        for _ in 0..2 {
+            let mut entry = b"LIST    ".to_vec();
+            entry.extend_from_slice(&lbin);
+            let n = entry.len() as u32 - 8;
+            entry[4..8].copy_from_slice(&n.to_le_bytes());
+            lbil.extend_from_slice(&entry);
+        }
+        let mut body = b"DMBD".to_vec();
+        body.extend_from_slice(b"LIST    ");
+        let n = lbil.len() as u32;
+        let at = body.len() - 4;
+        body[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&lbil);
+        let mut data = b"RIFF    ".to_vec();
+        data.extend_from_slice(&body);
+        let n = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&n.to_le_bytes());
+
+        assert_eq!(band::dmbd_instrument_count(&data), 2);
+
+        const PPV: u32 = 0x3000;
+        const RIID: u32 = 0x3800;
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicObject);
+        assert_eq!(
+            create_object(&mut ctx, RIID, PPV, CLSID_DirectMusicBand),
+            Some(S_OK)
+        );
+        let obj = ctx.memory.read::<u32>(PPV);
+        docs().insert(obj, parse_doc(&data));
+
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicBand);
+        call_raw(
+            &mut ctx,
+            dmusic_obj::QueryInterface_stub,
+            &[obj, RIID, PPV + 4],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        let band = ctx.memory.read::<u32>(PPV + 4);
+        assert_ne!(band, 0);
+        // The band's +4 doc key resolves to the loaded .bnd document.
+        assert_eq!(doc_of(&ctx, band), obj);
+
+        call_raw(&mut ctx, band::Download_stub, &[band, 0x4400]);
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
     }
 
     #[test]

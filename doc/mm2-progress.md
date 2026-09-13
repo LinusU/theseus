@@ -606,3 +606,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `missing.txt`. Next: audible music still needs a synth path — the seqt
   track's MIDI data and DLS instrument downloads (port DownloadInstrument /
   IDirectMusicDownloadedInstrument) are the next gap.
+- 2026-09-13 bands share their loaded .bnd document: What: band objects
+  created through `dmusic_obj::QueryInterface(IID_IDirectMusicBand)` were
+  bare `{vt,refs}` objects with no link to the `.bnd` bytes `Load` stored,
+  so `Download` discarded the document. Change: `band::create_for` builds a
+  doc-linked `{vt,doc}` object via `alloc_doc_to`; `dmusic_obj`'s QI passes
+  `this` as the doc key; `band::Download` parses `RIFF DMBD` -> `LIST lbil`
+  and reports the `LIST lbin` instrument count. New test
+  `band_download_sees_its_loaded_instrument_list`. Check: `check.sh: OK (fmt
+  1 files, clippy+test winapi, build mm2, whitespace)`; 95s headless race:
+  `band Download this=0x11d6ca8 instruments=2`, `PlaySegment` reached,
+  `IsPlaying` polled, no OOB/errors. Next: `band->Download` should walk each
+  `lbin`'s `LIST DMRF` reference to its `.dls` collection and call
+  `port->DownloadInstrument`; the seqt `tetr` chunk holds the note stream a
+  synth would consume.
