@@ -720,10 +720,14 @@ struct StyNote {
     duration: i32,
     /// `nTimeOffset` — grid offset applied at play time.
     time_offset: i16,
-    /// `wMusicValue` — scale position (octave in the high byte).
+    /// `wMusicValue` — in chord modes a packed `octave:chord pos:scale
+    /// pos:accidental` nibble tuple; in fixed modes a raw MIDI note.
     music_value: u16,
     /// `bVelocity`.
     velocity: u8,
+    /// `bPlayModeFlags` — `DMUS_PLAYMODE_*` override; `NONE` means the
+    /// part's mode applies.
+    playmode: u8,
 }
 
 /// A `LIST part` of a `RIFF DMST` document: `prth` id + `note` list.
@@ -736,6 +740,8 @@ struct StyPart {
     beats: u8,
     /// `prth` timesig `wGridsPerBeat` — the note grid unit.
     grids_per_beat: u16,
+    /// `prth` `bPlayModeFlags` — the part's `DMUS_PLAYMODE_*` mode.
+    playmode: u8,
     /// `note` records.
     notes: Vec<StyNote>,
 }
@@ -746,6 +752,8 @@ struct StyPartRef {
     part_id: GUID,
     /// `dwPChannel` (DX8 field) or `wLogicalPartID` for DX7-era refs.
     pchannel: u32,
+    /// `bSubChordLevel` — which chord-track subchords this part hears.
+    level: u8,
 }
 
 /// A `LIST pttn` of a style: name, length, and the parts it schedules.
@@ -765,6 +773,156 @@ struct StyPattern {
     motif: bool,
     /// `pref`/`prfc` part references.
     parts: Vec<StyPartRef>,
+}
+
+/// A `crdb` subchord (`DMUS_IO_SUBCHORD`): the interval masks and roots a
+/// `wMusicValue` resolves against.
+#[derive(Clone)]
+struct SegSubChord {
+    /// `dwChordPattern` — set bits are chord-tone semitones above the root.
+    chord_pat: u32,
+    /// `dwScalePattern` — set bits are scale tones above the scale root.
+    scale_pat: u32,
+    /// `dwLevels` — bitmask of subchord levels this subchord serves.
+    levels: u32,
+    /// `bChordRoot`.
+    chord_root: u8,
+    /// `bScaleRoot`.
+    scale_root: u8,
+}
+
+/// One `crdb` chord record: in force from `time` until the next chord.
+struct SegChord {
+    /// `mtTime` in music ticks (768 per beat).
+    time: i32,
+    /// `wszName` — diagnostic only.
+    #[allow(dead_code)]
+    name: String,
+    /// `SubChordList` — parts pick subchords by level bit.
+    subs: Vec<SegSubChord>,
+}
+
+/// `DMUS_PLAYMODE_*` bits carried by part headers and note records.
+const PM_KEY_ROOT: u8 = 1;
+const PM_CHORD_ROOT: u8 = 2;
+const PM_SCALE_INT: u8 = 4;
+const PM_CHORD_INT: u8 = 8;
+/// `DMUS_PLAYMODE_NONE` — the note inherits its part's mode.
+const PM_NONE: u8 = 16;
+
+/// The performance default when a segment carries no chord track: a C
+/// major triad in a C major scale.
+const DEFAULT_SUBCHORD: SegSubChord = SegSubChord {
+    chord_pat: 0x91,
+    scale_pat: 0x00ab_5ab5,
+    levels: u32::MAX,
+    chord_root: 0,
+    scale_root: 0,
+};
+
+/// Semitone offsets of the set bits of a 24-bit chord/scale pattern.
+fn pattern_tones(pat: u32) -> ([i32; 24], usize) {
+    let mut tones = [0i32; 24];
+    let mut n = 0;
+    for bit in 0..24 {
+        if pat >> bit & 1 == 1 {
+            tones[n] = bit;
+            n += 1;
+        }
+    }
+    (tones, n)
+}
+
+/// The `degree`-th tone of the two-octave `scale` pattern (set-bit
+/// positions), extended by whole octaves past the pattern's span.
+fn scale_tone(scale: u32, degree: i32) -> i32 {
+    let (tones, n) = pattern_tones(scale);
+    if n == 0 {
+        return degree.max(0);
+    }
+    if degree >= 0 && (degree as usize) < n {
+        return tones[degree as usize];
+    }
+    let per_oct = tones[..n].iter().take_while(|&&t| t < 12).count().max(1) as i32;
+    12 * degree.div_euclid(per_oct) + tones[degree.rem_euclid(per_oct) as usize]
+}
+
+/// Resolve a `wMusicValue` into a MIDI pitch under `mode` against `sub` —
+/// the DirectMusic music-value transposition. In chord modes the value
+/// packs four nibbles `[octave][chord pos][scale pos][accidental]`; the
+/// chord position names a chord tone and the scale position walks scale
+/// steps up from that tone's scale degree (past the chord's top tone,
+/// scale-interval modes fold the position into degrees directly — chord
+/// tones sit on every other degree in a tertian chord). In fixed modes
+/// the value is a raw MIDI note transposed by the chosen root. `None`
+/// when the note sits above the chord in a chord-only mode — DirectMusic
+/// drops such notes.
+fn music_value_pitch(mv: u16, mode: u8, sub: &SegSubChord) -> Option<i32> {
+    if mode & (PM_SCALE_INT | PM_CHORD_INT) == 0 {
+        let base = if mode & PM_CHORD_ROOT != 0 {
+            sub.chord_root as i32
+        } else if mode & PM_KEY_ROOT != 0 {
+            sub.scale_root as i32
+        } else {
+            0
+        };
+        return Some(base + mv as i32);
+    }
+    // Octave is the note's octave number; 0xe/0xf encode -2/-1.
+    let oct = (mv >> 12) as i32;
+    let oct = if oct > 13 { oct - 16 } else { oct };
+    let cp = ((mv >> 8) & 0xf) as i32;
+    let sp = ((mv >> 4) & 0xf) as i32;
+    let acc = (mv & 0xf) as i32;
+    let acc = if acc > 7 { acc - 16 } else { acc };
+    let (chord, nchord) = pattern_tones(sub.chord_pat);
+    let (scale, nscale) = pattern_tones(sub.scale_pat);
+    if nscale == 0 {
+        return None;
+    }
+    let degree = if mode & PM_CHORD_INT != 0 && (cp as usize) < nchord {
+        // The chord tone's own scale degree, then `sp` scale steps up.
+        let tone = sub.chord_root as i32 - sub.scale_root as i32 + chord[cp as usize];
+        scale[..nscale]
+            .iter()
+            .position(|&s| s == tone)
+            .unwrap_or_else(|| scale[..nscale].partition_point(|&s| s < tone)) as i32
+            + sp
+    } else if mode & PM_SCALE_INT != 0 {
+        2 * cp + sp
+    } else {
+        return None;
+    };
+    Some(12 * oct + sub.scale_root as i32 + scale_tone(sub.scale_pat, degree) + acc)
+}
+
+/// The subchord a part at `level` hears at `tick`: the chord active then,
+/// merged over the subchords serving that level. Segments without a
+/// chord track resolve against `DEFAULT_SUBCHORD`.
+fn active_subchord(chords: &[SegChord], tick: i32, level: u8) -> SegSubChord {
+    let bit = 1u32 << level.min(31);
+    let chord = chords
+        .iter()
+        .rev()
+        .find(|c| c.time <= tick)
+        .or_else(|| chords.first());
+    let mut merged: Option<SegSubChord> = None;
+    for s in chord.map(|c| c.subs.as_slice()).unwrap_or(&[]) {
+        if s.levels & bit == 0 {
+            continue;
+        }
+        merged = Some(match merged {
+            None => s.clone(),
+            Some(mut m) => {
+                m.chord_pat |= s.chord_pat;
+                m.scale_pat |= s.scale_pat;
+                m
+            }
+        });
+    }
+    merged
+        .or_else(|| chord.and_then(|c| c.subs.first().cloned()))
+        .unwrap_or_else(|| DEFAULT_SUBCHORD.clone())
 }
 
 /// A loaded DirectMusic document: the raw RIFF chunk bytes `Load` consumed
@@ -789,6 +947,9 @@ struct Doc {
     parts: Vec<StyPart>,
     /// Patterns parsed out of a `RIFF DMST` document's `LIST pttn` lists.
     patterns: Vec<StyPattern>,
+    /// Chords parsed out of a chord track's `LIST cord` (`crdb` records),
+    /// ordered by `mtTime`.
+    chords: Vec<SegChord>,
 }
 
 /// Documents keyed by the root object's interface address.
@@ -967,6 +1128,7 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
         measures: 0,
         beats: 4,
         grids_per_beat: 2,
+        playmode: 0,
         notes: Vec::new(),
     };
     for (off, size) in each_chunk(data, start, end) {
@@ -979,6 +1141,7 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
                 part.id = guid_bytes(data, body + 132);
                 part.measures =
                     u16::from_le_bytes(data[body + 148..body + 150].try_into().unwrap());
+                part.playmode = data[body + 150];
             }
             b"note" if size >= 4 => {
                 let rec = u32::from_le_bytes(data[body..body + 4].try_into().unwrap()) as usize;
@@ -999,6 +1162,7 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
                             time_offset: i16::from_le_bytes(b[12..14].try_into().unwrap()),
                             music_value: u16::from_le_bytes(b[14..16].try_into().unwrap()),
                             velocity: b[16],
+                            playmode: b[21],
                         })
                     })
                     .collect();
@@ -1048,6 +1212,7 @@ fn parse_pttn(data: &[u8], start: usize, end: usize) -> StyPattern {
                         pat.parts.push(StyPartRef {
                             part_id: guid_bytes(data, pbody),
                             pchannel,
+                            level: if psize >= 0x14 { data[pbody + 19] } else { 0 },
                         });
                     }
                 }
@@ -1328,6 +1493,7 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
                         u32::from_le_bytes(data[ibody + 16..ibody + 20].try_into().unwrap());
                     let group =
                         u32::from_le_bytes(data[ibody + 20..ibody + 24].try_into().unwrap());
+                    parse_chord_track(doc, data, body + 4, track_end);
                     let style_file = style_track_file(data, ibody + isz, track_end);
                     doc.tracks.push(DocTrack {
                         clsid,
@@ -1343,6 +1509,55 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
         }
         off = body.saturating_add(size).saturating_add(size & 1);
     }
+}
+
+/// A chord track's `LIST cord` inside a `DMTK`: `crdh` (the track scale)
+/// then `crdb` records — a `DMUS_IO_CHORD` header (40 bytes: UTF-16 name,
+/// `mtTime`, measure/beat) followed by a counted `DMUS_IO_SUBCHORD` array.
+fn parse_chord_track(doc: &mut Doc, data: &[u8], start: usize, end: usize) {
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        if &data[off..off + 4] != b"LIST" || &data[body..body + 4] != b"cord" {
+            continue;
+        }
+        for (coff, csize) in each_chunk(data, body + 4, body + size as usize) {
+            if &data[coff..coff + 4] != b"crdb" {
+                continue;
+            }
+            let cb = coff + 8;
+            let ce = (cb + csize as usize).min(data.len());
+            if cb + 8 > ce {
+                continue;
+            }
+            let cb_chord = u32::from_le_bytes(data[cb..cb + 4].try_into().unwrap()) as usize;
+            if cb_chord < 40 || cb + 4 + cb_chord + 8 > ce {
+                continue;
+            }
+            let name = utf16_str(&data[cb + 4..cb + 36]);
+            let time = i32::from_le_bytes(data[cb + 36..cb + 40].try_into().unwrap());
+            let mut p = cb + 4 + cb_chord;
+            let nsub = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+            let cbs = u32::from_le_bytes(data[p + 4..p + 8].try_into().unwrap()) as usize;
+            p += 8;
+            let mut subs = Vec::new();
+            for _ in 0..nsub.min(8) {
+                if cbs < 20 || p + cbs > ce {
+                    break;
+                }
+                let s = &data[p..p + cbs];
+                subs.push(SegSubChord {
+                    chord_pat: u32::from_le_bytes(s[0..4].try_into().unwrap()),
+                    scale_pat: u32::from_le_bytes(s[4..8].try_into().unwrap()),
+                    levels: u32::from_le_bytes(s[12..16].try_into().unwrap()),
+                    chord_root: s[16],
+                    scale_root: s[17],
+                });
+                p += cbs;
+            }
+            doc.chords.push(SegChord { time, name, subs });
+        }
+    }
+    doc.chords.sort_by_key(|c| c.time);
 }
 
 /// A style track's `.sty` file: inside the `DMTK`, the `LIST sttr` holds
@@ -2078,7 +2293,7 @@ struct Event {
     frame: u64,
     /// Frame duration.
     dur: u64,
-    /// `music_value >> 8` — the MIDI-ish pitch key the DLS region selects on.
+    /// The resolved MIDI pitch the DLS region selects on.
     pitch: u8,
     /// Velocity.
     vel: u8,
@@ -2228,12 +2443,14 @@ fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
 }
 
 /// Build the synth state for a segment playing `sty`'s best pattern at
-/// `tempo` bpm on `port`.
+/// `tempo` bpm on `port`. `chords` is the segment's chord track (empty
+/// when it has none — notes then resolve against the default chord).
 fn build_playing(
     seg: u32,
     port: u32,
     tempo: f64,
     sty: &Doc,
+    chords: &[SegChord],
     motif: Option<u32>,
     repeats: u32,
 ) -> Option<Playing> {
@@ -2261,13 +2478,36 @@ fn build_playing(
         };
         let gpb = part.grids_per_beat.max(1) as f64;
         for n in &part.notes {
-            let grid = (n.grid_start + n.time_offset as i32).max(0) as f64;
+            let grid = (n.grid_start + n.time_offset as i32).max(0);
+            // The note's play mode overrides the part's unless it is 0
+            // (fixed) or NONE (inherit).
+            let mode = if n.playmode == 0 || n.playmode == PM_NONE {
+                part.playmode
+            } else {
+                n.playmode
+            };
+            let tick = grid as i64 * 768 / part.grids_per_beat.max(1) as i64;
+            let sub = active_subchord(chords, tick as i32, pref.level);
+            let Some(pitch) = music_value_pitch(n.music_value, mode, &sub) else {
+                continue;
+            };
+            // DirectMusic folds out-of-range notes back by octaves
+            // (DMUS_S_UP/DOWN_OCTAVE) rather than clamping them.
+            let mut p = pitch;
+            while p > 127 {
+                p -= 12;
+            }
+            while p < 0 {
+                p += 12;
+            }
+            let pitch = p.clamp(0, 127) as u8;
+            let grid = grid as f64;
             let sec = grid / gpb / (tempo / 60.0);
             let dur_sec = (n.duration.max(0) as f64) / gpb / (tempo / 60.0);
             events.push(Event {
                 frame: (sec * SYNTH_RATE as f64) as u64,
                 dur: (dur_sec * SYNTH_RATE as f64) as u64,
-                pitch: (n.music_value >> 8) as u8,
+                pitch,
                 vel: n.velocity,
                 pchannel: pref.pchannel,
             });
@@ -2374,7 +2614,11 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             sty.map(|s| s.patterns.len()).unwrap_or(0),
             sty.map(|s| s.tempo).unwrap_or(0.0)
         );
-        sty.and_then(|sty| build_playing(seg_key, port, tempo, sty, motif, repeats))
+        let chords = docs
+            .get(&seg_key)
+            .map(|d| d.chords.as_slice())
+            .unwrap_or(&[]);
+        sty.and_then(|sty| build_playing(seg_key, port, tempo, sty, chords, motif, repeats))
     };
     let Some(playing) = playing else { return };
     log::debug!("dmusic PlaySegment events={}", playing.events.len());
@@ -5504,7 +5748,7 @@ mod tests {
         .concat();
         prth.extend_from_slice(&guid);
         prth.extend_from_slice(&1u16.to_le_bytes()); // wNbrMeasures
-        prth.extend_from_slice(&[0; 4]); // playmode/inverts
+        prth.extend_from_slice(&[0x0e, 0, 0, 0]); // playmode/inverts
         prth.extend_from_slice(&[0; 3]); // pad
         prth.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
         // note: u32 rec size + DMUS_IO_STYLENOTE(22): one hit at grid 0.
@@ -5562,6 +5806,8 @@ mod tests {
         assert_eq!(n.duration, 0x80);
         assert_eq!(n.music_value, 0x3000);
         assert_eq!(n.velocity, 0x77);
+        assert_eq!(n.playmode, 0x10);
+        assert_eq!(doc.parts[0].playmode, 0x0e);
         assert_eq!(doc.patterns.len(), 1);
         assert_eq!(doc.patterns[0].name, "pat");
         assert_eq!(doc.patterns[0].measures, 1);
@@ -5579,10 +5825,13 @@ mod tests {
         port_download(port, 0x118, coll, 0);
         let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
         let sty = parse_doc(&dmst_fixture(&part_id));
-        let seg =
-            build_playing(0x55, port, 120.0, &sty, None, u32::MAX).expect("a pattern with events");
+        let seg = build_playing(0x55, port, 120.0, &sty, &[], None, u32::MAX)
+            .expect("a pattern with events");
         assert!(!seg.events.is_empty());
         assert!(seg.loop_frames > 0);
+        // wMusicValue 0x3000 (octave 3, chord tone 0) vs the default C
+        // major chord resolves to MIDI 36 (C3).
+        assert_eq!(seg.events[0].pitch, 36);
         let mut playing = PLAYING.lock().unwrap();
         playing.clear();
         playing.push(seg);
@@ -5594,6 +5843,110 @@ mod tests {
             "expected the scheduled note to produce samples"
         );
         PLAYING.lock().unwrap().clear();
+    }
+
+    /// A `LIST cord` body holding one `crdb` record: an M7 chord
+    /// (`bigair.sgt`'s shape — major triad + major-7th over a two-octave
+    /// major scale) with `levels` 1/2/4/8 subchords.
+    fn cord_fixture() -> Vec<u8> {
+        let mut crdb = 40u32.to_le_bytes().to_vec(); // cbChord
+        let mut name = Vec::new();
+        for u in "M7".encode_utf16() {
+            name.extend_from_slice(&u.to_le_bytes());
+        }
+        name.resize(32, 0);
+        crdb.extend_from_slice(&name); // wszName[16]
+        crdb.extend_from_slice(&0i32.to_le_bytes()); // mtTime
+        crdb.extend_from_slice(&0u16.to_le_bytes()); // wMeasure
+        crdb.extend_from_slice(&[0, 0]); // bBeat, bFlags
+        crdb.extend_from_slice(&4u32.to_le_bytes()); // nSubChords
+        crdb.extend_from_slice(&20u32.to_le_bytes()); // cbSubChord
+        for level in [1u32, 2, 4, 8] {
+            crdb.extend_from_slice(&0x891u32.to_le_bytes()); // dwChordPattern
+            crdb.extend_from_slice(&0x00ab_5ab5u32.to_le_bytes()); // dwScalePattern
+            crdb.extend_from_slice(&0x00ff_ffffu32.to_le_bytes()); // dwInversionPoints
+            crdb.extend_from_slice(&level.to_le_bytes()); // dwLevels
+            crdb.extend_from_slice(&[0, 0, 0, 0]); // roots + pad
+        }
+        let mut cord = b"LIST    cord".to_vec();
+        cord.extend_from_slice(b"crdh\x04\x00\x00\x00");
+        cord.extend_from_slice(&0x00ab_5ab5u32.to_le_bytes());
+        cord.extend_from_slice(b"crdb");
+        cord.extend_from_slice(&(crdb.len() as u32).to_le_bytes());
+        cord.extend_from_slice(&crdb);
+        let n = cord.len() as u32 - 8;
+        cord[4..8].copy_from_slice(&n.to_le_bytes());
+        cord
+    }
+
+    #[test]
+    fn chord_track_parses_crdb_subchords() {
+        // The crdb record unpacks into a chord with its subchord array —
+        // the shapes the style notes resolve against.
+        let mut doc = Doc::default();
+        let cord = cord_fixture();
+        parse_chord_track(&mut doc, &cord, 0, cord.len());
+        assert_eq!(doc.chords.len(), 1);
+        let chord = &doc.chords[0];
+        assert_eq!(chord.name, "M7");
+        assert_eq!(chord.time, 0);
+        assert_eq!(chord.subs.len(), 4);
+        assert_eq!(chord.subs[0].chord_pat, 0x891);
+        assert_eq!(chord.subs[0].scale_pat, 0x00ab_5ab5);
+        assert_eq!(chord.subs[0].levels, 1);
+        // Level 1 selects the second subchord.
+        let sub = active_subchord(&doc.chords, 0, 1);
+        assert_eq!(sub.levels, 2);
+        // Level 0 merges the first (and only level-0) subchord.
+        let sub = active_subchord(&doc.chords, 0, 0);
+        assert_eq!(sub.chord_pat, 0x891);
+    }
+
+    #[test]
+    fn music_value_pitch_resolves_chord_relative_notes() {
+        // The packed nibbles are [octave][chord pos][scale pos][accidental]
+        // against the active subchord's scale pattern.
+        let maj7 = SegSubChord {
+            chord_pat: 0x891,
+            scale_pat: 0x00ab_5ab5,
+            levels: 1,
+            chord_root: 0,
+            scale_root: 0,
+        };
+        // 0x5210: octave 5, chord tone 2 (the fifth), scale offset 1 — the
+        // SDK's own example resolves to the sixth (A4 = 69).
+        assert_eq!(music_value_pitch(0x5210, 0x0e, &maj7), Some(69));
+        // Chord tones land on their own scale degrees.
+        assert_eq!(music_value_pitch(0x5200, 0x0e, &maj7), Some(67));
+        assert_eq!(music_value_pitch(0x3000, 0x0e, &maj7), Some(36));
+        // Accidental nibbles are signed: 0x...f is -1.
+        assert_eq!(music_value_pitch(0x520f, 0x0e, &maj7), Some(66));
+        // Past the chord's top tone ALWAYSPLAY falls back to melodic:
+        // degree = 2*chord_pos + scale_pos.
+        assert_eq!(music_value_pitch(0x2400, 0x0e, &maj7), Some(38)); // deg 8 -> D3
+        // A pure chord mode drops a note pitched above the chord.
+        assert_eq!(music_value_pitch(0x2400, 0x0a, &maj7), None);
+        // Transposing the chord root moves the resolved pitch: the fifth
+        // of a G chord in the C scale is D5.
+        let g7 = SegSubChord {
+            chord_pat: 0x891,
+            scale_pat: 0x00ab_5ab5,
+            levels: 1,
+            chord_root: 7,
+            scale_root: 0,
+        };
+        assert_eq!(music_value_pitch(0x5200, 0x0e, &g7), Some(74)); // D5
+        // Fixed modes treat the value as a raw MIDI note.
+        assert_eq!(music_value_pitch(60, 0, &maj7), Some(60));
+        assert_eq!(music_value_pitch(60, PM_CHORD_ROOT, &g7), Some(67));
+    }
+
+    #[test]
+    fn no_chord_track_falls_back_to_c_major() {
+        // With no chord track the performance resolves against its default
+        // chord — a C major triad in a C major scale.
+        let sub = active_subchord(&[], 0, 0);
+        assert_eq!(music_value_pitch(0x5210, 0x0e, &sub), Some(69));
     }
 
     #[test]

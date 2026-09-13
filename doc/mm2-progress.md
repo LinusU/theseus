@@ -737,3 +737,27 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`.
   Next: chord/pitch correctness audit (music_value high byte vs chord
   track); music now plays end-to-end.
+- 2026-09-13 chord/pitch correctness — packed music values resolve against
+  chords: What: `wMusicValue >> 8` treated the high byte as a raw pitch;
+  the value is actually packed nibbles `[octave][chord pos][scale
+  pos][accidental]` resolved against the active subchord. Now `prth` part
+  playmode and the note-level `bPlayModeFlags` (byte 21; 0/NONE inherit the
+  part) are parsed, chord tracks (`LIST cord`/`crdb` = DMUS_IO_CHORD +
+  DMUS_IO_SUBCHORD) land in `Doc::chords`, and `build_playing` resolves
+  each note via `music_value_pitch`: chord modes pick the chord tone's
+  scale degree + scale-position steps (ALWAYSPLAY falls back to melodic
+  `2*cp+sp` past the chord's top; pure chord mode drops such notes), fixed
+  modes keep raw MIDI + root. Segments without a chord track use a default
+  C-major chord; `bigair.sgt`'s M7 chord parses. Subchord level comes from
+  `prfc`+19; all MM2 parts are level 0. Repro: `RUST_LOG=warn,winapi::dmusic
+  =debug THESEUS_HEADLESS=1 THESEUS_DSOUND_WAV=/tmp/m.wav THESEUS_INJECT_*`
+  -> menu `PauseBreakDown` events=1067, race `pattern="Bullet" events=6445`;
+  WAV nonzero (peak 10248). Resolved pitches on London.sty: 17-90 (mean 38)
+  vs old 17-83 (mean 43), all diatonic to the scale. Change:
+  `win32/winapi/src/dmusic.rs` (+3 tests: crdb parse, pitch table, default
+  chord). Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` — 233 winapi tests pass. Next: inversions/inversion points
+  and variations are still ignored; motif segments resolve against their
+  own doc's chords (BigAir motif -> default C major rather than
+  bigair.sgt's track) — acceptable for the data; remaining backlog is
+  external content or needs a live human display.
