@@ -550,9 +550,7 @@ struct DocTrack {
     #[allow(dead_code)]
     position: u32,
     /// Byte range of the track's `RIFF DMTK` chunk within `Doc::data`.
-    #[allow(dead_code)]
     data_off: usize,
-    #[allow(dead_code)]
     data_len: usize,
 }
 
@@ -2058,10 +2056,56 @@ pub mod track {
         ctx.indirect(return_addr)
     }
 
-    // SetParam(this, rguidType, dwGroupBits, pParam): the params the game
-    // streams (`GUID_Download`/`GUID_Unload` with the performance object)
-    // are accepted; there is nothing to stream into yet.
-    stub!(SetParam_stub, 4);
+    /// Locate the embedded `RIFF DMBD` band chunk inside this track's
+    /// `RIFF DMTK` body (`DocTrack::data_off`/`data_len`). Band tracks wrap
+    /// the band document in `DMBT`/`lbdl`/`lbnd` containers, so scan the
+    /// whole range for a `RIFF`-form-`DMBD` signature.
+    fn track_dmbd(data: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+        let end = (off + len).min(data.len());
+        let mut i = off;
+        while i + 12 <= end {
+            if &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"DMBD" {
+                let size = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()) as usize;
+                let chunk_end = (i + 8 + size).min(data.len());
+                return Some(&data[i..chunk_end]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// SetParam(this, rguidType, dwGroupBits, pParam): `GUID_Download` on a
+    /// band track parses the embedded `RIFF DMBD`'s instrument list (the
+    /// same walk `band::Download` does for a standalone `.bnd`). Other
+    /// params are accepted silently.
+    #[allow(non_snake_case)]
+    pub fn SetParam_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let rguid = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let doc = ctx.memory.read::<u32>(this.wrapping_add(4));
+        let idx = ctx.memory.read::<u32>(this.wrapping_add(8));
+        let instruments = if read_guid(ctx, rguid) == Some(GUID_Download) {
+            docs()
+                .get(&doc)
+                .and_then(|d| {
+                    d.tracks.get(idx as usize).and_then(|t| {
+                        track_dmbd(&d.data, t.data_off, t.data_len)
+                            .map(|b| super::band::dmbd_instruments(b).len())
+                    })
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        log::debug!(
+            "dmusic track SetParam this={this:#x} band_instruments={instruments} (ret={return_addr:#x})"
+        );
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(5 * 4);
+        ctx.indirect(return_addr)
+    }
 
     /// IsParamSupported(this, rguidType): `GUID_Download`/`GUID_Unload` are
     /// the ones the game asks band tracks about.

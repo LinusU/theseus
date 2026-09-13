@@ -632,3 +632,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   resolve each `file` name to its `.dls` doc (the archive index lists
   `aud/dmusic/*.dls`) and call `port->DownloadInstrument`; then parse the
   style's `stmp`/`patt` patterns into note events for the synth.
+- 2026-09-13 band tracks parse their embedded band on SetParam(Download):
+  What: `SegmentWrapper::LoadSegmentBands` calls `track->SetParam(GUID_
+  Download,0,perf)` on each segment's band track; the track's `RIFF DMTK`
+  wraps the band document as `DMBT`/`lbdl`/`lbnd`/`RIFF DMBD`, which the
+  earlier no-op discarded. Change: `track::SetParam` for `GUID_Download`
+  scans the track's `DocTrack` range for the embedded `RIFF DMBD` signature
+  and runs `band::dmbd_instruments` on it. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`; 95s headless race:
+  `SetParam ... band_instruments=16` per segment (one motif band reports
+  15), `band Download ... instruments=2` for the standalone `.bnd`,
+  PlaySegment + IsPlaying reached, no errors. Next: resolve the `DMRF`
+  `file` names (`aud/dmusic/*.dls` in `mm2aud.ar`) into loaded collections
+  and feed `port->DownloadInstrument`; then a seqt/style pattern sequencer
+  writing PCM into the port's wave buffer is what makes music audible.
