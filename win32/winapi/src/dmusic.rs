@@ -845,7 +845,70 @@ pub mod port {
     stub!(SetChannelPriority_stub, 4);
     stub_out!(GetChannelPriority_stub, 4, 3);
     stub!(SetDirectSound_stub, 3);
-    stub_out!(GetFormat_stub, 4, 2);
+
+    /// The emulated port's output format: PCM 22050 Hz stereo 16-bit,
+    /// matching the rate of the game's `aud22` sample banks.
+    const PORT_RATE: u32 = 22050;
+    const PORT_FORMAT_SIZE: u32 = 18; // sizeof(WAVEFORMATEX)
+
+    /// GetFormat(this, pWaveFormatEx, pdwWaveFormatExSize, pdwBufferSize):
+    /// `pdwWaveFormatExSize` is in/out — the caller supplies the format
+    /// buffer size (or queries it with a null `pWaveFormatEx`) and receives
+    /// the required size; `pdwBufferSize` receives the suggested streaming
+    /// buffer size in bytes (one second of output).
+    #[allow(non_snake_case)]
+    pub fn GetFormat_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let p_fmt = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let p_size = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let p_bufsize = ctx.memory.read::<u32>(esp.wrapping_add(16));
+        let mut ret = S_OK;
+        if p_size == 0 {
+            ret = E_POINTER;
+        } else {
+            let in_size = crate::Ptr::<u32>::new(p_size)
+                .read(&ctx.memory)
+                .unwrap_or(0);
+            if crate::Ptr::<u32>::new(p_size)
+                .write(&mut ctx.memory, PORT_FORMAT_SIZE)
+                .is_none()
+            {
+                ret = E_POINTER;
+            } else if p_fmt != 0 {
+                if in_size < PORT_FORMAT_SIZE
+                    || !crate::ddraw::guest_range(ctx, p_fmt, PORT_FORMAT_SIZE)
+                {
+                    ret = E_INVALIDARG;
+                } else {
+                    ctx.memory.write(
+                        p_fmt,
+                        crate::dsound::WAVEFORMATEX {
+                            wFormatTag: 1, // WAVE_FORMAT_PCM
+                            nChannels: 2,
+                            nSamplesPerSec: PORT_RATE,
+                            nAvgBytesPerSec: PORT_RATE * 4,
+                            nBlockAlign: 4,
+                            wBitsPerSample: 16,
+                            cbSize: 0,
+                        },
+                    );
+                }
+            }
+        }
+        if ret == S_OK
+            && p_bufsize != 0
+            && crate::Ptr::<u32>::new(p_bufsize)
+                .write(&mut ctx.memory, PORT_RATE * 4)
+                .is_none()
+        {
+            ret = E_POINTER;
+        }
+        log::debug!("dmusic port GetFormat (ret={return_addr:#x}) = {ret:#x}");
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(5 * 4);
+        ctx.indirect(return_addr)
+    }
 
     vtable!(
         PORT_VTABLE,
@@ -2173,6 +2236,67 @@ mod tests {
                 assert_eq!(ctx.cpu.regs.eax, E_NOINTERFACE);
             }
         }
+    }
+
+    #[test]
+    fn port_get_format_reports_the_synth_format() {
+        // GetFormat(NULL, &size, &bufsize) reports the required format size
+        // and a suggested buffer size; a second call with an 18-byte buffer
+        // fills in a PCM WAVEFORMATEX. MM2's DMusicWaveBuffer::Create relies
+        // on this query/fill pair to size its streaming buffer.
+        let mut ctx = context();
+        test_heap();
+
+        const PPV: u32 = 0x3000;
+        const RIID: u32 = 0x3800;
+        const FMT: u32 = 0x3a00;
+        const SIZE: u32 = 0x3b00;
+        const BUFSIZE: u32 = 0x3b04;
+
+        write_guid(&mut ctx, RIID, &IID_IDirectMusic);
+        assert_eq!(
+            create(
+                &mut ctx,
+                RIID,
+                PPV,
+                &[IID_IDirectMusic],
+                directmusic::get_vtable
+            ),
+            S_OK
+        );
+        let dm = ctx.memory.read::<u32>(PPV);
+        call_raw(
+            &mut ctx,
+            directmusic::CreatePort_stub,
+            &[dm, 0, 0, PPV + 4, 0],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        let port = ctx.memory.read::<u32>(PPV + 4);
+        assert_ne!(port, 0);
+
+        // Query path: null format pointer reports the size requirements.
+        call_raw(&mut ctx, port::GetFormat_stub, &[port, 0, SIZE, BUFSIZE]);
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u32>(SIZE), 18);
+        assert_eq!(ctx.memory.read::<u32>(BUFSIZE), 22050 * 4);
+
+        // Fill path: an 18-byte buffer receives the PCM format.
+        ctx.memory.write::<u32>(SIZE, 18);
+        call_raw(&mut ctx, port::GetFormat_stub, &[port, FMT, SIZE, BUFSIZE]);
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u16>(FMT), 1); // WAVE_FORMAT_PCM
+        assert_eq!(ctx.memory.read::<u16>(FMT + 2), 2);
+        assert_eq!(ctx.memory.read::<u32>(FMT + 4), 22050);
+
+        // A too-small buffer is rejected after reporting the required size.
+        ctx.memory.write::<u32>(SIZE, 8);
+        call_raw(&mut ctx, port::GetFormat_stub, &[port, FMT, SIZE, BUFSIZE]);
+        assert_eq!(ctx.cpu.regs.eax, E_INVALIDARG);
+        assert_eq!(ctx.memory.read::<u32>(SIZE), 18);
+
+        // A null size pointer cannot be answered at all.
+        call_raw(&mut ctx, port::GetFormat_stub, &[port, 0, 0, BUFSIZE]);
+        assert_eq!(ctx.cpu.regs.eax, E_POINTER);
     }
 
     #[test]

@@ -551,3 +551,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`; 105s headless race reaches
   PlaySegment, no `missing.txt`. Next: segments still empty (Load no-ops) and
   no synth path, so no audible music; decide whether to parse `.sgt` tracks.
+- 2026-09-13 IDirectMusicPort::GetFormat: What: the stub only zeroed one
+  out-param, so `DMusicWaveBuffer::Create` allocated a 0-byte WAVEFORMATEX
+  and built a DirectSound buffer from heap garbage (dsound warned
+  `non-PCM format 20108` and got a 5.7MB buffer). Repro: `RUST_LOG=warn
+  THESEUS_HEADLESS=1 ./target/fast/mm2 game` -> 2x `non-PCM format 20108`,
+  caller 0x518879 (`DMusicWaveBuffer::Create`, vtable slot 0x4C).
+  Change: `GetFormat` now reports an 18-byte PCM 22050Hz stereo
+  WAVEFORMATEX through the size query/fill contract plus a suggested
+  buffer size (`win32/winapi/src/dmusic.rs`); new test
+  `port_get_format_reports_the_synth_format`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`; 35s headless smoke
+  reaches GameLoop, no non-PCM warning, no `missing.txt`. Next:
+  `DMusicObject::ScanDirectory` still finds no files — trace whether it
+  should enumerate `aud/dmusic` inside `mm2aud.ar`.
