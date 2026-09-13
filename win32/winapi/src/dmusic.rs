@@ -422,15 +422,19 @@ fn new_doc_object(ctx: &mut Context, vtable: u32, doc: u32) -> Option<u32> {
     ctx.memory.write(addr, vtable);
     let key = if doc == 0 { addr } else { doc };
     ctx.memory.write::<u32>(addr + 4, key);
-    DOC_OBJS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(addr, key);
-    *DOC_REFS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(key)
-        .or_insert(0) += 1;
+    let mut objs = DOC_OBJS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut refs = DOC_REFS.lock().unwrap_or_else(|e| e.into_inner());
+    if doc != 0 && !objs.contains_key(&key) {
+        // The aggregate root is a plain object (a `dmusic_obj` carries a
+        // class GUID at +4, not a doc link) — join it so its release drops
+        // the shared count like a sibling's.
+        objs.insert(key, key);
+        *refs.entry(key).or_insert(0) += 1;
+    }
+    objs.insert(addr, key);
+    *refs.entry(key).or_insert(0) += 1;
+    drop(refs);
+    drop(objs);
     register_object(addr);
     Some(addr)
 }

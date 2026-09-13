@@ -724,3 +724,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`. Next: occasional
   `PlaySegment ... unloaded` on a transitional segment (pre-load or
   band-control) — confirm it's benign; then chord/pitch correctness audit.
+- 2026-09-13 band-control `unloaded` + aggregate root joins DOC_REFS: What:
+  `band CreateSegment` + `PlaySegment` on a control segment reported
+  `unloaded` — the persist iface's release dropped `DOC_REFS[root]` to 0 and
+  removed the doc before the band/segment siblings joined, because a plain
+  `dmusic_obj` root was never counted. Now a non-doc-linked root joins the
+  aggregate on first sibling creation so its release counts too. Repro:
+  `RUST_LOG=warn,winapi::dmusic=debug THESEUS_HEADLESS=1 THESEUS_DSOUND_WAV=
+  /tmp/m.wav THESEUS_INJECT_*` -> band control `PlaySegment` resolves its doc
+  (tracks=0, correctly silent), race `pattern="Bullet" events=6445`; WAV has
+  484M nonzero samples. Change: `win32/winapi/src/dmusic.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: chord/pitch correctness audit (music_value high byte vs chord
+  track); music now plays end-to-end.
