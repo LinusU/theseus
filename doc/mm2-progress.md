@@ -679,8 +679,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   patterns=0` (band control segment, correctly silent); `cargo test -p
   winapi dmusic` -> 13 tests ok. Change: `win32/winapi/src/dmusic.rs`.
   Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
-  whitespace)`. Next: the game's song player (PlaySong at 0x516840 ->
-  perf->PlaySegment(loaded .sgt)) never fires in scripted runs — the race
-  music trigger is probably a race-state transition (race never starts
-  with the scripted hold); verify by reaching a started race, then check
-  the music_value->pitch mapping against the segment's chord track.
+  whitespace)`. Next: `SetCurrentSong` (0x516e00) -> `PlaySong`
+  (0x516840) -> `seg->SetRepeats(0x40000000)` +
+  `perf->PlaySegment(song.seg, 0x1000, 0, &state)` never fires in
+  scripted runs — its callers (0x42b560/0x42b5a0, race-music update)
+  gate on `dword [0x6b0650] & 0x800` (music enabled) plus the
+  `this+0x24` song index; the band `CreateSegment`/`PlaySegment` at
+  0x517980 IS reached (a band-switch control segment, correctly
+  silent). Verify by reaching a race where the music flag/song index
+  advance (or find why they stay idle), then check
+  music_value->pitch against the chord track.
