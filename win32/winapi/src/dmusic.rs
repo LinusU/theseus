@@ -712,9 +712,8 @@ struct DlsWave {
 struct StyNote {
     /// `mtGridStart` — grid position inside the part's measure grid.
     grid_start: i32,
-    /// `dwVariation` — which of the part's 32 variations this belongs to.
-    /// Consumed once pattern variation selection exists.
-    #[allow(dead_code)]
+    /// `dwVariation` — bitmask of which of the part's 32 variations
+    /// (bit `v-1`) this note belongs to.
     variation: u32,
     /// `mtDuration` in grids.
     duration: i32,
@@ -752,8 +751,13 @@ struct StyPartRef {
     part_id: GUID,
     /// `dwPChannel` (DX8 field) or `wLogicalPartID` for DX7-era refs.
     pchannel: u32,
+    /// `bVariationLockID` — parts sharing a nonzero lock id pick the same
+    /// variation index.
+    lock: u8,
     /// `bSubChordLevel` — which chord-track subchords this part hears.
     level: u8,
+    /// `bRandomVariation` — `DMUS_VARIATIONT_*` selection mode per lap.
+    variation_mode: u8,
 }
 
 /// A `LIST pttn` of a style: name, length, and the parts it schedules.
@@ -1212,7 +1216,9 @@ fn parse_pttn(data: &[u8], start: usize, end: usize) -> StyPattern {
                         pat.parts.push(StyPartRef {
                             part_id: guid_bytes(data, pbody),
                             pchannel,
+                            lock: if psize >= 0x13 { data[pbody + 18] } else { 0 },
                             level: if psize >= 0x14 { data[pbody + 19] } else { 0 },
+                            variation_mode: if psize >= 0x16 { data[pbody + 21] } else { 0 },
                         });
                     }
                 }
@@ -2320,9 +2326,16 @@ struct Voice {
 struct Playing {
     /// `doc_of` the playing segment (for `IsPlaying`).
     seg: u32,
+    /// `doc_of` the style document the events were scheduled from — kept
+    /// so each lap can re-pick part variations.
+    sty: u32,
     /// The performance's port — the instruments downloaded on it are what
     /// note events play through.
     port: u32,
+    /// Segment tempo in bpm.
+    tempo: f64,
+    /// `GetMotif` index for motif segments.
+    motif: Option<u32>,
     /// Cursor in output frames within the current pattern lap.
     pos: u64,
     /// Pattern length in output frames; 0 = the pattern plays once.
@@ -2442,42 +2455,74 @@ fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
     });
 }
 
-/// Build the synth state for a segment playing `sty`'s best pattern at
-/// `tempo` bpm on `port`. `chords` is the segment's chord track (empty
-/// when it has none — notes then resolve against the default chord).
-fn build_playing(
-    seg: u32,
-    port: u32,
-    tempo: f64,
+/// The variation a part plays on `lap`: `DMUS_VARIATIONT_SEQUENTIAL`
+/// steps through the enabled variations in order starting at the first;
+/// `RANDOM` picks one per lap by a deterministic hash of the segment,
+/// lock key and lap (DirectMusic's random pick needs only variety, not
+/// entropy). Returns the selected variation's note bitmask.
+fn variation_mask(part: &StyPart, mode: u8, key: u32, lap: u32) -> u32 {
+    // The enabled variations are the bits the part's notes claim.
+    // All-ones notes are members of every variation and define none.
+    let mut bits = 0u32;
+    for n in &part.notes {
+        if n.variation != u32::MAX {
+            bits |= n.variation;
+        }
+    }
+    if bits == 0 {
+        return u32::MAX;
+    }
+    let mut enabled = [0u32; 32];
+    let mut n = 0;
+    for bit in 0..32 {
+        if bits >> bit & 1 == 1 {
+            enabled[n] = 1 << bit;
+            n += 1;
+        }
+    }
+    let enabled = &enabled[..n];
+    let idx = if mode == 1 || mode >= 3 {
+        // RANDOM (and the DX8 random flavors): hash (seg, lock, lap).
+        let mut h = key.wrapping_mul(0x9e37_79b1) ^ lap.wrapping_mul(0x85eb_ca77);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb_352d);
+        h ^= h >> 15;
+        h as usize % n
+    } else {
+        lap as usize % n
+    };
+    enabled[idx]
+}
+
+/// A pattern's scheduled events for one lap: each part's notes whose
+/// `dwVariation` includes the part's selected variation, resolved to MIDI
+/// pitches against the segment's chords.
+fn pattern_events(
     sty: &Doc,
+    pattern: &StyPattern,
     chords: &[SegChord],
-    motif: Option<u32>,
-    repeats: u32,
-) -> Option<Playing> {
-    let pattern = match motif {
-        // A motif segment plays the `motif`-th `mtfs`-flagged pattern.
-        Some(i) => sty.patterns.iter().filter(|p| p.motif).nth(i as usize),
-        // Prefer a "normal" (non-embellishment) pattern with notes behind it.
-        None => sty
-            .patterns
-            .iter()
-            .filter(|p| p.embellishment == 0)
-            .max_by_key(|p| {
-                p.parts
-                    .iter()
-                    .filter_map(|pr| sty.parts.iter().find(|x| x.id == pr.part_id))
-                    .map(|x| x.notes.len())
-                    .sum::<usize>()
-            })
-            .or_else(|| sty.patterns.first()),
-    }?;
+    tempo: f64,
+    seg: u32,
+    lap: u32,
+) -> Vec<Event> {
     let mut events = Vec::new();
-    for pref in &pattern.parts {
+    for (pi, pref) in pattern.parts.iter().enumerate() {
         let Some(part) = sty.parts.iter().find(|p| p.id == pref.part_id) else {
             continue;
         };
+        // Parts sharing a variation-lock id pick the same index; other
+        // parts key on their ordinal.
+        let key = if pref.lock & 0x7f != 0 {
+            (pref.lock & 0x7f) as u32
+        } else {
+            pi as u32 ^ seg
+        };
+        let vmask = variation_mask(part, pref.variation_mode, key, lap);
         let gpb = part.grids_per_beat.max(1) as f64;
         for n in &part.notes {
+            if n.variation & vmask == 0 {
+                continue;
+            }
             let grid = (n.grid_start + n.time_offset as i32).max(0);
             // The note's play mode overrides the part's unless it is 0
             // (fixed) or NONE (inherit).
@@ -2514,6 +2559,44 @@ fn build_playing(
         }
     }
     events.sort_by_key(|e| e.frame);
+    events
+}
+
+/// The pattern a segment plays: the `motif`-th `mtfs`-flagged pattern for
+/// a motif segment, else the busiest non-embellishment pattern.
+fn pick_pattern(sty: &Doc, motif: Option<u32>) -> Option<&StyPattern> {
+    match motif {
+        Some(i) => sty.patterns.iter().filter(|p| p.motif).nth(i as usize),
+        None => sty
+            .patterns
+            .iter()
+            .filter(|p| p.embellishment == 0)
+            .max_by_key(|p| {
+                p.parts
+                    .iter()
+                    .filter_map(|pr| sty.parts.iter().find(|x| x.id == pr.part_id))
+                    .map(|x| x.notes.len())
+                    .sum::<usize>()
+            })
+            .or_else(|| sty.patterns.first()),
+    }
+}
+
+/// Build the synth state for a segment playing `sty`'s best pattern at
+/// `tempo` bpm on `port`. `chords` is the segment's chord track (empty
+/// when it has none — notes then resolve against the default chord).
+fn build_playing(
+    seg: u32,
+    port: u32,
+    tempo: f64,
+    sty_key: u32,
+    sty: &Doc,
+    chords: &[SegChord],
+    motif: Option<u32>,
+    repeats: u32,
+) -> Option<Playing> {
+    let pattern = pick_pattern(sty, motif)?;
+    let events = pattern_events(sty, pattern, chords, tempo, seg, 0);
     if events.is_empty() {
         return None;
     }
@@ -2534,7 +2617,10 @@ fn build_playing(
     );
     Some(Playing {
         seg,
+        sty: sty_key,
         port,
+        tempo,
+        motif,
         pos: 0,
         loop_frames,
         repeats,
@@ -2618,7 +2704,9 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             .get(&seg_key)
             .map(|d| d.chords.as_slice())
             .unwrap_or(&[]);
-        sty.and_then(|sty| build_playing(seg_key, port, tempo, sty, chords, motif, repeats))
+        sty.and_then(|sty| {
+            build_playing(seg_key, port, tempo, sty_key, sty, chords, motif, repeats)
+        })
     };
     let Some(playing) = playing else { return };
     log::debug!("dmusic PlaySegment events={}", playing.events.len());
@@ -2653,6 +2741,16 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                 // spawned ring out until `left` exhausts them.
                 seg.loop_frames = 0;
                 break;
+            }
+            // A new lap picks new part variations — rebuild the event list.
+            if let Some(sty) = docs.get(&seg.sty) {
+                let chords = docs
+                    .get(&seg.seg)
+                    .map(|d| d.chords.as_slice())
+                    .unwrap_or(&[]);
+                if let Some(pattern) = pick_pattern(sty, seg.motif) {
+                    seg.events = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
+                }
             }
         }
         for voice in seg.voices.iter_mut() {
@@ -5825,7 +5923,7 @@ mod tests {
         port_download(port, 0x118, coll, 0);
         let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
         let sty = parse_doc(&dmst_fixture(&part_id));
-        let seg = build_playing(0x55, port, 120.0, &sty, &[], None, u32::MAX)
+        let seg = build_playing(0x55, port, 120.0, 0x77, &sty, &[], None, u32::MAX)
             .expect("a pattern with events");
         assert!(!seg.events.is_empty());
         assert!(seg.loop_frames > 0);
@@ -5947,6 +6045,45 @@ mod tests {
         // chord — a C major triad in a C major scale.
         let sub = active_subchord(&[], 0, 0);
         assert_eq!(music_value_pitch(0x5210, 0x0e, &sub), Some(69));
+    }
+
+    #[test]
+    fn variation_mask_selects_one_variation_per_lap() {
+        // A note plays only when the part's selected variation covers its
+        // dwVariation bits; sequential mode starts at variation 1 and steps
+        // each lap; all-ones notes belong to every variation.
+        let note = |v: u32| StyNote {
+            grid_start: 0,
+            variation: v,
+            duration: 4,
+            time_offset: 0,
+            music_value: 0x3000,
+            velocity: 100,
+            playmode: 0x0e,
+        };
+        let part = StyPart {
+            id: GUID::new(1, 2, 3, [4; 8]),
+            measures: 1,
+            beats: 4,
+            grids_per_beat: 2,
+            playmode: 0x0e,
+            notes: vec![note(1), note(2), note(u32::MAX)],
+        };
+        // Sequential: lap 0 -> variation 1, lap 1 -> variation 2, then wraps.
+        assert_eq!(variation_mask(&part, 0, 0, 0), 1);
+        assert_eq!(variation_mask(&part, 0, 0, 1), 2);
+        assert_eq!(variation_mask(&part, 0, 0, 2), 1);
+        // Random picks within the enabled set deterministically.
+        for lap in 0..8 {
+            let m = variation_mask(&part, 1, 7, lap);
+            assert!(m == 1 || m == 2, "lap {lap} mask {m:#x}");
+        }
+        // A part with no per-variation notes plays everything.
+        let flat = StyPart {
+            notes: vec![note(u32::MAX)],
+            ..part
+        };
+        assert_eq!(variation_mask(&flat, 0, 0, 0), u32::MAX);
     }
 
     #[test]

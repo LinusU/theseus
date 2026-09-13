@@ -761,3 +761,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   own doc's chords (BigAir motif -> default C major rather than
   bigair.sgt's track) — acceptable for the data; remaining backlog is
   external content or needs a live human display.
+- 2026-09-13 pattern variations — one enabled variation per part per lap:
+  What: every note in a pattern played simultaneously, layering all 32
+  variation takes at once. Now `prfc` keeps `bRandomVariation` (byte 21)
+  and `bVariationLockID` (byte 18), each part picks one enabled variation
+  (`dwVariation` bits, excluding all-ones members) per lap — sequential
+  steps in order, random hashes (seg,lock,lap) — and the note plays iff
+  `dwVariation & (1 << (v-1))`. `Playing` keeps sty key/tempo/motif and
+  `mix_frames` rebuilds `events` on each lap wrap, so laps cycle
+  variations. Repro: same smoke -> menu `PauseBreakDown` events=354 (was
+  1067), race `pattern="pimphand"` events=6909; WAV nonzero (peak 10248).
+  Change: `win32/winapi/src/dmusic.rs` (+1 test: per-lap variation masks).
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` — 234 winapi tests pass. Next: inversions/inversion points
+  still ignored; motif segments still use the motif doc's chords.
+  Remaining backlog items are external content or live-display checks.
