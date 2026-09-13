@@ -2314,7 +2314,14 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
         .unwrap_or_else(|e| e.into_inner())
         .get(&seg)
         .copied();
-    let (sty_key, tempo, repeats) = {
+    // Resolve the style source while the `docs` lock is held — a `.sty` file
+    // name must be resolved by `collection_doc` *after* the lock is dropped,
+    // since loading it inserts a new document into the same map.
+    enum StyleSrc {
+        OwnDoc(u32),
+        File(String),
+    }
+    let (sty_src, tempo, repeats) = {
         let docs = docs();
         let Some(doc) = docs.get(&seg_key) else {
             log::debug!("dmusic PlaySegment seg={seg:#x} doc={seg_key:#x} unloaded");
@@ -2336,24 +2343,34 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             .unwrap_or(doc.repeats);
         if !doc.patterns.is_empty() {
             // A motif segment's doc is the style itself.
-            (seg_key, doc.tempo.max(1.0), repeats)
+            (StyleSrc::OwnDoc(seg_key), doc.tempo.max(1.0), repeats)
         } else {
             match doc.tracks.iter().find_map(|t| t.style_file.clone()) {
-                Some(f) => match collection_doc(ctx, &f) {
-                    Some(key) => (key, doc.tempo.max(1.0), repeats),
-                    None => {
-                        log::debug!("dmusic segment style {f:?} unresolved");
-                        return;
-                    }
-                },
+                Some(f) => (StyleSrc::File(f), doc.tempo.max(1.0), repeats),
                 None => return,
             }
         }
     };
+    let sty_key = match sty_src {
+        StyleSrc::OwnDoc(key) => key,
+        StyleSrc::File(f) => match collection_doc(ctx, &f) {
+            Some(key) => key,
+            None => {
+                log::debug!("dmusic segment style {f:?} unresolved");
+                return;
+            }
+        },
+    };
     let playing = {
         let docs = docs();
-        docs.get(&sty_key)
-            .and_then(|sty| build_playing(seg_key, port, tempo, sty, motif, repeats))
+        let sty = docs.get(&sty_key);
+        log::debug!(
+            "dmusic   style doc={sty_key:#x} parts={} patterns={} tempo={}",
+            sty.map(|s| s.parts.len()).unwrap_or(0),
+            sty.map(|s| s.patterns.len()).unwrap_or(0),
+            sty.map(|s| s.tempo).unwrap_or(0.0)
+        );
+        sty.and_then(|sty| build_playing(seg_key, port, tempo, sty, motif, repeats))
     };
     let Some(playing) = playing else { return };
     log::debug!("dmusic PlaySegment events={}", playing.events.len());

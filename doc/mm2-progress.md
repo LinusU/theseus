@@ -710,3 +710,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   OK (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`. Next:
   scripted run stayed in menus — verify a race actually starts and the
   race-song PlaySegment synthesizes (WAV capture), then chord/pitch audit.
+- 2026-09-13 music actually synthesizes — docs-lock deadlock fix: What:
+  `start_playing` resolved the style track's `.sty` name via
+  `collection_doc` while still holding the `docs()` lock — `collection_doc`
+  inserts into the same map, so the first real song deadlocked the process
+  (the run just stopped at the style lookup). The style source is now
+  resolved after the lock drops (`StyleSrc`). Repro: `RUST_LOG=warn,
+  winapi::dmusic=debug THESEUS_HEADLESS=1 THESEUS_DSOUND_WAV=/tmp/m.wav
+  THESEUS_INJECT_*` -> menu `pattern="PauseBreakDown" events=1067`, race
+  `pattern="LondonCalling" events=8025 loop=11010774f`; WAV capture has
+  640M nonzero samples (peak 32768) spanning menus and the race. Change:
+  `win32/winapi/src/dmusic.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: occasional
+  `PlaySegment ... unloaded` on a transitional segment (pre-load or
+  band-control) — confirm it's benign; then chord/pitch correctness audit.
