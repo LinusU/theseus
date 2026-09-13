@@ -8,6 +8,7 @@
 )]
 
 pub mod advapi32;
+mod ar;
 pub mod bitmap_format;
 pub mod ddraw;
 pub mod dinput;

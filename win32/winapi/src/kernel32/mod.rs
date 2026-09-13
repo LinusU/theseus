@@ -1,7 +1,7 @@
 mod dll;
 mod env;
 mod event;
-mod file;
+pub(crate) mod file;
 mod heap;
 mod misc;
 mod nls;

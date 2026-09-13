@@ -646,3 +646,35 @@ Suspects worth a look when the backlog is otherwise blocked:
   `file` names (`aud/dmusic/*.dls` in `mm2aud.ar`) into loaded collections
   and feed `port->DownloadInstrument`; then a seqt/style pattern sequencer
   writing PCM into the port's wave buffer is what makes music audible.
+- 2026-09-13 .dls collections resolve and instruments download to the port:
+  What: the band/track `DMRF` file names live only inside `mm2aud.ar`, and
+  `loader::GetObject` ignored the descriptor's `guidClass`/`wszFileName`
+  (260 UTF-16 units at +312 of `DMUS_OBJECTDESC`), so `DLS Collection*.dls`
+  never loaded and `port::DownloadInstrument` was a stub. Change: new
+  `win32/winapi/src/ar.rs` reads `DAVEL` archives' raw members (the packed
+  coder is untouched) with path-suffix, slash-normalizing, case-insensitive
+  lookup; `loader::GetObject` now reads the descriptor, resolves the file
+  through the plain filesystem then `ar::member`, creates the requested
+  interface (`segment`/`collection`/`band`/`style`/`chordmap`/`dmusic_obj`),
+  and stores the parsed doc under the new object. `parse_doc` recognizes
+  `RIFF DLS ` and fills `Doc.instruments`/`Doc.waves` from `lins`/`insh`/
+  `lrgn`/`rgnh`/`wsmp`/`wlnk`/`ptbl`/`wvpl`/`INAM`; new `collection` module
+  (5-entry vtable: `GetInstrument` matches MM2's `(bank<<8)|program` patch
+  against `insh` with standard-layout fallbacks, `EnumInstrument` reports
+  patch+name) plus `instrument` (GetPatch) and `downloaded` objects.
+  `perf::AddPort`/`RemovePort` track perf->port with a `LAST_PORT`
+  fallback; `perf::DownloadInstrument` and `port::DownloadInstrument`
+  record `(patch, collection doc)` per port and `pchannel -> patch`;
+  `band::Download` and `track::SetParam(GUID_Download)` resolve each `DMRF`
+  via a filename->doc cache (`collection_doc`) and record them. New tests
+  `dls_doc_exposes_instruments_regions_and_waves`,
+  `collection_get_instrument_resolves_band_patch`,
+  `band_download_routes_instruments_to_the_port`, and
+  `ar::tests::archive_member_lookup_reads_raw_members`. Check: `check.sh:
+  OK (fmt 4 files, clippy+test winapi, build mm2, whitespace)`; headless
+  run: `instrument "DLS Collection3.dls" patch=0x127..0x12f pchannel=0..0xa
+  regions=N downloaded` x10 for the 16-instrument band (6 slots carry no
+  `DMRF` name -> GM collection), no unresolved files, no missing.txt.
+  Next: the seqt track's `tetr` MIDI stream plus `stmp`/`patt` style
+  patterns still need a sequencer that plays the downloaded DLS regions
+  into a port wave buffer so music is actually audible.

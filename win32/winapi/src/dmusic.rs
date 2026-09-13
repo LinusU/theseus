@@ -34,8 +34,15 @@ const E_POINTER: u32 = 0x8000_4003;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_FAIL: u32 = 0x8000_4005;
 const E_INVALIDARG: u32 = 0x8007_0057;
-const DMUS_OBJ_CLASS: u32 = 0x1;
+/// `DMUS_OBJECTDESC::dwValidData` bits (dmusici.h).
+const DMUS_OBJ_OBJECT: u32 = 0x1;
+const DMUS_OBJ_CLASS: u32 = 0x2;
+const DMUS_OBJ_FILENAME: u32 = 0x10;
+/// `DMUS_OBJECTDESC` field offsets for the SDK revision MM2 uses:
+/// `wszName` is 128 wide chars at +56 and `wszFileName` is 260 at +312.
 const DMUS_OBJECTDESC_SIZE: u32 = 0x180;
+const DMUS_OBJECTDESC_FILENAME: u32 = 312;
+const DMUS_OBJECTDESC_FILENAME_LEN: u32 = 260;
 const E_OUTOFMEMORY: u32 = 0x8007_000E;
 
 pub const CLSID_DirectMusicPerformance: GUID = GUID::new(
@@ -80,6 +87,13 @@ pub const CLSID_DirectMusicBand: GUID = GUID::new(
     0xb6ee,
     0x11d1,
     [0x86, 0xbe, 0x00, 0xc0, 0x4f, 0xbf, 0x8f, 0xef],
+);
+/// `.dls` downloadables; the game's band references resolve to these.
+pub const CLSID_DirectMusicCollection: GUID = GUID::new(
+    0x480f_f4b0,
+    0x28b2,
+    0x11d1,
+    [0xbe, 0xf7, 0x00, 0xc0, 0x4f, 0xbf, 0x8f, 0xef],
 );
 
 const IID_IDirectMusicObject: GUID = GUID::new(
@@ -183,6 +197,24 @@ const IID_IDirectMusicTrack8: GUID = GUID::new(
     0x4282,
     0x11d2,
     [0x87, 0x17, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+const IID_IDirectMusicCollection: GUID = GUID::new(
+    0xd2ac_287c,
+    0xb39b,
+    0x11d1,
+    [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+const IID_IDirectMusicInstrument: GUID = GUID::new(
+    0xd2ac_287d,
+    0xb39b,
+    0x11d1,
+    [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+const IID_IDirectMusicDownloadedInstrument: GUID = GUID::new(
+    0xd2ac_287e,
+    0xb39b,
+    0x11d1,
+    [0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
 );
 
 /// `GetTrack`'s wildcard: matches tracks of every class.
@@ -554,6 +586,59 @@ struct DocTrack {
     data_len: usize,
 }
 
+/// One `LIST rgn ` entry inside a DLS instrument: where a note lands and
+/// which pooled wave plays it.
+#[derive(Clone)]
+struct DlsRegion {
+    /// `rgnh` key range, low/high MIDI note numbers.
+    key_lo: u16,
+    key_hi: u16,
+    /// `rgnh` velocity range.
+    vel_lo: u16,
+    vel_hi: u16,
+    /// `rgnh` options + key group.
+    options: u16,
+    key_group: u16,
+    /// `wsmp` tuning fields.
+    unity_note: u16,
+    fine_tune: i16,
+    attenuation: i32,
+    /// `wsmp` sample loop `(start, length)` when present.
+    wave_loop: Option<(u32, u32)>,
+    /// `wlnk` `ulTableIndex` — the `ptbl` cue index for the wave.
+    wave_index: u32,
+}
+
+/// One `LIST ins ` entry of a `RIFF DLS ` document: the bank/program the
+/// band references plus the regions a synthesizer would need.
+struct DlsInstrument {
+    /// `insh` `ulBank`.
+    bank: u32,
+    /// `insh` `ulInstrument` — the program number.
+    program: u32,
+    /// `LIST lrgn` regions.
+    regions: Vec<DlsRegion>,
+    /// `INFO`/`INAM` display name.
+    name: String,
+}
+
+/// One `LIST wave` entry of the `wvpl` wave pool.
+struct DlsWave {
+    /// The `ptbl` cue index — what a region's `wlnk` `ulTableIndex` selects.
+    /// Read once a synthesis path consumes downloaded instruments.
+    #[allow(dead_code)]
+    table_index: u32,
+    /// `fmt ` fields: channels, sample rate, bits per sample.
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    /// `wsmp` loop `(start, length)` in samples, when present.
+    wave_loop: Option<(u32, u32)>,
+    /// Byte range of the PCM payload (`data` chunk) within `Doc::data`.
+    data_off: usize,
+    data_len: usize,
+}
+
 /// A loaded DirectMusic document: the raw RIFF chunk bytes `Load` consumed
 /// plus the segment header fields sibling interfaces report back.
 #[derive(Default)]
@@ -566,6 +651,10 @@ struct Doc {
     repeats: u32,
     /// Tracks parsed out of the `LIST trkl` list.
     tracks: Vec<DocTrack>,
+    /// Instruments parsed out of a `RIFF DLS ` document's `LIST lins`.
+    instruments: Vec<DlsInstrument>,
+    /// Wave pool entries of a `RIFF DLS ` document.
+    waves: Vec<DlsWave>,
 }
 
 /// Documents keyed by the root object's interface address.
@@ -669,15 +758,28 @@ fn read_stream_chunk(ctx: &mut Context, pstm: u32) -> Vec<u8> {
 }
 
 /// Parse a consumed chunk into a `Doc`: `RIFF DMSG` chunks get their
-/// `segh` segment header fields lifted out for `GetLength`/`GetRepeats`.
+/// `segh` segment header fields lifted out for `GetLength`/`GetRepeats`;
+/// `RIFF DLS ` chunks get their `LIST lins` instruments and `wvpl` wave
+/// pool parsed for `IDirectMusicCollection::GetInstrument`.
 fn parse_doc(data: &[u8]) -> Doc {
     let mut doc = Doc {
         data: data.to_vec(),
         ..Default::default()
     };
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"DMSG" {
+    if data.len() < 12 || &data[0..4] != b"RIFF" {
         return doc;
     }
+    match &data[8..12] {
+        b"DMSG" => parse_dmsg(&mut doc, data),
+        b"DLS " => parse_dls(&mut doc, data),
+        _ => {}
+    }
+    doc
+}
+
+/// The `RIFF DMSG` walk `parse_doc` split out: `segh` fields and the
+/// `LIST trkl` track list.
+fn parse_dmsg(doc: &mut Doc, data: &[u8]) {
     let riff_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     let end = data.len().min(8usize.saturating_add(riff_size));
     let mut off = 12usize;
@@ -691,11 +793,212 @@ fn parse_doc(data: &[u8]) -> Doc {
             doc.length = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
         }
         if &data[off..off + 4] == b"LIST" && &data[body..body + 4] == b"trkl" {
-            parse_track_list(&mut doc, data, body + 4, body + size);
+            parse_track_list(doc, data, body + 4, body + size);
         }
         off = body.saturating_add(size).saturating_add(size & 1);
     }
-    doc
+}
+
+/// Iterate the `[start, end)` chunk headers inside `data`.
+fn each_chunk(data: &[u8], start: usize, end: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
+    let end = end.min(data.len());
+    let mut off = start;
+    std::iter::from_fn(move || {
+        while off + 8 <= end {
+            let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+            let at = off;
+            off = off
+                .saturating_add(8)
+                .saturating_add(size as usize)
+                .saturating_add(size as usize & 1);
+            if at + 8 + size as usize <= data.len() {
+                return Some((at, size));
+            }
+        }
+        None
+    })
+}
+
+/// `RIFF DLS `: collect the `LIST lins` instruments, the `ptbl` pool cues,
+/// and the `LIST wvpl` waves the instruments point at.
+fn parse_dls(doc: &mut Doc, data: &[u8]) {
+    let riff_end =
+        8usize.saturating_add(u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize);
+    let mut cues: Vec<u32> = Vec::new();
+    let mut wvpl_body = 0usize;
+    for (off, size) in each_chunk(data, 12, riff_end) {
+        let body = off + 8;
+        match &data[off..off + 4] {
+            b"LIST" if &data[body..body + 4] == b"lins" => {
+                parse_lins(&mut doc.instruments, data, body + 4, body + size as usize);
+            }
+            b"LIST" if &data[body..body + 4] == b"wvpl" => {
+                wvpl_body = body + 4;
+            }
+            b"ptbl" if size >= 8 => {
+                let count = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
+                cues = (0..count.min(4096))
+                    .filter_map(|i| {
+                        data.get(body + 8 + i as usize * 4..body + 12 + i as usize * 4)
+                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    // Cues are offsets into the `wvpl` data (past its `wvpl` tag); the wave
+    // at that spot supplies the format and the PCM payload's byte range.
+    for (index, &cue) in cues.iter().enumerate() {
+        let Some(wstart) = wvpl_body.checked_add(cue as usize) else {
+            continue;
+        };
+        if wstart + 12 > data.len()
+            || &data[wstart..wstart + 4] != b"LIST"
+            || &data[wstart + 8..wstart + 12] != b"wave"
+        {
+            continue;
+        }
+        let wend = wstart
+            + 8
+            + u32::from_le_bytes(data[wstart + 4..wstart + 8].try_into().unwrap()) as usize;
+        let mut wave = DlsWave {
+            table_index: index as u32,
+            channels: 0,
+            rate: 0,
+            bits: 0,
+            wave_loop: None,
+            data_off: 0,
+            data_len: 0,
+        };
+        for (off, size) in each_chunk(data, wstart + 12, wend) {
+            let body = off + 8;
+            match &data[off..off + 4] {
+                b"fmt " if size >= 16 => {
+                    wave.channels =
+                        u16::from_le_bytes(data[body + 2..body + 4].try_into().unwrap());
+                    wave.rate = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
+                    wave.bits = u16::from_le_bytes(data[body + 14..body + 16].try_into().unwrap());
+                }
+                b"wsmp" if size >= 0x24 => {
+                    let loop_start =
+                        u32::from_le_bytes(data[body + 20..body + 24].try_into().unwrap());
+                    let loop_len =
+                        u32::from_le_bytes(data[body + 32..body + 36].try_into().unwrap());
+                    wave.wave_loop = Some((loop_start, loop_len));
+                }
+                b"data" => {
+                    wave.data_off = body;
+                    wave.data_len = size as usize;
+                }
+                _ => {}
+            }
+        }
+        if wave.data_len != 0 {
+            doc.waves.push(wave);
+        }
+    }
+}
+
+/// `LIST lins` → each `LIST ins ` child parses into a `DlsInstrument`.
+fn parse_lins(out: &mut Vec<DlsInstrument>, data: &[u8], start: usize, end: usize) {
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        if &data[off..off + 4] == b"LIST" && &data[body..body + 4] == b"ins " {
+            out.push(parse_ins(data, body + 4, body + size as usize));
+        }
+    }
+}
+
+/// One `LIST ins ` body: `insh` carries `{cRegions, ulBank, ulInstrument}`,
+/// `LIST lrgn` the regions, and `INFO`/`INAM` the display name.
+fn parse_ins(data: &[u8], start: usize, end: usize) -> DlsInstrument {
+    let mut inst = DlsInstrument {
+        bank: 0,
+        program: 0,
+        regions: Vec::new(),
+        name: String::new(),
+    };
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        match &data[off..off + 4] {
+            b"insh" if size >= 12 => {
+                inst.bank = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
+                inst.program = u32::from_le_bytes(data[body + 8..body + 12].try_into().unwrap());
+            }
+            b"LIST" if &data[body..body + 4] == b"lrgn" => {
+                for (roff, rsize) in each_chunk(data, body + 4, body + size as usize) {
+                    let rbody = roff + 8;
+                    if &data[roff..roff + 4] == b"LIST" && &data[rbody..rbody + 4] == b"rgn " {
+                        inst.regions
+                            .push(parse_rgn(data, rbody + 4, rbody + rsize as usize));
+                    }
+                }
+            }
+            b"LIST" if &data[body..body + 4] == b"INFO" => {
+                for (noff, nsize) in each_chunk(data, body + 4, body + size as usize) {
+                    if &data[noff..noff + 4] == b"INAM" {
+                        let nbody = noff + 8;
+                        inst.name = String::from_utf8_lossy(
+                            &data[nbody..(nbody + nsize as usize).min(data.len())],
+                        )
+                        .trim_end_matches('\0')
+                        .to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    inst
+}
+
+/// One `LIST rgn ` body: `rgnh` key/velocity ranges, `wsmp` tuning, and
+/// `wlnk`'s pool index.
+fn parse_rgn(data: &[u8], start: usize, end: usize) -> DlsRegion {
+    let mut rgn = DlsRegion {
+        key_lo: 0,
+        key_hi: 0x7f,
+        vel_lo: 0,
+        vel_hi: 0x7f,
+        options: 0,
+        key_group: 0,
+        unity_note: 60,
+        fine_tune: 0,
+        attenuation: 0,
+        wave_loop: None,
+        wave_index: 0,
+    };
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        match &data[off..off + 4] {
+            b"rgnh" if size >= 12 => {
+                rgn.key_lo = u16::from_le_bytes(data[body..body + 2].try_into().unwrap());
+                rgn.key_hi = u16::from_le_bytes(data[body + 2..body + 4].try_into().unwrap());
+                rgn.vel_lo = u16::from_le_bytes(data[body + 4..body + 6].try_into().unwrap());
+                rgn.vel_hi = u16::from_le_bytes(data[body + 6..body + 8].try_into().unwrap());
+                rgn.options = u16::from_le_bytes(data[body + 8..body + 10].try_into().unwrap());
+                rgn.key_group = u16::from_le_bytes(data[body + 10..body + 12].try_into().unwrap());
+            }
+            b"wsmp" if size >= 20 => {
+                rgn.unity_note = u16::from_le_bytes(data[body + 4..body + 6].try_into().unwrap());
+                rgn.fine_tune = i16::from_le_bytes(data[body + 6..body + 8].try_into().unwrap());
+                rgn.attenuation = i32::from_le_bytes(data[body + 8..body + 12].try_into().unwrap());
+                if size >= 0x24 {
+                    let loop_start =
+                        u32::from_le_bytes(data[body + 20..body + 24].try_into().unwrap());
+                    let loop_len =
+                        u32::from_le_bytes(data[body + 32..body + 36].try_into().unwrap());
+                    rgn.wave_loop = Some((loop_start, loop_len));
+                }
+            }
+            b"wlnk" if size >= 12 => {
+                rgn.wave_index = u32::from_le_bytes(data[body + 8..body + 12].try_into().unwrap());
+            }
+            _ => {}
+        }
+    }
+    rgn
 }
 
 /// Walk a `LIST trkl` body: each `RIFF DMTK` child is a track whose `trkh`
@@ -797,6 +1100,46 @@ macro_rules! query_interface {
             ctx.indirect(return_addr)
         }
     };
+}
+
+/// The most recently created port: `directmusic::CreatePort` sets it and
+/// performances fall back to it when the game does not `AddPort`.
+static LAST_PORT: Mutex<u32> = Mutex::new(0);
+
+/// perf address -> port address, recorded by `AddPort`.
+static PERF_PORTS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+/// The port a performance forwards downloads to.
+fn perf_port(perf: u32) -> u32 {
+    PERF_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&perf)
+        .copied()
+        .unwrap_or_else(|| *LAST_PORT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// A band `DMRF` file reference resolved to a collection object's document
+/// key (the object doubles as the key; refs never drop, like a real
+/// loader's object cache).
+fn collection_doc(ctx: &mut Context, name: &str) -> Option<u32> {
+    static CACHE: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+    let key = name.to_ascii_lowercase();
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&doc) = cache.get(&key) {
+            return Some(doc);
+        }
+    }
+    let data = loader::resolve_content_file(name)?;
+    let vtable = collection::get_vtable(ctx);
+    let obj = new_doc_object(ctx, vtable, 0)?;
+    docs().insert(obj, parse_doc(&data));
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, obj);
+    Some(obj)
 }
 
 pub mod performance {
@@ -902,22 +1245,65 @@ pub mod performance {
     stub_out!(GetNotificationPMsg_stub, 2, 1);
     stub!(AddNotificationType_stub, 2);
     stub!(RemoveNotificationType_stub, 2);
-    stub!(AddPort_stub, 2);
-    stub!(RemovePort_stub, 2);
+
+    /// AddPort(this, pPort): record the performance's port so the
+    /// download path knows where instruments go.
+    #[allow(non_snake_case)]
+    pub fn AddPort_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let port = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        if port != 0 {
+            PERF_PORTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(this, port);
+        }
+        log::debug!("dmusic perf AddPort this={this:#x} port={port:#x} (ret={return_addr:#x})");
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// RemovePort(this, pPort): drop the recorded mapping.
+    #[allow(non_snake_case)]
+    pub fn RemovePort_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        PERF_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&this);
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
     stub!(AssignPChannelBlock_stub, 4);
     stub!(AssignPChannel_stub, 5);
 
-    /// PChannelInfo(this, dwPChannel, ppPort, pdwGroup, pdwMChannel).
+    /// PChannelInfo(this, dwPChannel, ppPort, pdwGroup, pdwMChannel): report
+    /// the performance's port and mirror the pchannel as the MIDI channel.
     #[allow(non_snake_case)]
     pub fn PChannelInfo_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let pchannel = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let port = perf_port(this);
+        let outs = [
+            ctx.memory.read::<u32>(esp.wrapping_add(12)),
+            ctx.memory.read::<u32>(esp.wrapping_add(16)),
+            ctx.memory.read::<u32>(esp.wrapping_add(20)),
+        ];
+        let vals = [port, 0, pchannel];
         let mut ret = S_OK;
-        for k in 2..=4 {
-            let out = ctx.memory.read::<u32>(esp.wrapping_add((k + 1) * 4));
+        for (out, val) in outs.into_iter().zip(vals) {
             if out != 0
                 && crate::Ptr::<u32>::new(out)
-                    .write(&mut ctx.memory, 0)
+                    .write(&mut ctx.memory, val)
                     .is_none()
             {
                 ret = E_POINTER;
@@ -928,7 +1314,39 @@ pub mod performance {
         ctx.indirect(return_addr)
     }
 
-    stub_out!(DownloadInstrument_stub, 8, 3);
+    /// DownloadInstrument(this, pInstrument, dwPChannel,
+    /// ppDownloadedInstrument, pNoteRanges, dwNumNoteRanges, ppPort,
+    /// pdwGroup, pdwMChannel): forward to the performance's port like the
+    /// real performance does; the out params report where it went.
+    #[allow(non_snake_case)]
+    pub fn DownloadInstrument_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let p_inst = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let pchannel = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let pp_downloaded = ctx.memory.read::<u32>(esp.wrapping_add(16));
+        let pp_port = ctx.memory.read::<u32>(esp.wrapping_add(28));
+        let p_group = ctx.memory.read::<u32>(esp.wrapping_add(32));
+        let p_mchannel = ctx.memory.read::<u32>(esp.wrapping_add(36));
+        let port = perf_port(this);
+        let mut ret = port_download_instrument(ctx, port, p_inst, pchannel, pp_downloaded);
+        for (out, val) in [(pp_port, port), (p_group, 0), (p_mchannel, pchannel)] {
+            if out != 0
+                && crate::Ptr::<u32>::new(out)
+                    .write(&mut ctx.memory, val)
+                    .is_none()
+            {
+                ret = E_POINTER;
+            }
+        }
+        log::debug!(
+            "dmusic perf DownloadInstrument inst={p_inst:#x} pchannel={pchannel:#x} port={port:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(10 * 4);
+        ctx.indirect(return_addr)
+    }
     stub!(Invalidate_stub, 3);
     stub!(GetParam_stub, 7);
     stub!(SetParam_stub, 6);
@@ -1068,6 +1486,7 @@ pub mod directmusic {
             let vtable = super::port::get_vtable(ctx);
             match new_object(ctx, vtable) {
                 Some(port) => {
+                    *LAST_PORT.lock().unwrap_or_else(|e| e.into_inner()) = port;
                     if crate::Ptr::<u32>::new(pp_port)
                         .write(&mut ctx.memory, port)
                         .is_none()
@@ -1133,6 +1552,122 @@ pub mod directmusic {
     );
 }
 
+/// What the emulated port holds after a download: which instruments it has
+/// and which pchannel maps to which patch.
+#[derive(Default)]
+struct PortState {
+    /// `(patch, collection doc)` pairs downloaded to the port.
+    instruments: Vec<(u32, u32)>,
+    /// `pchannel -> patch` assignments from `perf::DownloadInstrument`.
+    channels: BTreeMap<u32, u32>,
+}
+
+/// port address -> its downloaded state.
+static PORT_STATE: Mutex<BTreeMap<u32, PortState>> = Mutex::new(BTreeMap::new());
+
+/// Record `(patch, coll_doc)` as downloaded on `port` and assign `pchannel`
+/// to it when nonzero (pchannel 0 means "just download, don't assign").
+fn port_download(port: u32, patch: u32, coll_doc: u32, pchannel: u32) {
+    let mut ports = PORT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = ports.entry(port).or_default();
+    if !st.instruments.contains(&(patch, coll_doc)) {
+        st.instruments.push((patch, coll_doc));
+    }
+    if pchannel != 0 {
+        st.channels.insert(pchannel, patch);
+    }
+}
+
+/// `download_instrument` shared by the performance and port vtable stubs:
+/// `inst` is an instrument object (`{vtable, patch, doc}`); record it on
+/// `port` and hand back a downloaded-instrument object.
+fn port_download_instrument(
+    ctx: &mut Context,
+    port: u32,
+    inst: u32,
+    pchannel: u32,
+    pp_downloaded: u32,
+) -> u32 {
+    let patch = crate::Ptr::<u32>::new(inst.wrapping_add(4))
+        .read(&ctx.memory)
+        .unwrap_or(0);
+    let doc = crate::Ptr::<u32>::new(inst.wrapping_add(8))
+        .read(&ctx.memory)
+        .unwrap_or(0);
+    port_download(port, patch, doc, pchannel);
+    if pp_downloaded != 0 {
+        let vtable = downloaded::get_vtable(ctx);
+        let Some(obj) = new_object(ctx, vtable) else {
+            return E_OUTOFMEMORY;
+        };
+        if crate::Ptr::<u32>::new(pp_downloaded)
+            .write(&mut ctx.memory, obj)
+            .is_none()
+        {
+            return E_POINTER;
+        }
+    }
+    S_OK
+}
+
+/// The band/track download path: `coll_doc`'s `find_index` match for
+/// `patch` goes to `perf`'s port on `pchannel`. Returns the matched
+/// region count for logging.
+fn download_band_instrument(perf: u32, coll_doc: u32, patch: u32, pchannel: u32) -> Option<usize> {
+    let regions = {
+        let docs = docs();
+        docs.get(&coll_doc)
+            .and_then(|d| collection::find_index(d, patch))
+            .map(|i| docs[&coll_doc].instruments[i].regions.len())
+    }?;
+    let port = perf_port(perf);
+    port_download(port, patch, coll_doc, pchannel);
+    Some(regions)
+}
+
+/// Download a band's instrument list onto `perf`'s port: each `DMRF` file
+/// reference resolves to a loaded collection doc; the `bins` patch and
+/// `dwPChannel` are recorded on the port.
+fn download_instruments(ctx: &mut Context, perf: u32, instruments: &[band::DmbdInstrument]) {
+    for inst in instruments {
+        if inst.file_name.is_empty() {
+            continue;
+        }
+        let Some(coll) = collection_doc(ctx, &inst.file_name) else {
+            log::debug!("dmusic instrument file={:?} unresolved", inst.file_name);
+            continue;
+        };
+        match download_band_instrument(perf, coll, inst.patch, inst.channel) {
+            Some(regions) => log::debug!(
+                "dmusic instrument {:?} patch={:#x} pchannel={:#x} regions={regions} downloaded",
+                inst.file_name,
+                inst.patch,
+                inst.channel
+            ),
+            None => log::debug!(
+                "dmusic instrument {:?} patch={:#x} not found in collection",
+                inst.file_name,
+                inst.patch
+            ),
+        }
+    }
+}
+
+/// `IDirectMusicDownloadedInstrument`: the token `DownloadInstrument` hands
+/// back. IUnknown-only on the vtable like the real one.
+pub mod downloaded {
+    use super::*;
+
+    query_interface!(QueryInterface_stub, &[IID_IDirectMusicDownloadedInstrument]);
+
+    vtable!(
+        DOWNLOADED_VTABLE,
+        get_vtable,
+        0xfafb_0000,
+        [QueryInterface_stub, AddRef_stub, Release_stub]
+    );
+}
+
 pub mod port {
     use super::*;
 
@@ -1140,7 +1675,25 @@ pub mod port {
     stub!(PlayBuffer_stub, 2);
     stub!(SetReadNotificationHandle_stub, 2);
     stub!(Read_stub, 2);
-    stub_out!(DownloadInstrument_stub, 5, 2);
+
+    /// DownloadInstrument(this, pInstrument, ppDownloadedInstrument,
+    /// pNoteRanges, dwNumNoteRanges): record the instrument on the port and
+    /// hand back a downloaded-instrument token.
+    #[allow(non_snake_case)]
+    pub fn DownloadInstrument_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let inst = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let pp_downloaded = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let ret = port_download_instrument(ctx, this, inst, 0, pp_downloaded);
+        log::debug!(
+            "dmusic port DownloadInstrument inst={inst:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(6 * 4);
+        ctx.indirect(return_addr)
+    }
     stub!(UnloadInstrument_stub, 2);
     stub_out!(GetLatencyClock_stub, 2, 1);
     stub_out!(GetRunningStats_stub, 2, 1);
@@ -1331,6 +1884,9 @@ pub mod music_object {
             ) {
                 let doc = doc_of(ctx, this);
                 ret = super::segment::create_for(ctx, riid, ppv, doc);
+            } else if iid == IID_IDirectMusicCollection {
+                let doc = doc_of(ctx, this);
+                ret = super::collection::create_for(ctx, riid, ppv, doc);
             } else if iid == IID_IPersistStream || iid == IID_IPersist {
                 let doc = doc_of(ctx, this);
                 ret = super::persist_stream::create_for(ctx, riid, ppv, doc);
@@ -1576,6 +2132,9 @@ pub mod persist_stream {
             ) {
                 let doc = doc_of(ctx, this);
                 ret = super::segment::create_for(ctx, riid, ppv, doc);
+            } else if iid == IID_IDirectMusicCollection {
+                let doc = doc_of(ctx, this);
+                ret = super::collection::create_for(ctx, riid, ppv, doc);
             } else if iid == IID_IDirectMusicObject {
                 let doc = doc_of(ctx, this);
                 ret = super::music_object::create_for(ctx, riid, ppv, doc);
@@ -1642,6 +2201,8 @@ pub mod persist_stream {
             ],
         ) {
             super::segment::create_for(ctx, riid, ppv, doc)
+        } else if iid == IID_IDirectMusicCollection {
+            super::collection::create_for(ctx, riid, ppv, doc)
         } else if iid == IID_IDirectMusicObject {
             super::music_object::create_for(ctx, riid, ppv, doc)
         } else if ppv_out.write(&mut ctx.memory, 0).is_none() {
@@ -1688,6 +2249,9 @@ pub mod segment {
             } else if iid == IID_IDirectMusicObject {
                 let doc = doc_of(ctx, this);
                 ret = super::music_object::create_for(ctx, riid, ppv, doc);
+            } else if iid == IID_IDirectMusicCollection {
+                let doc = doc_of(ctx, this);
+                ret = super::collection::create_for(ctx, riid, ppv, doc);
             } else if iid == IID_IPersistStream || iid == IID_IPersist {
                 let doc = doc_of(ctx, this);
                 ret = super::persist_stream::create_for(ctx, riid, ppv, doc);
@@ -2075,15 +2639,17 @@ pub mod track {
     }
 
     /// SetParam(this, rguidType, dwGroupBits, pParam): `GUID_Download` on a
-    /// band track parses the embedded `RIFF DMBD`'s instrument list (the
-    /// same walk `band::Download` does for a standalone `.bnd`). Other
-    /// params are accepted silently.
+    /// band track parses the embedded `RIFF DMBD`'s instrument list and
+    /// downloads each onto the performance `pParam` carries (the same work
+    /// `band::Download` does for a standalone `.bnd`). Other params are
+    /// accepted silently.
     #[allow(non_snake_case)]
     pub fn SetParam_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
         let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let rguid = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let perf = ctx.memory.read::<u32>(esp.wrapping_add(16));
         let doc = ctx.memory.read::<u32>(this.wrapping_add(4));
         let idx = ctx.memory.read::<u32>(this.wrapping_add(8));
         let instruments = if read_guid(ctx, rguid) == Some(GUID_Download) {
@@ -2092,15 +2658,19 @@ pub mod track {
                 .and_then(|d| {
                     d.tracks.get(idx as usize).and_then(|t| {
                         track_dmbd(&d.data, t.data_off, t.data_len)
-                            .map(|b| super::band::dmbd_instruments(b).len())
+                            .map(super::band::dmbd_instruments)
                     })
                 })
-                .unwrap_or(0)
+                .unwrap_or_default()
         } else {
-            0
+            Vec::new()
         };
+        if !instruments.is_empty() {
+            super::download_instruments(ctx, perf, &instruments);
+        }
         log::debug!(
-            "dmusic track SetParam this={this:#x} band_instruments={instruments} (ret={return_addr:#x})"
+            "dmusic track SetParam this={this:#x} band_instruments={} (ret={return_addr:#x})",
+            instruments.len()
         );
         ctx.cpu.regs.eax = S_OK;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(5 * 4);
@@ -2175,9 +2745,72 @@ pub mod loader {
 
     query_interface!(QueryInterface_stub, &[IID_IDirectMusicLoader]);
 
-    /// GetObject(this, pDesc, riid, ppv): create a dummy `IDirectMusicSegment`
-    /// for segment requests so callers like `OpenSegmentFile` can proceed even
-    /// when the underlying `.sgt` file is missing.
+    /// Read a caller-supplied `DMUS_OBJECTDESC`: `(valid bits, guidObject,
+    /// guidClass, wszFileName)`. Fields are only meaningful when
+    /// `dwValidData` marks them; `wszFileName` is a 260-unit UTF-16 string
+    /// at +312.
+    fn read_object_desc(
+        ctx: &Context,
+        p_desc: u32,
+    ) -> (u32, Option<GUID>, Option<GUID>, Option<String>) {
+        if !crate::ddraw::guest_range(ctx, p_desc, DMUS_OBJECTDESC_SIZE) {
+            return (0, None, None, None);
+        }
+        let valid = crate::Ptr::<u32>::new(p_desc.wrapping_add(4))
+            .read(&ctx.memory)
+            .unwrap_or(0);
+        let object = if valid & DMUS_OBJ_OBJECT != 0 {
+            crate::Ptr::<GUID>::new(p_desc.wrapping_add(8)).read(&ctx.memory)
+        } else {
+            None
+        };
+        let class = if valid & DMUS_OBJ_CLASS != 0 {
+            crate::Ptr::<GUID>::new(p_desc.wrapping_add(DMUS_OBJECTDESC_CLASS_OFFSET))
+                .read(&ctx.memory)
+        } else {
+            None
+        };
+        let file = if valid & DMUS_OBJ_FILENAME != 0
+            && crate::ddraw::guest_range(
+                ctx,
+                p_desc.wrapping_add(DMUS_OBJECTDESC_FILENAME),
+                DMUS_OBJECTDESC_FILENAME_LEN * 2,
+            ) {
+            let mut units = Vec::new();
+            for i in 0..DMUS_OBJECTDESC_FILENAME_LEN {
+                let unit =
+                    crate::Ptr::<u16>::new(p_desc.wrapping_add(DMUS_OBJECTDESC_FILENAME + i * 2))
+                        .read(&ctx.memory);
+                match unit {
+                    Some(0) | None => break,
+                    Some(u) => units.push(u),
+                }
+            }
+            (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+        } else {
+            None
+        };
+        (valid, object, class, file)
+    }
+
+    /// Resolve a content file the descriptor names: the plain filesystem view
+    /// `kernel32` file calls get first, then the game's packed archives.
+    pub(crate) fn resolve_content_file(name: &str) -> Option<Vec<u8>> {
+        let resolved = crate::kernel32::file::resolve_path(name);
+        if let Ok(data) = host::fs::read(&resolved) {
+            return Some(data);
+        }
+        let data = crate::ar::member(name);
+        if data.is_none() {
+            log::debug!("dmusic loader could not resolve file {name:?}");
+        }
+        data
+    }
+
+    /// GetObject(this, pDesc, riid, ppv): build an object for the requested
+    /// interface, honoring the descriptor's `guidClass` and loading
+    /// `wszFileName` content (filesystem first, then the `mm2aud.ar`-style
+    /// archives) so collection/band requests get real data.
     #[allow(non_snake_case)]
     pub fn GetObject_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
@@ -2185,41 +2818,57 @@ pub mod loader {
         let p_desc = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let riid = ctx.memory.read::<u32>(esp.wrapping_add(12));
         let ppv = ctx.memory.read::<u32>(esp.wrapping_add(16));
-        let iid = if riid != 0 {
-            crate::Ptr::<GUID>::new(riid).read(&ctx.memory)
-        } else {
-            None
-        };
-        let mut ret = E_FAIL;
+        let iid = read_guid(ctx, riid);
+        let (valid, object, class, file) = read_object_desc(ctx, p_desc);
         log::debug!(
-            "dmusic loader GetObject p_desc={p_desc:#x} riid={riid:#x} iid={iid:?} ppv={ppv:#x}"
+            "dmusic loader GetObject p_desc={p_desc:#x} valid={valid:#x} object={object:?} class={class:?} file={file:?} iid={iid:?} ppv={ppv:#x}"
         );
-
+        let Some(iid) = iid else {
+            let _ = crate::Ptr::<u32>::new(ppv).write(&mut ctx.memory, 0);
+            ctx.cpu.regs.eax = E_NOINTERFACE;
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(5 * 4);
+            return ctx.indirect(return_addr);
+        };
         if !crate::ddraw::guest_range(ctx, ppv, 4) {
-            ret = E_POINTER;
+            ctx.cpu.regs.eax = E_POINTER;
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(5 * 4);
+            return ctx.indirect(return_addr);
+        }
+        let data = file.as_deref().and_then(resolve_content_file);
+        let class = class.unwrap_or(CLSID_DirectMusicSegment);
+        let ret = if iid == IID_IDirectMusicObject || iid == IID_IUnknown {
+            dmusic_obj::create(ctx, riid, ppv, class)
+        } else if iid == IID_IPersistStream || iid == IID_IPersist {
+            persist_stream::create(ctx, riid, ppv)
+        } else if iid_matches(
+            &iid,
+            &[
+                IID_IDirectMusicSegment,
+                IID_IDirectMusicSegment2,
+                IID_IDirectMusicSegment8,
+            ],
+        ) {
+            segment::create(ctx, riid, ppv)
+        } else if iid == IID_IDirectMusicCollection {
+            collection::create(ctx, riid, ppv)
+        } else if iid == IID_IDirectMusicBand {
+            band::create(ctx, riid, ppv)
+        } else if iid == IID_IDirectMusicStyle {
+            style::create(ctx, riid, ppv)
+        } else if iid == IID_IDirectMusicChordMap {
+            chordmap::create(ctx, riid, ppv)
         } else {
-            let mut wants_segment = false;
-            if let Some(iid) = read_guid(ctx, riid)
-                && (iid == IID_IDirectMusicSegment
-                    || iid == IID_IDirectMusicSegment2
-                    || iid == IID_IDirectMusicSegment8
-                    || iid == IID_IDirectMusicObject
-                    || iid == IID_IPersistStream
-                    || iid == IID_IPersist)
-            {
-                wants_segment = true;
-            }
-            if !wants_segment
-                && p_desc >= 0x1000
-                && let Some(class) =
-                    crate::Ptr::<GUID>::new(p_desc.saturating_add(24)).read(&ctx.memory)
-                && class == CLSID_DirectMusicSegment
-            {
-                wants_segment = true;
-            }
-            if wants_segment {
-                ret = super::segment::create(ctx, riid, ppv);
-            }
+            let _ = crate::Ptr::<u32>::new(ppv).write(&mut ctx.memory, 0);
+            E_NOINTERFACE
+        };
+        // Attach the loaded bytes to the fresh object's document key so
+        // every sibling interface shares them.
+        if ret == S_OK
+            && let Some(data) = data
+            && let Some(obj) = crate::Ptr::<u32>::new(ppv).read(&ctx.memory)
+            && obj != 0
+        {
+            docs().insert(obj, parse_doc(&data));
         }
         log::debug!("dmusic loader GetObject (ret={return_addr:#x}) = {ret:#x}");
         ctx.cpu.regs.eax = ret;
@@ -2447,6 +3096,10 @@ pub mod dmusic_obj {
                 ret = super::persist_stream::create_for(ctx, riid, ppv, this);
             } else if class == Some(CLSID_DirectMusicBand) && iid == IID_IDirectMusicBand {
                 ret = super::band::create_for(ctx, riid, ppv, this);
+            } else if class == Some(CLSID_DirectMusicCollection)
+                && iid == IID_IDirectMusicCollection
+            {
+                ret = super::collection::create_for(ctx, riid, ppv, this);
             } else if class == Some(CLSID_DirectMusicStyle) && iid == IID_IDirectMusicStyle {
                 ret = super::style::create(ctx, riid, ppv);
             } else if class == Some(CLSID_DirectMusicChordMap) && iid == IID_IDirectMusicChordMap {
@@ -2513,6 +3166,8 @@ pub mod dmusic_obj {
             super::persist_stream::create(ctx, riid, ppv)
         } else if class == CLSID_DirectMusicBand && iid == IID_IDirectMusicBand {
             super::band::create(ctx, riid, ppv)
+        } else if class == CLSID_DirectMusicCollection && iid == IID_IDirectMusicCollection {
+            super::collection::create(ctx, riid, ppv)
         } else if class == CLSID_DirectMusicStyle && iid == IID_IDirectMusicStyle {
             super::style::create(ctx, riid, ppv)
         } else if class == CLSID_DirectMusicChordMap && iid == IID_IDirectMusicChordMap {
@@ -2644,27 +3299,21 @@ pub mod band {
         String::new()
     }
 
-    /// Download(this, pPerformance): walk the loaded band document's
-    /// instrument list. Actual instrument synthesis is not emulated yet;
-    /// reporting the instruments keeps the band's load meaningful for
-    /// callers and tests.
+    /// Download(this, pPerformance): resolve each instrument's `DMRF`
+    /// `.dls` reference to a collection, match the `bins` patch to an
+    /// `insh` bank/program, and download it onto the performance's port
+    /// under the instrument's `dwPChannel`.
     #[allow(non_snake_case)]
     pub fn Download_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
         let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let perf = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let instruments = docs()
             .get(&doc_of(ctx, this))
             .map(|d| dmbd_instruments(&d.data))
             .unwrap_or_default();
-        for inst in &instruments {
-            log::debug!(
-                "dmusic band Download instrument patch={:#x} channel={:#x} file={:?}",
-                inst.patch,
-                inst.channel,
-                inst.file_name
-            );
-        }
+        download_instruments(ctx, perf, &instruments);
         log::debug!(
             "dmusic band Download this={this:#x} instruments={} (ret={return_addr:#x})",
             instruments.len()
@@ -2864,12 +3513,358 @@ pub mod chordmap {
     }
 }
 
+/// `IDirectMusicCollection`: the `.dls` downloads the game's bands point at.
+/// The object is doc-linked so the `RIFF DLS ` a `IPersistStream::Load` or
+/// the loader's file path produced is shared by every sibling interface.
+pub mod collection {
+    use super::*;
+
+    /// `DMUS_E_INVALIDPATCH` — the patch no instrument in the collection
+    /// matches.
+    const DMUS_E_INVALIDPATCH: u32 = 0x8417_1167;
+
+    /// Decode a `dwPatch` (band `bins`/`GetInstrument` argument) into the
+    /// `(bank, program)` an `insh` header carries. MM2's authored bands use
+    /// `(bank << 8) | program`; the DLS standard splits bank LSB at bits
+    /// 16..23. Try both, preferring the MM2 layout.
+    pub(super) fn find_index(doc: &Doc, patch: u32) -> Option<usize> {
+        let decodes = [
+            ((patch >> 8) & 0xff, patch & 0xff),
+            ((patch >> 16) & 0x7f, patch & 0x7f),
+            (0, patch & 0x7f),
+        ];
+        for (bank, program) in decodes {
+            if let Some(i) = doc
+                .instruments
+                .iter()
+                .position(|i| i.bank == bank && i.program == program)
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// QueryInterface: the collection interface returns `this`; the
+    /// `IDirectMusicObject`/`IPersistStream` siblings delegate to doc-linked
+    /// objects like the segment's QI does.
+    #[allow(non_snake_case)]
+    pub fn QueryInterface_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let riid = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let ppv = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let mut ret = S_OK;
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            ret = E_POINTER;
+        } else if let Some(iid) = read_guid(ctx, riid) {
+            if iid_matches(&iid, &[IID_IDirectMusicCollection]) {
+                if crate::Ptr::<u32>::new(ppv)
+                    .write(&mut ctx.memory, this)
+                    .is_none()
+                {
+                    ret = E_POINTER;
+                } else {
+                    add_ref_object(this);
+                }
+            } else if iid == IID_IDirectMusicObject {
+                let doc = doc_of(ctx, this);
+                ret = super::music_object::create_for(ctx, riid, ppv, doc);
+            } else if iid == IID_IPersistStream || iid == IID_IPersist {
+                let doc = doc_of(ctx, this);
+                ret = super::persist_stream::create_for(ctx, riid, ppv, doc);
+            } else {
+                if crate::Ptr::<u32>::new(ppv)
+                    .write(&mut ctx.memory, 0)
+                    .is_none()
+                {
+                    ret = E_POINTER;
+                } else {
+                    ret = E_NOINTERFACE;
+                }
+            }
+        } else {
+            let _ = crate::Ptr::<u32>::new(ppv).write(&mut ctx.memory, 0);
+            ret = E_POINTER;
+        }
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// GetInstrument(this, dwPatch, ppInstrument): match the loaded
+    /// collection's `insh` bank/program against the patch and hand back an
+    /// `IDirectMusicInstrument` bound to the document.
+    #[allow(non_snake_case)]
+    pub fn GetInstrument_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let patch = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let ppv = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let doc = doc_of(ctx, this);
+        let found = docs()
+            .get(&doc)
+            .and_then(|d| find_index(d, patch))
+            .map(|i| i as u32);
+        let ret = match found {
+            Some(_) => super::instrument::create(ctx, ppv, patch, doc),
+            None => {
+                if crate::Ptr::<u32>::new(ppv)
+                    .write(&mut ctx.memory, 0)
+                    .is_none()
+                {
+                    E_POINTER
+                } else {
+                    DMUS_E_INVALIDPATCH
+                }
+            }
+        };
+        log::debug!(
+            "dmusic collection GetInstrument this={this:#x} patch={patch:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// EnumInstrument(this, dwIndex, pdwPatch, pwszName, dwNameLength):
+    /// report the index-th instrument's patch and name; `S_FALSE` past the
+    /// end, like the real collection.
+    #[allow(non_snake_case)]
+    pub fn EnumInstrument_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let index = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let p_patch = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let p_name = ctx.memory.read::<u32>(esp.wrapping_add(16));
+        let name_len = ctx.memory.read::<u32>(esp.wrapping_add(20));
+        let doc = doc_of(ctx, this);
+        let docs = docs();
+        let found = docs
+            .get(&doc)
+            .and_then(|d| d.instruments.get(index as usize));
+        let mut ret = S_OK;
+        match found {
+            Some(inst) => {
+                let patch = (inst.bank << 8) | inst.program;
+                if p_patch != 0
+                    && crate::Ptr::<u32>::new(p_patch)
+                        .write(&mut ctx.memory, patch)
+                        .is_none()
+                {
+                    ret = E_POINTER;
+                }
+                if p_name != 0 {
+                    for (i, unit) in inst
+                        .name
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .take(name_len as usize)
+                        .enumerate()
+                    {
+                        if crate::Ptr::<u16>::new(p_name.wrapping_add(i as u32 * 2))
+                            .write(&mut ctx.memory, unit)
+                            .is_none()
+                        {
+                            ret = E_POINTER;
+                            break;
+                        }
+                    }
+                }
+            }
+            None => ret = S_FALSE,
+        }
+        log::debug!(
+            "dmusic collection EnumInstrument idx={index} (ret={return_addr:#x}) = {ret:#x}"
+        );
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(6 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    vtable!(
+        COLLECTION_VTABLE,
+        get_vtable,
+        0xfafc_e000,
+        [
+            QueryInterface_stub,
+            AddRef_stub,
+            Release_stub,
+            GetInstrument_stub,
+            EnumInstrument_stub,
+        ]
+    );
+
+    pub fn create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
+        create_for(ctx, riid, ppv, 0)
+    }
+
+    /// `create` for a sibling interface on an existing object: the new
+    /// collection shares `doc`'s loaded `.dls` data.
+    pub fn create_for(ctx: &mut Context, riid: u32, ppv: u32, doc: u32) -> u32 {
+        create_doc(
+            ctx,
+            riid,
+            ppv,
+            &[IID_IDirectMusicCollection],
+            get_vtable,
+            doc,
+        )
+    }
+}
+
+/// `IDirectMusicInstrument`: a patch entry inside a collection. The object
+/// body is `{vtable, patch, doc}` so `GetPatch`/`SetPatch` round-trip and a
+/// later download step can find the regions.
+pub mod instrument {
+    use super::*;
+
+    /// The patch field offset in the object body.
+    const PATCH_OFF: u32 = 4;
+    const BODY: u32 = 4 + 4 + 4;
+
+    /// QueryInterface: `IDirectMusicInstrument` and `IUnknown` return `this`.
+    #[allow(non_snake_case)]
+    pub fn QueryInterface_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let riid = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let ppv = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let mut ret = S_OK;
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            ret = E_POINTER;
+        } else if let Some(iid) = read_guid(ctx, riid) {
+            if iid_matches(&iid, &[IID_IDirectMusicInstrument]) {
+                if crate::Ptr::<u32>::new(ppv)
+                    .write(&mut ctx.memory, this)
+                    .is_none()
+                {
+                    ret = E_POINTER;
+                } else {
+                    add_ref_object(this);
+                }
+            } else {
+                if crate::Ptr::<u32>::new(ppv)
+                    .write(&mut ctx.memory, 0)
+                    .is_none()
+                {
+                    ret = E_POINTER;
+                } else {
+                    ret = E_NOINTERFACE;
+                }
+            }
+        } else {
+            let _ = crate::Ptr::<u32>::new(ppv).write(&mut ctx.memory, 0);
+            ret = E_POINTER;
+        }
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// GetPatch(this, pdwPatch): the patch the instrument was created for.
+    #[allow(non_snake_case)]
+    pub fn GetPatch_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let out = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let patch = crate::Ptr::<u32>::new(this.wrapping_add(PATCH_OFF)).read(&ctx.memory);
+        let mut ret = S_OK;
+        match (out != 0, patch) {
+            (true, Some(patch)) => {
+                if crate::Ptr::<u32>::new(out)
+                    .write(&mut ctx.memory, patch)
+                    .is_none()
+                {
+                    ret = E_POINTER;
+                }
+            }
+            _ => ret = E_POINTER,
+        }
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// SetPatch(this, dwPatch): update the stored patch.
+    #[allow(non_snake_case)]
+    pub fn SetPatch_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let patch = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let ret = match crate::Ptr::<u32>::new(this.wrapping_add(PATCH_OFF))
+            .write(&mut ctx.memory, patch)
+        {
+            Some(_) => S_OK,
+            None => E_POINTER,
+        };
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    vtable!(
+        INSTRUMENT_VTABLE,
+        get_vtable,
+        0xfafc_f000,
+        [
+            QueryInterface_stub,
+            AddRef_stub,
+            Release_stub,
+            GetPatch_stub,
+            SetPatch_stub,
+        ]
+    );
+
+    /// Allocate an instrument object for `patch` bound to collection `doc`.
+    pub fn create(ctx: &mut Context, ppv: u32, patch: u32, doc: u32) -> u32 {
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            return E_POINTER;
+        }
+        let out = crate::Ptr::<u32>::new(ppv);
+        let vtable = get_vtable(ctx);
+        if vtable == 0 {
+            if out.write(&mut ctx.memory, 0).is_none() {
+                return E_POINTER;
+            }
+            return E_OUTOFMEMORY;
+        }
+        let kernel32 = kernel32::lock();
+        let addr = match kernel32.process_heap.try_alloc(&mut ctx.memory, BODY) {
+            Some(a) => a,
+            None => {
+                drop(kernel32);
+                if out.write(&mut ctx.memory, 0).is_none() {
+                    return E_POINTER;
+                }
+                return E_OUTOFMEMORY;
+            }
+        };
+        drop(kernel32);
+        ctx.memory.write::<u32>(addr, vtable);
+        ctx.memory.write::<u32>(addr + PATCH_OFF, patch);
+        ctx.memory.write::<u32>(addr + 8, doc);
+        register_object(addr);
+        if out.write(&mut ctx.memory, addr).is_none() {
+            return E_POINTER;
+        }
+        S_OK
+    }
+}
+
 /// `CoCreateInstance` entry for a DirectMusic content class. Returns `Some(hr)`
 /// for a class the emulation answers, `None` for anything else.
 pub fn create_object(ctx: &mut Context, riid: u32, ppv: u32, clsid: GUID) -> Option<u32> {
     let known = clsid == CLSID_DirectMusicStyle
         || clsid == CLSID_DirectMusicBand
         || clsid == CLSID_DirectMusicChordMap
+        || clsid == CLSID_DirectMusicCollection
         || is_track_class(clsid);
     if !known {
         return None;
@@ -3340,5 +4335,205 @@ mod tests {
         write_guid(&mut ctx, RIID, &IID_IDirectMusicObject);
         let other = GUID::new(0x1234_5678, 0, 0, [0; 8]);
         assert_eq!(create_object(&mut ctx, RIID, PPV, other), None);
+    }
+
+    /// Build a minimal `RIFF DLS ` document: `lins` instruments plus a `ptbl`
+    /// cue pointing at one `wvpl` wave.
+    fn dls_fixture() -> Vec<u8> {
+        fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut c = tag.to_vec();
+            c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            c.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        }
+        fn list(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut inner = tag.to_vec();
+            inner.extend_from_slice(body);
+            chunk(b"LIST", &inner)
+        }
+        // One region: keys 0-0x7f, velocity 0-0x7f, wsmp unity 60, wlnk -> cue 0.
+        let mut rgnh = Vec::new();
+        rgnh.extend_from_slice(&[0u8, 0, 0x7f, 0, 0, 0, 0x7f, 0, 0, 0, 0, 0]);
+        let mut wsmp = Vec::new();
+        wsmp.extend_from_slice(&20u32.to_le_bytes()); // cbSize
+        wsmp.extend_from_slice(&60u16.to_le_bytes()); // usUnityNote
+        wsmp.extend_from_slice(&0i16.to_le_bytes()); // sFineTune
+        wsmp.extend_from_slice(&0i32.to_le_bytes()); // lAttenuation
+        wsmp.extend_from_slice(&0u32.to_le_bytes()); // fulOptions
+        wsmp.extend_from_slice(&0u32.to_le_bytes()); // cSampleLoops
+        let mut wlnk = Vec::new();
+        wlnk.extend_from_slice(&0u32.to_le_bytes()); // fulOptions
+        wlnk.extend_from_slice(&0u16.to_le_bytes()); // usPhase
+        wlnk.extend_from_slice(&0u32.to_le_bytes()); // ulChannel
+        wlnk.extend_from_slice(&0u32.to_le_bytes()); // ulTableIndex
+        let rgn_body = [
+            &chunk(b"rgnh", &rgnh)[..],
+            &chunk(b"wsmp", &wsmp)[..],
+            &chunk(b"wlnk", &wlnk)[..],
+        ]
+        .concat();
+        // insh = {cRegions=1, ulBank=1, ulInstrument=0x18}: MM2 patch 0x118.
+        let mut insh = Vec::new();
+        insh.extend_from_slice(&1u32.to_le_bytes());
+        insh.extend_from_slice(&1u32.to_le_bytes());
+        insh.extend_from_slice(&0x18u32.to_le_bytes());
+        // DLS INAM is a single-byte ZSTR.
+        let name = b"GuitarBomb\0".to_vec();
+        let ins_body = [
+            &chunk(b"insh", &insh)[..],
+            &list(b"lrgn", &list(b"rgn ", &rgn_body))[..],
+            &list(b"INFO", &chunk(b"INAM", &name))[..],
+        ]
+        .concat();
+        let lins = list(b"lins", &list(b"ins ", &ins_body));
+        // Wave pool: one wave at cue 0 (offset 0 into the wvpl data).
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&(22050 * 2u32).to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // block align
+        fmt.extend_from_slice(&16u16.to_le_bytes()); // bits
+        let wave_body = [
+            &chunk(b"fmt ", &fmt)[..],
+            &chunk(b"data", &[0x11, 0x22, 0x33, 0x44])[..],
+        ]
+        .concat();
+        let wave = list(b"wave", &wave_body);
+        let wvpl = list(b"wvpl", &wave);
+        let mut ptbl_body = Vec::new();
+        ptbl_body.extend_from_slice(&8u32.to_le_bytes()); // cbSize
+        ptbl_body.extend_from_slice(&1u32.to_le_bytes()); // cCues
+        ptbl_body.extend_from_slice(&0u32.to_le_bytes()); // cue[0]
+        let body = [&lins[..], &chunk(b"ptbl", &ptbl_body)[..], &wvpl[..]].concat();
+        let mut data = b"RIFF    DLS ".to_vec();
+        data.extend_from_slice(&body);
+        let size = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn dls_doc_exposes_instruments_regions_and_waves() {
+        // A `RIFF DLS ` doc carries its `lins`/`wvpl` contents for the
+        // collection's GetInstrument and a future synth path.
+        let data = dls_fixture();
+        let doc = parse_doc(&data);
+        assert_eq!(doc.instruments.len(), 1);
+        assert_eq!(doc.instruments[0].bank, 1);
+        assert_eq!(doc.instruments[0].program, 0x18);
+        assert_eq!(doc.instruments[0].name, "GuitarBomb");
+        assert_eq!(doc.instruments[0].regions.len(), 1);
+        assert_eq!(doc.instruments[0].regions[0].key_hi, 0x7f);
+        assert_eq!(doc.instruments[0].regions[0].unity_note, 60);
+        assert_eq!(doc.waves.len(), 1);
+        assert_eq!(doc.waves[0].rate, 22050);
+        assert_eq!(doc.waves[0].data_len, 4);
+        assert_eq!(
+            &doc.data[doc.waves[0].data_off..][..4],
+            &[0x11, 0x22, 0x33, 0x44]
+        );
+    }
+
+    #[test]
+    fn collection_get_instrument_resolves_band_patch() {
+        // A collection doc loaded under a collection object answers
+        // GetInstrument for the MM2-style `(bank << 8) | program` patch
+        // the band's `bins` chunks carry (0x118 -> bank 1, program 0x18).
+        let mut ctx = context();
+        test_heap();
+        const PPV: u32 = 0x3000;
+        const RIID: u32 = 0x3800;
+        const OUT: u32 = 0x3900;
+
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicCollection);
+        assert_eq!(collection::create(&mut ctx, RIID, PPV), S_OK);
+        let coll = ctx.memory.read::<u32>(PPV);
+        docs().insert(doc_of(&ctx, coll), parse_doc(&dls_fixture()));
+
+        call_raw(
+            &mut ctx,
+            collection::GetInstrument_stub,
+            &[coll, 0x118, OUT],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        let inst = ctx.memory.read::<u32>(OUT);
+        assert_ne!(inst, 0);
+        call_raw(&mut ctx, instrument::GetPatch_stub, &[inst, OUT + 4]);
+        assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0x118);
+
+        // An unlisted patch gets DMUS_E_INVALIDPATCH.
+        call_raw(
+            &mut ctx,
+            collection::GetInstrument_stub,
+            &[coll, 0x777, OUT],
+        );
+        assert_ne!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+
+        // EnumInstrument reports patch and name for index 0, S_FALSE past it.
+        call_raw(
+            &mut ctx,
+            collection::EnumInstrument_stub,
+            &[coll, 0, OUT, 0x3a00, 32],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0x118);
+        assert_eq!(ctx.memory.read::<u16>(0x3a00), 'G' as u16);
+        call_raw(
+            &mut ctx,
+            collection::EnumInstrument_stub,
+            &[coll, 1, OUT, 0x3a00, 32],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_FALSE);
+    }
+
+    #[test]
+    fn band_download_routes_instruments_to_the_port() {
+        // The download path: a band doc's DLS refs resolve to a collection
+        // doc and land on the perf's port keyed by pchannel.
+        let mut ctx = context();
+        test_heap();
+
+        // A collection doc standing in for "DLS Collection1.dls".
+        let coll_key = 0x44_0000u32;
+        docs().insert(coll_key, parse_doc(&dls_fixture()));
+
+        write_guid(&mut ctx, 0x3800, &IID_IDirectMusic);
+        assert_eq!(
+            create(
+                &mut ctx,
+                0x3800,
+                0x3000,
+                &[IID_IDirectMusic],
+                directmusic::get_vtable
+            ),
+            S_OK
+        );
+        let dm = ctx.memory.read::<u32>(0x3000);
+        call_raw(
+            &mut ctx,
+            directmusic::CreatePort_stub,
+            &[dm, 0, 0, 0x3100, 0],
+        );
+        let port = ctx.memory.read::<u32>(0x3100);
+        assert_ne!(port, 0);
+
+        // The perf falls back to the last-created port.
+        write_guid(&mut ctx, 0x3800, &IID_IDirectMusicPerformance);
+        assert_eq!(performance::create(&mut ctx, 0x3800, 0x3200), S_OK);
+        let perf = ctx.memory.read::<u32>(0x3200);
+
+        assert_eq!(
+            download_band_instrument(perf, coll_key, 0x118, 0x1e),
+            Some(1)
+        );
+        let ports = PORT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = ports.get(&port).expect("port state");
+        assert_eq!(st.channels.get(&0x1e), Some(&0x118));
+        assert_eq!(st.instruments, vec![(0x118, coll_key)]);
     }
 }
