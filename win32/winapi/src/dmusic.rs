@@ -2437,6 +2437,9 @@ struct Playing {
     /// `doc_of` the style document the events were scheduled from — kept
     /// so each lap can re-pick part variations.
     sty: u32,
+    /// `doc_of` the document the chord context comes from — the segment
+    /// itself, or the parent song segment for a motif.
+    chord_doc: u32,
     /// The performance's port — the instruments downloaded on it are what
     /// note events play through.
     port: u32,
@@ -2775,6 +2778,7 @@ fn build_playing(
     tempo: f64,
     sty_key: u32,
     sty: &Doc,
+    chord_doc: u32,
     chords: &[SegChord],
     seq: &[SegEvent],
     groove: (i32, i32),
@@ -2805,6 +2809,7 @@ fn build_playing(
     Some(Playing {
         seg,
         sty: sty_key,
+        chord_doc,
         port,
         tempo,
         motif,
@@ -2879,6 +2884,19 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             }
         },
     };
+    // A motif segment resolves notes against the chord context of the
+    // song segment that spawned it — its own style doc has no chord
+    // track. The parent is the most recently played segment.
+    let chord_doc = if motif.is_some() {
+        PLAYING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|p| p.seg)
+            .unwrap_or(seg_key)
+    } else {
+        seg_key
+    };
     let playing = {
         let docs = docs();
         let sty = docs.get(&sty_key);
@@ -2889,7 +2907,7 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             sty.map(|s| s.tempo).unwrap_or(0.0)
         );
         let chords = docs
-            .get(&seg_key)
+            .get(&chord_doc)
             .map(|d| d.chords.as_slice())
             .unwrap_or(&[]);
         let groove = docs
@@ -2899,7 +2917,7 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
         let seq = docs.get(&seg_key).map(|d| d.seq.as_slice()).unwrap_or(&[]);
         sty.and_then(|sty| {
             build_playing(
-                seg_key, port, tempo, sty_key, sty, chords, seq, groove, motif, repeats,
+                seg_key, port, tempo, sty_key, sty, chord_doc, chords, seq, groove, motif, repeats,
             )
         })
     };
@@ -2943,7 +2961,7 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
             seg.elapsed += seg.loop_frames;
             if let Some(sty) = docs.get(&seg.sty) {
                 let chords = docs
-                    .get(&seg.seg)
+                    .get(&seg.chord_doc)
                     .map(|d| d.chords.as_slice())
                     .unwrap_or(&[]);
                 let tick =
@@ -6156,6 +6174,7 @@ mod tests {
             120.0,
             0x77,
             &sty,
+            0x55,
             &[],
             &[],
             (0, 0),

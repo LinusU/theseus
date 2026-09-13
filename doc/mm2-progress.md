@@ -818,3 +818,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: `curl` curve items and `tims` remain unparsed (bigair only);
   DirectMusic content gaps are otherwise closed — remaining backlog is
   live-display/graphics verification.
+- 2026-09-13 motif segments inherit the parent song's chord track: What:
+  a motif segment's doc is the style itself (no chord track), so its
+  notes resolved against the default C-major chord even when the parent
+  `bigair.sgt` has a chord track. `start_playing` now sets
+  `Playing.chord_doc` to the last-played segment for motif segments
+  (PLAYING is locked briefly before `docs` — never nested, same order as
+  `mix_frames`), and the lap rebuild reads chords from `chord_doc`.
+  Repro: audit — `bigair.sgt` carries `LIST cord`; its motif previously
+  fell to `DEFAULT_SUBCHORD`. Change: `win32/winapi/src/dmusic.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` — 238 winapi tests. Next: `curl` holds 0 items and `tims`
+  is a single 4/4 declaration (bigair only) — DirectMusic content is
+  complete for the shipped data; remaining backlog is live display
+  capture (#4) or external LOD content (#7).
