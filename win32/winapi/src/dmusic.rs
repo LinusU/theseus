@@ -2502,14 +2502,24 @@ pub mod band {
         ctx.indirect(return_addr)
     }
 
-    /// Count the `LIST lbin` instrument entries under `LIST lbil` in a
-    /// `RIFF DMBD` band document.
-    pub(crate) fn dmbd_instrument_count(data: &[u8]) -> usize {
+    /// One `LIST lbin` instrument: the `bins` DMUS_IO_INSTRUMENT header
+    /// fields plus the `DMRF` reference's filename (usually a `.dls`
+    /// collection the band resolves through the loader).
+    pub(crate) struct DmbdInstrument {
+        pub patch: u32,
+        pub channel: u32,
+        pub file_name: String,
+    }
+
+    /// Parse a `RIFF DMBD` band document's `LIST lbil` into its `LIST lbin`
+    /// instrument entries.
+    pub(crate) fn dmbd_instruments(data: &[u8]) -> Vec<DmbdInstrument> {
         if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"DMBD" {
-            return 0;
+            return Vec::new();
         }
         let riff_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
         let top_end = (8 + riff_size).min(data.len());
+        let mut out = Vec::new();
         let mut off = 12usize;
         while off + 8 <= top_end {
             let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
@@ -2520,29 +2530,80 @@ pub mod band {
             {
                 let lbil_end = (body + 4 + size.saturating_sub(4)).min(data.len());
                 let mut inner = body + 4;
-                let mut count = 0;
-                while inner + 8 <= lbil_end {
+                while inner + 12 <= lbil_end {
                     let isz =
                         u32::from_le_bytes(data[inner + 4..inner + 8].try_into().unwrap()) as usize;
                     if &data[inner..inner + 4] == b"LIST"
                         && inner + 12 <= data.len()
                         && &data[inner + 8..inner + 12] == b"lbin"
                     {
-                        count += 1;
+                        out.push(parse_lbin(data, inner + 12, lbil_end));
                     }
                     inner += 8 + ((isz + 1) & !1);
                 }
-                return count;
+                return out;
             }
             off = body + ((size + 1) & !1);
         }
-        0
+        out
+    }
+
+    /// Read one `LIST lbin` body: the `bins` header (dwPatch at +0,
+    /// dwPChannel at +0x18) and the `LIST DMRF` `file` name.
+    fn parse_lbin(data: &[u8], start: usize, end: usize) -> DmbdInstrument {
+        let end = end.min(data.len());
+        let mut inst = DmbdInstrument {
+            patch: 0,
+            channel: 0,
+            file_name: String::new(),
+        };
+        let mut off = start;
+        while off + 8 <= end {
+            let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            let body = off + 8;
+            let body_end = (body + size).min(data.len());
+            match &data[off..off + 4] {
+                b"bins" if size >= 0x20 => {
+                    inst.patch = u32::from_le_bytes(data[body..body + 4].try_into().unwrap());
+                    inst.channel =
+                        u32::from_le_bytes(data[body + 0x18..body + 0x1c].try_into().unwrap());
+                }
+                b"LIST" if body + 4 <= data.len() && &data[body..body + 4] == b"DMRF" => {
+                    inst.file_name = dmrf_file_name(data, body + 4, body_end);
+                }
+                _ => {}
+            }
+            off = body + ((size + 1) & !1);
+        }
+        inst
+    }
+
+    /// Pull the UTF-16 `file` name out of a `LIST DMRF` body.
+    fn dmrf_file_name(data: &[u8], start: usize, end: usize) -> String {
+        let end = end.min(data.len());
+        let mut off = start;
+        while off + 8 <= end {
+            let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            let body = off + 8;
+            if &data[off..off + 4] == b"file" {
+                let n = size.min(end.saturating_sub(body)) / 2;
+                let units: Vec<u16> = data[body..body + n * 2]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                return String::from_utf16_lossy(&units)
+                    .trim_end_matches('\0')
+                    .to_string();
+            }
+            off = body + ((size + 1) & !1);
+        }
+        String::new()
     }
 
     /// Download(this, pPerformance): walk the loaded band document's
     /// instrument list. Actual instrument synthesis is not emulated yet;
-    /// reporting the count keeps the band's load meaningful for callers
-    /// and tests.
+    /// reporting the instruments keeps the band's load meaningful for
+    /// callers and tests.
     #[allow(non_snake_case)]
     pub fn Download_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
@@ -2550,10 +2611,19 @@ pub mod band {
         let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let instruments = docs()
             .get(&doc_of(ctx, this))
-            .map(|d| dmbd_instrument_count(&d.data))
-            .unwrap_or(0);
+            .map(|d| dmbd_instruments(&d.data))
+            .unwrap_or_default();
+        for inst in &instruments {
+            log::debug!(
+                "dmusic band Download instrument patch={:#x} channel={:#x} file={:?}",
+                inst.patch,
+                inst.channel,
+                inst.file_name
+            );
+        }
         log::debug!(
-            "dmusic band Download this={this:#x} instruments={instruments} (ret={return_addr:#x})"
+            "dmusic band Download this={this:#x} instruments={} (ret={return_addr:#x})",
+            instruments.len()
         );
         ctx.cpu.regs.eax = S_OK;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
@@ -2949,12 +3019,29 @@ mod tests {
         let mut ctx = context();
         test_heap();
 
-        // RIFF DMBD { LIST lbil { LIST lbin ; LIST lbin } }
-        let mut lbin = b"lbin".to_vec();
-        lbin.extend_from_slice(b"bins\x28\x00\x00\x00");
-        lbin.extend_from_slice(&[0; 40]);
+        // RIFF DMBD { LIST lbil { LIST lbin{bins + DMRF.file} x2 } }
         let mut lbil = b"lbil".to_vec();
-        for _ in 0..2 {
+        for patch in [0x23du32, 0x400] {
+            let mut lbin = b"lbin".to_vec();
+            lbin.extend_from_slice(b"bins\x28\x00\x00\x00");
+            let mut bins = [0u8; 40];
+            bins[0..4].copy_from_slice(&patch.to_le_bytes());
+            bins[0x18..0x1c].copy_from_slice(&0xe3u32.to_le_bytes());
+            lbin.extend_from_slice(&bins);
+            // LIST DMRF { file "BackOffDls.dls" }
+            let mut dmrf = b"DMRF".to_vec();
+            let name: Vec<u16> = "BackOffDls.dls\0".encode_utf16().collect();
+            dmrf.extend_from_slice(b"file");
+            dmrf.extend_from_slice(&((name.len() * 2) as u32).to_le_bytes());
+            for u in &name {
+                dmrf.extend_from_slice(&u.to_le_bytes());
+            }
+            let mut dlist = b"LIST    ".to_vec();
+            dlist.extend_from_slice(&dmrf);
+            let n = dlist.len() as u32 - 8;
+            dlist[4..8].copy_from_slice(&n.to_le_bytes());
+            lbin.extend_from_slice(&dlist);
+
             let mut entry = b"LIST    ".to_vec();
             entry.extend_from_slice(&lbin);
             let n = entry.len() as u32 - 8;
@@ -2972,7 +3059,11 @@ mod tests {
         let n = data.len() as u32 - 8;
         data[4..8].copy_from_slice(&n.to_le_bytes());
 
-        assert_eq!(band::dmbd_instrument_count(&data), 2);
+        let instruments = band::dmbd_instruments(&data);
+        assert_eq!(instruments.len(), 2);
+        assert_eq!(instruments[0].patch, 0x23d);
+        assert_eq!(instruments[0].channel, 0xe3);
+        assert_eq!(instruments[0].file_name, "BackOffDls.dls");
 
         const PPV: u32 = 0x3000;
         const RIID: u32 = 0x3800;

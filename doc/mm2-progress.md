@@ -620,3 +620,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   `lbin`'s `LIST DMRF` reference to its `.dls` collection and call
   `port->DownloadInstrument`; the seqt `tetr` chunk holds the note stream a
   synth would consume.
+- 2026-09-13 band Download parses instrument references: What: the band's
+  `LIST lbil` instrument entries each carry a `bins` DMUS_IO_INSTRUMENT
+  header (dwPatch/dwPChannel) plus a `LIST DMRF` `file` name — the `.dls`
+  collection the instrument comes from. Change: `dmbd_instruments` walks
+  `lbil`->`lbin`, reads the `bins` patch/channel and the `DMRF` `file`
+  UTF-16 name; `Download` logs each. Real smoke now reports
+  `instrument patch=0x118 channel=0x1e file="DLS Collection1.dls"` x2.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`; 95s headless race: PlaySegment reached, no errors. Next:
+  resolve each `file` name to its `.dls` doc (the archive index lists
+  `aud/dmusic/*.dls`) and call `port->DownloadInstrument`; then parse the
+  style's `stmp`/`patt` patterns into note events for the synth.
