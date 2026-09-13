@@ -584,6 +584,8 @@ struct DocTrack {
     /// Byte range of the track's `RIFF DMTK` chunk within `Doc::data`.
     data_off: usize,
     data_len: usize,
+    /// Style track: the `.sty` file the `sttr`/`strf`/`DMRF` ref names.
+    style_file: Option<String>,
 }
 
 /// One `LIST rgn ` entry inside a DLS instrument: where a note lands and
@@ -639,6 +641,66 @@ struct DlsWave {
     data_len: usize,
 }
 
+/// One `note` record of a style `LIST part` — the `DMUS_IO_STYLENOTE`
+/// fields a sequencer needs.
+struct StyNote {
+    /// `mtGridStart` — grid position inside the part's measure grid.
+    grid_start: i32,
+    /// `dwVariation` — which of the part's 32 variations this belongs to.
+    /// Consumed once pattern variation selection exists.
+    #[allow(dead_code)]
+    variation: u32,
+    /// `mtDuration` in grids.
+    duration: i32,
+    /// `nTimeOffset` — grid offset applied at play time.
+    time_offset: i16,
+    /// `wMusicValue` — scale position (octave in the high byte).
+    music_value: u16,
+    /// `bVelocity`.
+    velocity: u8,
+}
+
+/// A `LIST part` of a `RIFF DMST` document: `prth` id + `note` list.
+struct StyPart {
+    /// `prth` `guidPartID` — patterns reference parts by this id.
+    id: GUID,
+    /// `prth` `wNbrMeasures`.
+    measures: u16,
+    /// `prth` timesig `bBeatsPerMeasure`.
+    beats: u8,
+    /// `prth` timesig `wGridsPerBeat` — the note grid unit.
+    grids_per_beat: u16,
+    /// `note` records.
+    notes: Vec<StyNote>,
+}
+
+/// A `prfc` inside a pattern's `LIST pref`.
+struct StyPartRef {
+    /// `guidPartID` of the `LIST part` to play.
+    part_id: GUID,
+    /// `dwPChannel` (DX8 field) or `wLogicalPartID` for DX7-era refs.
+    pchannel: u32,
+}
+
+/// A `LIST pttn` of a style: name, length, and the parts it schedules.
+struct StyPattern {
+    /// `UNAM` display name.
+    name: String,
+    /// `ptnh` `wNbrMeasures`.
+    measures: u16,
+    /// `ptnh` `wEmbellishment` (fill/break/intro/end/motif).
+    embellishment: u16,
+    /// `ptnh` timesig `bBeatsPerMeasure` × `wGridsPerBeat`: grids in a
+    /// measure of this pattern.
+    measure_grids: u32,
+    /// `ptnh` timesig `wGridsPerBeat` — grid units per beat.
+    grids_per_beat: u16,
+    /// The pattern carries `mtfs` motif settings — `GetMotif` returns these.
+    motif: bool,
+    /// `pref`/`prfc` part references.
+    parts: Vec<StyPartRef>,
+}
+
 /// A loaded DirectMusic document: the raw RIFF chunk bytes `Load` consumed
 /// plus the segment header fields sibling interfaces report back.
 #[derive(Default)]
@@ -649,12 +711,18 @@ struct Doc {
     length: u32,
     /// `segh` `dwRepeats` for `DMSG` documents, else 0.
     repeats: u32,
+    /// `styh` `dblTempo` for `DMST` documents, else 0.
+    tempo: f64,
     /// Tracks parsed out of the `LIST trkl` list.
     tracks: Vec<DocTrack>,
     /// Instruments parsed out of a `RIFF DLS ` document's `LIST lins`.
     instruments: Vec<DlsInstrument>,
     /// Wave pool entries of a `RIFF DLS ` document.
     waves: Vec<DlsWave>,
+    /// Parts parsed out of a `RIFF DMST` document's `LIST part` lists.
+    parts: Vec<StyPart>,
+    /// Patterns parsed out of a `RIFF DMST` document's `LIST pttn` lists.
+    patterns: Vec<StyPattern>,
 }
 
 /// Documents keyed by the root object's interface address.
@@ -772,9 +840,168 @@ fn parse_doc(data: &[u8]) -> Doc {
     match &data[8..12] {
         b"DMSG" => parse_dmsg(&mut doc, data),
         b"DLS " => parse_dls(&mut doc, data),
+        b"DMST" => parse_dmst(&mut doc, data),
         _ => {}
     }
     doc
+}
+
+/// Decode a NUL-terminated UTF-16 chunk body (`UNAM`, `UNFO` payloads).
+fn utf16_str(b: &[u8]) -> String {
+    let units: Vec<u16> = b
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+/// A GUID straight out of a loaded document's bytes.
+fn guid_bytes(data: &[u8], off: usize) -> GUID {
+    let b = data.get(off..off + 16).unwrap_or(&[0; 16]);
+    GUID::new(
+        u32::from_le_bytes(b[0..4].try_into().unwrap()),
+        u16::from_le_bytes(b[4..6].try_into().unwrap()),
+        u16::from_le_bytes(b[6..8].try_into().unwrap()),
+        b[8..16].try_into().unwrap(),
+    )
+}
+
+/// `RIFF DMST`: style header (`styh` = timesig + tempo), the `LIST part`
+/// bodies, and the `LIST pttn` patterns that schedule them.
+fn parse_dmst(doc: &mut Doc, data: &[u8]) {
+    let riff_end =
+        8usize.saturating_add(u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize);
+    for (off, size) in each_chunk(data, 12, riff_end) {
+        let body = off + 8;
+        match &data[off..off + 4] {
+            b"styh" if size >= 12 => {
+                doc.tempo = f64::from_le_bytes(data[body + 4..body + 12].try_into().unwrap());
+            }
+            b"LIST" if &data[body..body + 4] == b"part" => {
+                doc.parts
+                    .push(parse_part(data, body + 4, body + size as usize));
+            }
+            b"LIST" if &data[body..body + 4] == b"pttn" => {
+                doc.patterns
+                    .push(parse_pttn(data, body + 4, body + size as usize));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `LIST part`: `prth` (DMUS_IO_STYLEPART, pack(2): 4-byte timesig + 32
+/// variation dwords + GUID + measures + flags = 0x9a) then `note` arrays
+/// whose first dword is the record size (0x16).
+fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
+    let mut part = StyPart {
+        id: GUID::new(0, 0, 0, [0; 8]),
+        measures: 0,
+        beats: 4,
+        grids_per_beat: 2,
+        notes: Vec::new(),
+    };
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        match &data[off..off + 4] {
+            b"prth" if size >= 0x9a => {
+                part.beats = data[body];
+                part.grids_per_beat =
+                    u16::from_le_bytes(data[body + 2..body + 4].try_into().unwrap());
+                part.id = guid_bytes(data, body + 132);
+                part.measures =
+                    u16::from_le_bytes(data[body + 148..body + 150].try_into().unwrap());
+            }
+            b"note" if size >= 4 => {
+                let rec = u32::from_le_bytes(data[body..body + 4].try_into().unwrap()) as usize;
+                if rec < 16 {
+                    continue;
+                }
+                let count = (size as usize - 4) / rec;
+                part.notes = (0..count.min(4096))
+                    .filter_map(|i| {
+                        let b = data.get(body + 4 + i * rec..body + 4 + i * rec + rec)?;
+                        if rec < 22 {
+                            return None;
+                        }
+                        Some(StyNote {
+                            grid_start: i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                            variation: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                            duration: i32::from_le_bytes(b[8..12].try_into().unwrap()),
+                            time_offset: i16::from_le_bytes(b[12..14].try_into().unwrap()),
+                            music_value: u16::from_le_bytes(b[14..16].try_into().unwrap()),
+                            velocity: b[16],
+                        })
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    part
+}
+
+/// `LIST pttn`: `ptnh` (10-byte pattern header: 4-byte timesig +
+/// groove range + embellishment + measures) then `LIST pref` wrappers
+/// around `prfc` part references and an optional `mtfs` motif setting.
+fn parse_pttn(data: &[u8], start: usize, end: usize) -> StyPattern {
+    let mut pat = StyPattern {
+        name: String::new(),
+        measures: 0,
+        embellishment: 0,
+        measure_grids: 8,
+        grids_per_beat: 2,
+        motif: false,
+        parts: Vec::new(),
+    };
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        match &data[off..off + 4] {
+            b"ptnh" if size >= 10 => {
+                let beats = data[body] as u32;
+                let grids = u16::from_le_bytes(data[body + 2..body + 4].try_into().unwrap());
+                pat.grids_per_beat = grids.max(1);
+                pat.measure_grids = beats.max(1) * grids.max(1) as u32;
+                pat.embellishment =
+                    u16::from_le_bytes(data[body + 6..body + 8].try_into().unwrap());
+                pat.measures = u16::from_le_bytes(data[body + 8..body + 10].try_into().unwrap());
+            }
+            b"mtfs" => pat.motif = true,
+            b"LIST" if &data[body..body + 4] == b"pref" => {
+                for (poff, psize) in each_chunk(data, body + 4, body + size as usize) {
+                    let pbody = poff + 8;
+                    if &data[poff..poff + 4] == b"prfc" && psize >= 0x16 {
+                        let pchannel = if psize >= 0x1c {
+                            u32::from_le_bytes(data[pbody + 24..pbody + 28].try_into().unwrap())
+                        } else {
+                            u16::from_le_bytes(data[pbody + 16..pbody + 18].try_into().unwrap())
+                                as u32
+                        };
+                        pat.parts.push(StyPartRef {
+                            part_id: guid_bytes(data, pbody),
+                            pchannel,
+                        });
+                    }
+                }
+            }
+            b"LIST" if &data[body..body + 4] == b"UNFO" || &data[body..body + 4] == b"INFO" => {
+                for (noff, nsize) in each_chunk(data, body + 4, body + size as usize) {
+                    let nbody = noff + 8;
+                    if &data[noff..noff + 4] == b"UNAM" {
+                        pat.name = utf16_str(&data[nbody..nbody + nsize as usize]);
+                    } else if &data[noff..noff + 4] == b"INAM" && pat.name.is_empty() {
+                        pat.name = String::from_utf8_lossy(&data[nbody..nbody + nsize as usize])
+                            .trim_end_matches('\0')
+                            .to_owned();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pat
 }
 
 /// The `RIFF DMSG` walk `parse_doc` split out: `segh` fields and the
@@ -1017,18 +1244,32 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
                 let isz =
                     u32::from_le_bytes(data[inner + 4..inner + 8].try_into().unwrap()) as usize;
                 let ibody = inner + 8;
+                if &data[inner..inner + 4] == b"tetr" && isz >= 20 {
+                    // Tempo track: u32 cbSize + items {lTime i32, pad u32,
+                    // dblTempo f64}. The first item sets the segment tempo.
+                    let cb = u32::from_le_bytes(data[ibody..ibody + 4].try_into().unwrap());
+                    if cb >= 16 && ibody + 20 <= data.len() {
+                        let t =
+                            f64::from_le_bytes(data[ibody + 12..ibody + 20].try_into().unwrap());
+                        if t > 0.0 {
+                            doc.tempo = t;
+                        }
+                    }
+                }
                 if &data[inner..inner + 4] == b"trkh" && isz >= 32 && ibody + 32 <= data.len() {
                     let clsid = GUID::read_from_bytes(&data[ibody..ibody + 16]).unwrap();
                     let position =
                         u32::from_le_bytes(data[ibody + 16..ibody + 20].try_into().unwrap());
                     let group =
                         u32::from_le_bytes(data[ibody + 20..ibody + 24].try_into().unwrap());
+                    let style_file = style_track_file(data, ibody + isz, track_end);
                     doc.tracks.push(DocTrack {
                         clsid,
                         group,
                         position,
                         data_off: off,
                         data_len: size + 8,
+                        style_file,
                     });
                 }
                 inner = ibody.saturating_add(isz).saturating_add(isz & 1);
@@ -1038,25 +1279,32 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
     }
 }
 
-/// Allocate a bare object on `get_vtable` and write it to `ppv`, refcounted —
-/// for callers that produce an object of a known type directly (a band's
-/// `CreateSegment`, a style's `GetBand`) rather than through `QueryInterface`.
-fn alloc_to(ctx: &mut Context, ppv: u32, get_vtable: fn(&mut Context) -> u32) -> u32 {
-    if !crate::ddraw::guest_range(ctx, ppv, 4) {
-        return E_POINTER;
-    }
-    let out = crate::Ptr::<u32>::new(ppv);
-    let vtable = get_vtable(ctx);
-    let Some(obj) = new_object(ctx, vtable) else {
-        if out.write(&mut ctx.memory, 0).is_none() {
-            return E_POINTER;
+/// A style track's `.sty` file: inside the `DMTK`, the `LIST sttr` holds
+/// `LIST strf` entries (`stmp` index + a `DMRF` file ref).
+fn style_track_file(data: &[u8], start: usize, end: usize) -> Option<String> {
+    let mut out = None;
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        if &data[off..off + 4] != b"LIST" || &data[body..body + 4] != b"sttr" {
+            continue;
         }
-        return E_OUTOFMEMORY;
-    };
-    if out.write(&mut ctx.memory, obj).is_none() {
-        return E_POINTER;
+        for (soff, ssize) in each_chunk(data, body + 4, body + size as usize) {
+            let sbody = soff + 8;
+            if &data[soff..soff + 4] != b"LIST" || &data[sbody..sbody + 4] != b"strf" {
+                continue;
+            }
+            for (doff, dsize) in each_chunk(data, sbody + 4, sbody + ssize as usize) {
+                let dbody = doff + 8;
+                if &data[doff..doff + 4] == b"LIST" && &data[dbody..dbody + 4] == b"DMRF" {
+                    let name = band::dmrf_file_name(data, dbody + 4, dbody + dsize as usize);
+                    if !name.is_empty() {
+                        out = Some(name);
+                    }
+                }
+            }
+        }
     }
-    S_OK
+    out
 }
 
 /// Shared QueryInterface for the stub objects (this, riid, ppv).
@@ -1182,6 +1430,7 @@ pub mod performance {
     pub fn PlaySegment_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let segment = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let pp_segment_state = ctx.memory.read::<u32>(esp.wrapping_add(24));
         let mut ret = S_OK;
@@ -1191,6 +1440,9 @@ pub mod performance {
                 .is_none()
         {
             ret = E_POINTER;
+        }
+        if ret == S_OK && segment != 0 {
+            super::start_playing(ctx, this, segment);
         }
         log::debug!("dmusic PlaySegment seg={segment:#x} (ret={return_addr:#x}) = {ret:#x}");
         ctx.cpu.regs.eax = ret;
@@ -1207,8 +1459,24 @@ pub mod performance {
     stub!(SendPMsg_stub, 2);
     stub_out!(MusicToReferenceTime_stub, 3, 2, S_OK, u64);
     stub_out!(ReferenceToMusicTime_stub, 4, 3);
-    // BOOL IsPlaying: FALSE, nothing is playing.
-    stub!(IsPlaying_stub, 3, 0);
+
+    /// IsPlaying(this, pSegment, pSegmentState): TRUE while the segment's
+    /// synth state is live.
+    #[allow(non_snake_case)]
+    pub fn IsPlaying_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let seg = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let key = if seg != 0 { doc_of(ctx, seg) } else { 0 };
+        let live = PLAYING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| p.seg == key || seg == 0);
+        ctx.cpu.regs.eax = live as u32;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
+        ctx.indirect(return_addr)
+    }
 
     /// GetTime(this, prtNow, pmtNow): zero both out params.
     #[allow(non_snake_case)]
@@ -1653,6 +1921,329 @@ fn download_instruments(ctx: &mut Context, perf: u32, instruments: &[band::DmbdI
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sequencer + soft synth: `PlaySegment` schedules a style pattern's notes and
+// `mix_frames` (called from `dsound`'s mixer) renders the notes through the
+// port's downloaded DLS waves straight into the host mix.
+// ---------------------------------------------------------------------------
+
+/// Host mix rate — dsound's `HOST_RATE`.
+const SYNTH_RATE: u64 = 44100;
+
+/// One scheduled note, in output frames from segment start.
+#[derive(Clone)]
+struct Event {
+    /// Frame the note fires at.
+    frame: u64,
+    /// Frame duration.
+    dur: u64,
+    /// `music_value >> 8` — the MIDI-ish pitch key the DLS region selects on.
+    pitch: u8,
+    /// Velocity.
+    vel: u8,
+    /// `prfc` channel the part plays on.
+    pchannel: u32,
+}
+
+/// A sounding note: a DLS wave resampled into the mix.
+struct Voice {
+    /// Collection doc key holding the wave pool.
+    doc: u32,
+    /// Index into `Doc::waves`.
+    wave: usize,
+    /// Fractional source position and per-output-frame step.
+    pos: f64,
+    step: f64,
+    /// Output frames remaining.
+    left: u64,
+    /// Velocity gain.
+    gain: f32,
+}
+
+/// A playing segment's synth state.
+struct Playing {
+    /// `doc_of` the playing segment (for `IsPlaying`).
+    seg: u32,
+    /// The performance's port — the instruments downloaded on it are what
+    /// note events play through.
+    port: u32,
+    /// Cursor in output frames within the current pattern lap.
+    pos: u64,
+    /// Pattern length in output frames; 0 = the pattern plays once.
+    loop_frames: u64,
+    /// Events sorted by `frame`.
+    events: Vec<Event>,
+    /// Next event to trigger.
+    next: usize,
+    /// Live voices.
+    voices: Vec<Voice>,
+}
+
+/// Segments the sequencer is currently rendering.
+static PLAYING: Mutex<Vec<Playing>> = Mutex::new(Vec::new());
+
+/// `style::GetMotif` returns segments that share the style's document; this
+/// records which motif index each returned object picked.
+static SEG_MOTIF: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+/// Sample `voice`'s wave at its current position: `None` once the wave's
+/// data runs out (or past the loop end for non-looping regions).
+fn wave_sample(doc: &Doc, voice: &mut Voice) -> Option<f32> {
+    let wave = doc.waves.get(voice.wave)?;
+    let stride = (wave.bits.max(8) / 8) as usize * wave.channels.max(1) as usize;
+    let frames = wave.data_len / stride;
+    let mut i = voice.pos as usize;
+    if i >= frames {
+        match wave.wave_loop {
+            Some((start, len)) if len > 0 => {
+                let loop_frames = (start + len) as usize;
+                if i >= loop_frames {
+                    voice.pos -= len as f64;
+                    i = voice.pos as usize;
+                }
+                if i >= frames || i >= loop_frames {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let base = wave.data_off + i * stride;
+    let s = if wave.bits >= 16 {
+        i16::from_le_bytes(doc.data[base..base + 2].try_into().ok()?) as f32 / 32768.0
+    } else {
+        (*doc.data.get(base)? as f32 - 128.0) / 128.0
+    };
+    Some(s)
+}
+
+/// Start a voice for `event` on `seg`'s port: pchannel → patch → instrument
+/// → region (key range) → pooled wave.
+fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
+    let ports = PORT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = ports.get(&seg.port) else {
+        return;
+    };
+    // pchannel → patch; fall back to the first download when the pattern's
+    // channel was never assigned (parts the band has no instrument for).
+    let patch = st
+        .channels
+        .get(&event.pchannel)
+        .copied()
+        .or_else(|| st.instruments.first().map(|(p, _)| *p));
+    let Some(patch) = patch else { return };
+    let Some((_, coll_doc)) = st.instruments.iter().find(|(p, _)| *p == patch) else {
+        return;
+    };
+    let coll_doc = *coll_doc;
+    drop(ports);
+    let Some(doc) = docs.get(&coll_doc) else {
+        return;
+    };
+    let Some(inst) = collection::find_index(doc, patch).map(|i| &doc.instruments[i]) else {
+        return;
+    };
+    let region = inst
+        .regions
+        .iter()
+        .find(|r| r.key_lo <= event.pitch as u16 && event.pitch as u16 <= r.key_hi)
+        .or_else(|| inst.regions.first());
+    let Some(region) = region else { return };
+    let Some(wave) = doc
+        .waves
+        .iter()
+        .position(|w| w.table_index == region.wave_index)
+    else {
+        return;
+    };
+    let w = &doc.waves[wave];
+    let frames = w.data_len as u64 / (w.bits.max(8) / 8) as u64 / w.channels.max(1) as u64;
+    // DLS tuning: unity note + fine tune (cents) → playback rate.
+    let cents = (event.pitch as f64 - region.unity_note as f64) * 100.0 + region.fine_tune as f64;
+    let step = w.rate as f64 * 2f64.powf(cents / 1200.0) / SYNTH_RATE as f64;
+    // Sound the shorter of the note's duration and the wave's length.
+    let wave_frames = (frames as f64 / step) as u64;
+    let left = event.dur.min(wave_frames);
+    if left == 0 || seg.voices.len() >= 64 {
+        return;
+    }
+    seg.voices.push(Voice {
+        doc: coll_doc,
+        wave,
+        pos: 0.0,
+        step,
+        left,
+        gain: event.vel as f32 / 127.0 * 0.35,
+    });
+}
+
+/// Build the synth state for a segment playing `sty`'s best pattern at
+/// `tempo` bpm on `port`.
+fn build_playing(
+    seg: u32,
+    port: u32,
+    tempo: f64,
+    sty: &Doc,
+    motif: Option<u32>,
+) -> Option<Playing> {
+    let pattern = match motif {
+        // A motif segment plays the `motif`-th `mtfs`-flagged pattern.
+        Some(i) => sty.patterns.iter().filter(|p| p.motif).nth(i as usize),
+        // Prefer a "normal" (non-embellishment) pattern with notes behind it.
+        None => sty
+            .patterns
+            .iter()
+            .filter(|p| p.embellishment == 0)
+            .max_by_key(|p| {
+                p.parts
+                    .iter()
+                    .filter_map(|pr| sty.parts.iter().find(|x| x.id == pr.part_id))
+                    .map(|x| x.notes.len())
+                    .sum::<usize>()
+            })
+            .or_else(|| sty.patterns.first()),
+    }?;
+    let mut events = Vec::new();
+    for pref in &pattern.parts {
+        let Some(part) = sty.parts.iter().find(|p| p.id == pref.part_id) else {
+            continue;
+        };
+        let gpb = part.grids_per_beat.max(1) as f64;
+        for n in &part.notes {
+            let grid = (n.grid_start + n.time_offset as i32).max(0) as f64;
+            let sec = grid / gpb / (tempo / 60.0);
+            let dur_sec = (n.duration.max(0) as f64) / gpb / (tempo / 60.0);
+            events.push(Event {
+                frame: (sec * SYNTH_RATE as f64) as u64,
+                dur: (dur_sec * SYNTH_RATE as f64) as u64,
+                pitch: (n.music_value >> 8) as u8,
+                vel: n.velocity,
+                pchannel: pref.pchannel,
+            });
+        }
+    }
+    events.sort_by_key(|e| e.frame);
+    if events.is_empty() {
+        return None;
+    }
+    // Loop length: measures × measure_grids grids, at the pattern's own
+    // grids-per-beat.
+    let loop_frames = if pattern.measures > 0 {
+        let loop_grids = pattern.measures as f64 * pattern.measure_grids as f64;
+        (loop_grids / pattern.grids_per_beat.max(1) as f64 / (tempo / 60.0) * SYNTH_RATE as f64)
+            as u64
+    } else {
+        0
+    };
+    log::debug!(
+        "dmusic playing seg={seg:#x} pattern={:?} events={} loop={}f tempo={tempo}",
+        pattern.name,
+        events.len(),
+        loop_frames
+    );
+    Some(Playing {
+        seg,
+        port,
+        pos: 0,
+        loop_frames,
+        events,
+        next: 0,
+        voices: Vec::new(),
+    })
+}
+
+/// Turn the segment's style reference into a scheduled event list and start
+/// rendering it. Called from `performance::PlaySegment`. Segments come in two
+/// shapes: `DMSG` docs whose style track names a `.sty` file, and the segments
+/// `style::GetMotif` returns — which share the style doc directly and select a
+/// motif pattern.
+fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
+    let seg_key = doc_of(ctx, seg);
+    let port = perf_port(perf);
+    let motif = SEG_MOTIF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&seg)
+        .copied();
+    let (sty_key, tempo) = {
+        let docs = docs();
+        let Some(doc) = docs.get(&seg_key) else {
+            return;
+        };
+        if !doc.patterns.is_empty() {
+            // A motif segment's doc is the style itself.
+            (seg_key, doc.tempo.max(1.0))
+        } else {
+            match doc.tracks.iter().find_map(|t| t.style_file.clone()) {
+                Some(f) => match collection_doc(ctx, &f) {
+                    Some(key) => (key, doc.tempo.max(1.0)),
+                    None => {
+                        log::debug!("dmusic segment style {f:?} unresolved");
+                        return;
+                    }
+                },
+                None => return,
+            }
+        }
+    };
+    let playing = {
+        let docs = docs();
+        docs.get(&sty_key)
+            .and_then(|sty| build_playing(seg_key, port, tempo, sty, motif))
+    };
+    let Some(playing) = playing else { return };
+    log::debug!("dmusic PlaySegment events={}", playing.events.len());
+    let mut segs = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    segs.retain(|p| p.seg != seg_key);
+    segs.push(playing);
+}
+
+/// Mix all playing segments into the dsound chunk — called from
+/// `dsound`'s mixer each pump.
+pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
+    let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    if playing.is_empty() {
+        return;
+    }
+    let docs = docs();
+    let len = mixed.len() as u64;
+    for seg in playing.iter_mut() {
+        let end = seg.pos + len;
+        while seg.next < seg.events.len() && seg.events[seg.next].frame < end {
+            let event = seg.events[seg.next].clone();
+            spawn_voice(seg, &event, &docs);
+            seg.next += 1;
+        }
+        seg.pos = end;
+        if seg.loop_frames != 0 && seg.pos >= seg.loop_frames {
+            seg.pos -= seg.loop_frames;
+            seg.next = 0;
+        }
+        for voice in seg.voices.iter_mut() {
+            let Some(doc) = docs.get(&voice.doc) else {
+                voice.left = 0;
+                continue;
+            };
+            for slot in mixed.iter_mut() {
+                if voice.left == 0 {
+                    break;
+                }
+                let Some(s) = wave_sample(doc, voice) else {
+                    voice.left = 0;
+                    break;
+                };
+                let s = s * voice.gain;
+                slot.0 += s;
+                slot.1 += s;
+                voice.pos += voice.step;
+                voice.left -= 1;
+            }
+        }
+        seg.voices.retain(|v| v.left > 0);
+    }
+    playing.retain(|s| s.loop_frames != 0 || s.next < s.events.len() || !s.voices.is_empty());
+}
+
 /// `IDirectMusicDownloadedInstrument`: the token `DownloadInstrument` hands
 /// back. IUnknown-only on the vtable like the real one.
 pub mod downloaded {
@@ -2048,7 +2639,16 @@ pub mod persist_stream {
         let pstm = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let data = read_stream_chunk(ctx, pstm);
         if !data.is_empty() {
-            docs().insert(doc_of(ctx, this), parse_doc(&data));
+            let doc = parse_doc(&data);
+            log::debug!(
+                "dmusic doc loaded: tracks={} instruments={} parts={} patterns={} tempo={}",
+                doc.tracks.len(),
+                doc.instruments.len(),
+                doc.parts.len(),
+                doc.patterns.len(),
+                doc.tempo
+            );
+            docs().insert(doc_of(ctx, this), doc);
         }
         log::debug!(
             "dmusic persist_stream Load pstm={pstm:#x} bytes={} (ret={return_addr:#x}) = S_OK",
@@ -3278,7 +3878,7 @@ pub mod band {
     }
 
     /// Pull the UTF-16 `file` name out of a `LIST DMRF` body.
-    fn dmrf_file_name(data: &[u8], start: usize, end: usize) -> String {
+    pub(crate) fn dmrf_file_name(data: &[u8], start: usize, end: usize) -> String {
         let end = end.min(data.len());
         let mut off = start;
         while off + 8 <= end {
@@ -3396,15 +3996,35 @@ pub mod style {
     stub_out!(GetDefaultBand_stub, 2, 1, S_FALSE);
     stub_out!(EnumMotif_stub, 3, 2, S_FALSE);
 
-    /// GetMotif(this, wIndex, ppMotif): produce a segment object — a motif is
-    /// played as a segment state.
+    /// GetMotif(this, wIndex, ppMotif): a motif plays as a segment that
+    /// shares the style's document; record which motif index it selected so
+    /// the sequencer picks the right pattern when it's played.
     #[allow(non_snake_case)]
     pub fn GetMotif_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let index = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let pp_motif = ctx.memory.read::<u32>(esp.wrapping_add(12));
-        let ret = super::segment::create_direct(ctx, pp_motif);
-        log::debug!("dmusic style GetMotif (ret={return_addr:#x}) = {ret:#x}");
+        let doc = doc_of(ctx, this);
+        if !crate::ddraw::guest_range(ctx, pp_motif, 4) {
+            ctx.cpu.regs.eax = E_POINTER;
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
+            return ctx.indirect(return_addr);
+        }
+        let ret = super::alloc_doc_to(ctx, pp_motif, super::segment::get_vtable, doc);
+        if ret == S_OK
+            && let Some(obj) = crate::Ptr::<u32>::new(pp_motif).read(&ctx.memory)
+            && obj != 0
+        {
+            SEG_MOTIF
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(obj, index);
+        }
+        log::debug!(
+            "dmusic style GetMotif index={index} doc={doc:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
         ctx.cpu.regs.eax = ret;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
         ctx.indirect(return_addr)
@@ -3477,7 +4097,7 @@ pub mod style {
     );
 
     pub fn create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
-        super::create(ctx, riid, ppv, &[IID_IDirectMusicStyle], get_vtable)
+        super::create_doc(ctx, riid, ppv, &[IID_IDirectMusicStyle], get_vtable, 0)
     }
 }
 
@@ -3503,13 +4123,13 @@ pub mod chordmap {
     );
 
     pub fn create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
-        super::create(ctx, riid, ppv, &[IID_IDirectMusicChordMap], get_vtable)
+        super::create_doc(ctx, riid, ppv, &[IID_IDirectMusicChordMap], get_vtable, 0)
     }
 
     /// Allocate a chord map for a caller that produces one directly (a style's
     /// `GetChordMap`) rather than through `QueryInterface`.
     pub fn create_direct(ctx: &mut Context, ppv: u32) -> u32 {
-        super::alloc_to(ctx, ppv, get_vtable)
+        super::alloc_doc_to(ctx, ppv, get_vtable, 0)
     }
 }
 
@@ -4489,6 +5109,128 @@ mod tests {
             &[coll, 1, OUT, 0x3a00, 32],
         );
         assert_eq!(ctx.cpu.regs.eax, S_FALSE);
+    }
+
+    /// Build a minimal `RIFF DMST`: `styh` tempo + one `LIST part` with a
+    /// `prth` id and one `note` record, and one `LIST pttn` referencing it.
+    fn dmst_fixture(part_id: &GUID) -> Vec<u8> {
+        fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut c = tag.to_vec();
+            c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            c.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        }
+        fn list(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut inner = tag.to_vec();
+            inner.extend_from_slice(body);
+            chunk(b"LIST", &inner)
+        }
+        let mut styh = vec![4u8, 4, 2, 0];
+        styh.extend_from_slice(&112.0f64.to_le_bytes());
+        // prth: 4-byte timesig + 32 variation dwords + GUID + measures+flags.
+        let mut prth = vec![4u8, 4, 2, 0];
+        prth.extend_from_slice(&[0x3f; 128]);
+        let guid = [
+            part_id.data1.to_le_bytes().as_slice(),
+            part_id.data2.to_le_bytes().as_slice(),
+            part_id.data3.to_le_bytes().as_slice(),
+            part_id.data4.as_slice(),
+        ]
+        .concat();
+        prth.extend_from_slice(&guid);
+        prth.extend_from_slice(&1u16.to_le_bytes()); // wNbrMeasures
+        prth.extend_from_slice(&[0; 4]); // playmode/inverts
+        prth.extend_from_slice(&[0; 3]); // pad
+        prth.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+        // note: u32 rec size + DMUS_IO_STYLENOTE(22): one hit at grid 0.
+        let mut note = 22u32.to_le_bytes().to_vec();
+        note.extend_from_slice(&0i32.to_le_bytes()); // mtGridStart
+        note.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // dwVariation
+        note.extend_from_slice(&0x80i32.to_le_bytes()); // mtDuration
+        note.extend_from_slice(&0i16.to_le_bytes()); // nTimeOffset
+        note.extend_from_slice(&0x3000u16.to_le_bytes()); // wMusicValue
+        note.extend_from_slice(&[0x77, 0, 0, 0, 0, 0x10]); // vel + DX7 flags
+        let part = list(
+            b"part",
+            &[&chunk(b"prth", &prth)[..], &chunk(b"note", &note)].concat(),
+        );
+        // pttn: ptnh(10) + pref{prfc(22)} + UNFO{UNAM}
+        let mut ptnh = vec![4u8, 4, 2, 0, 1, 0x64];
+        ptnh.extend_from_slice(&8u16.to_le_bytes()); // wEmbellishment
+        ptnh.extend_from_slice(&1u16.to_le_bytes()); // wNbrMeasures
+        let mut prfc = guid.clone();
+        prfc.extend_from_slice(&[0; 6]); // wLogicalPartID + bytes
+        let pref = list(b"pref", &chunk(b"prfc", &prfc));
+        let mut unam = Vec::new();
+        for u in "pat".encode_utf16().chain([0]) {
+            unam.extend_from_slice(&u.to_le_bytes());
+        }
+        let pttn = list(
+            b"pttn",
+            &[
+                &chunk(b"ptnh", &ptnh)[..],
+                &list(b"UNFO", &chunk(b"UNAM", &unam))[..],
+                &pref[..],
+            ]
+            .concat(),
+        );
+        let body = [&chunk(b"styh", &styh)[..], &part[..], &pttn[..]].concat();
+        let mut data = b"RIFF    DMST".to_vec();
+        data.extend_from_slice(&body);
+        let size = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn dmst_doc_exposes_parts_patterns_and_tempo() {
+        // A `RIFF DMST` doc carries parts/patterns/tempo for the sequencer.
+        let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let doc = parse_doc(&dmst_fixture(&part_id));
+        assert_eq!(doc.tempo, 112.0);
+        assert_eq!(doc.parts.len(), 1);
+        assert_eq!(doc.parts[0].id, part_id);
+        assert_eq!(doc.parts[0].measures, 1);
+        assert_eq!(doc.parts[0].notes.len(), 1);
+        let n = &doc.parts[0].notes[0];
+        assert_eq!(n.grid_start, 0);
+        assert_eq!(n.duration, 0x80);
+        assert_eq!(n.music_value, 0x3000);
+        assert_eq!(n.velocity, 0x77);
+        assert_eq!(doc.patterns.len(), 1);
+        assert_eq!(doc.patterns[0].name, "pat");
+        assert_eq!(doc.patterns[0].measures, 1);
+        assert_eq!(doc.patterns[0].embellishment, 8);
+        assert_eq!(doc.patterns[0].parts[0].part_id, part_id);
+    }
+
+    #[test]
+    fn playing_segment_mixes_style_notes_through_the_port() {
+        // build_playing schedules a style pattern's notes; mix_frames
+        // renders them through the port's downloaded instrument waves.
+        let coll = 0xC0FFEE;
+        docs().insert(coll, parse_doc(&dls_fixture()));
+        let port = 0xBEEF;
+        port_download(port, 0x118, coll, 0);
+        let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let sty = parse_doc(&dmst_fixture(&part_id));
+        let seg = build_playing(0x55, port, 120.0, &sty, None).expect("a pattern with events");
+        assert!(!seg.events.is_empty());
+        assert!(seg.loop_frames > 0);
+        let mut playing = PLAYING.lock().unwrap();
+        playing.clear();
+        playing.push(seg);
+        drop(playing);
+        let mut mixed = [(0f32, 0f32); 512];
+        mix_frames(&mut mixed);
+        assert!(
+            mixed.iter().any(|s| s.0 != 0.0 || s.1 != 0.0),
+            "expected the scheduled note to produce samples"
+        );
+        PLAYING.lock().unwrap().clear();
     }
 
     #[test]

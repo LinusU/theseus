@@ -323,6 +323,8 @@ impl State {
             }
         }
 
+        crate::dmusic::mix_frames(&mut mixed);
+
         let mut bytes = Vec::with_capacity(CHUNK_FRAMES * HOST_FRAME_BYTES as usize);
         for (left, right) in mixed {
             for sample in [left, right] {
@@ -353,13 +355,17 @@ pub fn pump(ctx: &mut Context) {
     }
 
     let mut state = lock();
-    if !state.stream().is_open() {
-        // No audio device: mixing would just burn cpu, since the queue below
-        // never fills.
+    if !state.stream().is_open() && state.write.is_none() {
+        // No audio device and no wav debug capture: mixing would just burn
+        // cpu, since the queue below never fills.
         return;
     }
     for _ in 0..MAX_CHUNKS_PER_PUMP {
-        if state.stream().queued_bytes() >= TARGET_QUEUE_FRAMES * HOST_FRAME_BYTES {
+        // With a wav capture but no device the queue never drains — mix a
+        // bounded number of chunks per pump so capture keeps pace.
+        if state.stream().is_open()
+            && state.stream().queued_bytes() >= TARGET_QUEUE_FRAMES * HOST_FRAME_BYTES
+        {
             break;
         }
         state.mix_chunk(&ctx.memory);
