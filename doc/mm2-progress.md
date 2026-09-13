@@ -793,3 +793,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: embellishment commands (fill/break/intro/end) and the wave/seqt
   tracks in bigair.sgt are still ignored; remaining backlog is external
   content or live-display checks.
+- 2026-09-13 tetr tempo items step the lap tempo: What: only the first
+  tempo-track item was read, so `LondonTrans1.sgt`'s ramp (150→146→140→
+  135 bpm) played at a flat 150. Now every `tetr` item lands in
+  `Doc::tempos` (sorted, `doc.tempo` = first) and each lap wrap sets
+  `seg.tempo` = `tempo_at(tick)` so the next lap's timing follows the
+  ramp. Repro: `tempo_items_ramp_within_a_segment` test + audit (only
+  LondonTrans1 carries >1 item). Change: `win32/winapi/src/dmusic.rs`
+  (+1 test). Check: `check.sh: OK (fmt 1 files, clippy+test winapi,
+  build mm2, whitespace)` — 237 winapi tests. Next: embellishment
+  commands do not exist in the data (all 256 cmnd records are groove);
+  seqt/wave/tims tracks exist only in bigair.sgt.

@@ -956,6 +956,9 @@ struct Doc {
     repeats: u32,
     /// `styh` `dblTempo` for `DMST` documents, else 0.
     tempo: f64,
+    /// `tetr` tempo items `(mtTime, bpm)` of a `DMSG` document, sorted —
+    /// a segment can ramp tempo mid-song.
+    tempos: Vec<(i32, f64)>,
     /// Tracks parsed out of the `LIST trkl` list.
     tracks: Vec<DocTrack>,
     /// Instruments parsed out of a `RIFF DLS ` document's `LIST lins`.
@@ -1505,13 +1508,25 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
                 let ibody = inner + 8;
                 if &data[inner..inner + 4] == b"tetr" && isz >= 20 {
                     // Tempo track: u32 cbSize + items {lTime i32, pad u32,
-                    // dblTempo f64}. The first item sets the segment tempo.
+                    // dblTempo f64}. Every item lands in `tempos`; the
+                    // first also sets the segment tempo.
                     let cb = u32::from_le_bytes(data[ibody..ibody + 4].try_into().unwrap());
-                    if cb >= 16 && ibody + 20 <= data.len() {
-                        let t =
-                            f64::from_le_bytes(data[ibody + 12..ibody + 20].try_into().unwrap());
-                        if t > 0.0 {
-                            doc.tempo = t;
+                    if cb >= 16 {
+                        let n = (isz - 4) / cb as usize;
+                        for i in 0..n.min(256) {
+                            let r = ibody + 4 + i * cb as usize;
+                            if r + 16 > data.len() {
+                                break;
+                            }
+                            let time = i32::from_le_bytes(data[r..r + 4].try_into().unwrap());
+                            let t = f64::from_le_bytes(data[r + 8..r + 16].try_into().unwrap());
+                            if t > 0.0 {
+                                doc.tempos.push((time, t));
+                            }
+                        }
+                        doc.tempos.sort_by_key(|t| t.0);
+                        if let Some((_, t)) = doc.tempos.first() {
+                            doc.tempo = *t;
                         }
                     }
                 }
@@ -2609,6 +2624,16 @@ fn pattern_events(
     events
 }
 
+/// The tempo in force at `tick`: the last `tetr` item at or before it,
+/// else the segment's first tempo.
+fn tempo_at(doc: &Doc, tick: i32) -> f64 {
+    doc.tempos
+        .iter()
+        .rfind(|t| t.0 <= tick)
+        .map(|t| t.1)
+        .unwrap_or(doc.tempo)
+}
+
 /// The groove level and range in force at `tick`: the last groove command
 /// at or before it (`(0, 0)` when the segment has no command track).
 fn groove_at(doc: &Doc, tick: i32) -> (i32, i32) {
@@ -2846,10 +2871,17 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                     .unwrap_or(&[]);
                 let tick =
                     (seg.elapsed as f64 / SYNTH_RATE as f64 * (seg.tempo / 60.0) * 768.0) as i32;
-                let (groove, range) = docs
+                let (groove, range, tempo) = docs
                     .get(&seg.seg)
-                    .map(|d| groove_at(d, tick))
-                    .unwrap_or((0, 0));
+                    .map(|d| {
+                        let (g, r) = groove_at(d, tick);
+                        (g, r, tempo_at(d, tick))
+                    })
+                    .unwrap_or((0, 0, seg.tempo));
+                // A tempo ramp (multiple tetr items) steps the lap's tempo.
+                if tempo > 0.0 {
+                    seg.tempo = tempo;
+                }
                 if let Some(pattern) = pick_pattern(sty, seg.motif, groove, range, seg.seg) {
                     let ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
                     if !ev.is_empty() {
@@ -6192,6 +6224,29 @@ mod tests {
         assert_eq!(variation_mask(&flat, 0, 0, 0), u32::MAX);
     }
 
+    /// Wrap `DMTK` track bodies into a `RIFF DMSG > LIST trkl` document.
+    fn dmsg_with_tracks(tracks: &[&[u8]]) -> Vec<u8> {
+        let mut trkl = b"trkl".to_vec();
+        for t in tracks {
+            let mut chunk = b"RIFF    ".to_vec();
+            chunk.extend_from_slice(t);
+            let n = chunk.len() as u32 - 8;
+            chunk[4..8].copy_from_slice(&n.to_le_bytes());
+            trkl.extend_from_slice(&chunk);
+        }
+        let mut body = b"DMSG".to_vec();
+        body.extend_from_slice(b"LIST    ");
+        let n = trkl.len() as u32;
+        let at = body.len() - 4;
+        body[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&trkl);
+        let mut data = b"RIFF    ".to_vec();
+        data.extend_from_slice(&body);
+        let n = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&n.to_le_bytes());
+        data
+    }
+
     #[test]
     fn command_track_parses_groove_levels() {
         // A `cmnd` chunk in a `DMTK` is a u32 record size followed by
@@ -6209,23 +6264,7 @@ mod tests {
         t.extend_from_slice(b"cmnd");
         t.extend_from_slice(&(cmnd.len() as u32).to_le_bytes());
         t.extend_from_slice(&cmnd);
-        let mut chunk = b"RIFF    ".to_vec();
-        chunk.extend_from_slice(&t);
-        let n = chunk.len() as u32 - 8;
-        chunk[4..8].copy_from_slice(&n.to_le_bytes());
-        let mut trkl = b"trkl".to_vec();
-        trkl.extend_from_slice(&chunk);
-        let mut body = b"DMSG".to_vec();
-        body.extend_from_slice(b"LIST    ");
-        let n = trkl.len() as u32;
-        let at = body.len() - 4;
-        body[at..at + 4].copy_from_slice(&n.to_le_bytes());
-        body.extend_from_slice(&trkl);
-        let mut data = b"RIFF    ".to_vec();
-        data.extend_from_slice(&body);
-        let n = data.len() as u32 - 8;
-        data[4..8].copy_from_slice(&n.to_le_bytes());
-        let doc = parse_doc(&data);
+        let doc = parse_doc(&dmsg_with_tracks(&[&t]));
         assert_eq!(doc.commands.len(), 2);
         assert_eq!(doc.commands[0].time, 0);
         assert_eq!(doc.commands[1].time, 1536);
@@ -6234,6 +6273,30 @@ mod tests {
         assert_eq!(groove_at(&doc, 1000), (1, 0));
         assert_eq!(groove_at(&doc, 1536), (5, 0));
         assert_eq!(groove_at(&doc, i32::MAX), (5, 0));
+    }
+
+    #[test]
+    fn tempo_items_ramp_within_a_segment() {
+        // A `tetr` chunk can hold several items; tempo_at picks the last
+        // at or before the tick so a ramp like LondonTrans1's steps down.
+        let mut t = b"DMTK".to_vec();
+        t.extend_from_slice(b"trkh\x20\x00\x00\x00");
+        t.extend_from_slice(&[0; 32]);
+        let mut tetr = 16u32.to_le_bytes().to_vec(); // cbSize
+        for (time, bpm) in [(0i32, 150.0f64), (768, 146.0)] {
+            tetr.extend_from_slice(&time.to_le_bytes());
+            tetr.extend_from_slice(&0u32.to_le_bytes());
+            tetr.extend_from_slice(&bpm.to_le_bytes());
+        }
+        t.extend_from_slice(b"tetr");
+        t.extend_from_slice(&(tetr.len() as u32).to_le_bytes());
+        t.extend_from_slice(&tetr);
+        let doc = parse_doc(&dmsg_with_tracks(&[&t]));
+        assert_eq!(doc.tempo, 150.0);
+        assert_eq!(tempo_at(&doc, 0), 150.0);
+        assert_eq!(tempo_at(&doc, 767), 150.0);
+        assert_eq!(tempo_at(&doc, 768), 146.0);
+        assert_eq!(tempo_at(&doc, 9999), 146.0);
     }
 
     #[test]
