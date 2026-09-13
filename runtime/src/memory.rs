@@ -10,6 +10,10 @@ pub struct Memory<'a> {
     /// When true, panic on access to low memory.
     /// TODO: full memory mapping access controls etc.
     pub null_page: bool,
+    /// When nonzero, `write` logs each write whose range covers this guest
+    /// address together with the source call site. Set from the
+    /// `THESEUS_WATCH_MEM` environment variable (hex or decimal).
+    pub watch: u32,
     /// Defensive sink for out-of-bounds `[]` indexing so guests do not
     /// panic the host.
     dummy: [u8; 1],
@@ -23,11 +27,23 @@ impl<T: zerocopy::FromBytes> MemRead for T {}
 pub trait MemWrite: zerocopy::IntoBytes + zerocopy::Immutable {}
 impl<T: zerocopy::IntoBytes + zerocopy::Immutable> MemWrite for T {}
 
+fn watch_addr_from_env() -> u32 {
+    let Ok(var) = std::env::var("THESEUS_WATCH_MEM") else {
+        return 0;
+    };
+    let var = var.trim();
+    match var.strip_prefix("0x").or_else(|| var.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
+        None => var.parse::<u32>().unwrap_or(0),
+    }
+}
+
 impl<'a> Memory<'a> {
     pub fn new(bytes: &'static mut [u8]) -> Self {
         Memory {
             bytes,
             null_page: true,
+            watch: watch_addr_from_env(),
             dummy: [0],
         }
     }
@@ -38,6 +54,7 @@ impl<'a> Memory<'a> {
                 std::slice::from_raw_parts_mut(self.bytes.as_mut_ptr(), self.bytes.len())
             },
             null_page: self.null_page,
+            watch: self.watch,
             dummy: [0],
         }
     }
@@ -95,7 +112,17 @@ impl<'a> Memory<'a> {
         let Some(bytes) = self.bytes.get_mut(start..end) else {
             return false;
         };
-        val.write_to(bytes).is_ok()
+        let ok = val.write_to(bytes).is_ok();
+        if ok && self.watch != 0 && start <= self.watch as usize && (self.watch as usize) < end {
+            log::warn!(
+                "watch {:#x}: {}-byte write of {:02x?} (caller {})",
+                self.watch,
+                size,
+                &self.bytes[start..end],
+                std::panic::Location::caller()
+            );
+        }
+        ok
     }
 
     #[track_caller]

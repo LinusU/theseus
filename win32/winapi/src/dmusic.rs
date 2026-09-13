@@ -401,6 +401,14 @@ fn new_object(ctx: &mut Context, vtable: u32) -> Option<u32> {
     Some(addr)
 }
 
+/// Object address -> document key, for every doc-linked object.
+static DOC_OBJS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+/// Document key -> live object count sharing it. A document is dropped only
+/// when its last sibling is released, not when the object that happened to
+/// be created first dies.
+static DOC_REFS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
 /// Allocate a doc-linked COM object: `{vtable, doc}`. The document key at
 /// +4 is the address of the root object whose loaded data every sibling
 /// interface shares (`doc = 0` keys the document to the object itself).
@@ -412,8 +420,17 @@ fn new_doc_object(ctx: &mut Context, vtable: u32, doc: u32) -> Option<u32> {
     let addr = kernel32.process_heap.try_alloc(&mut ctx.memory, 8)?;
     drop(kernel32);
     ctx.memory.write(addr, vtable);
-    ctx.memory
-        .write::<u32>(addr + 4, if doc == 0 { addr } else { doc });
+    let key = if doc == 0 { addr } else { doc };
+    ctx.memory.write::<u32>(addr + 4, key);
+    DOC_OBJS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr, key);
+    *DOC_REFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert(0) += 1;
     register_object(addr);
     Some(addr)
 }
@@ -445,20 +462,40 @@ pub fn Release_stub(ctx: &mut Context) -> runtime::Cont {
     let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
     let remaining = release_object(this);
     if remaining == 0 {
-        // A doc-root object dying invalidates its `docs` entry — otherwise a
-        // later object that reuses this address inherits a stale document.
-        if doc_of(ctx, this) == this {
-            docs().remove(&this);
-            SEG_MOTIF
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&this);
-            SEG_REPEATS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&this);
+        SEG_MOTIF
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&this);
+        SEG_REPEATS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&this);
+        // Drop this object's share of its aggregate's document; the document
+        // dies only when the last sibling releases.
+        if let Some(key) = DOC_OBJS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&this)
+        {
+            let mut refs = DOC_REFS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = refs.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    refs.remove(&key);
+                    drop(refs);
+                    docs().remove(&key);
+                }
+            }
         }
-        kernel32::lock().process_heap.free(&mut ctx.memory, this);
+        // Never recycle an address that is a live document key: a new
+        // aggregate rooted there would inherit this document.
+        let key_live = DOC_REFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&this);
+        if !key_live {
+            kernel32::lock().process_heap.free(&mut ctx.memory, this);
+        }
     }
     ctx.cpu.regs.eax = remaining;
     ctx.cpu.regs.esp = esp.wrapping_add(2 * 4);
@@ -1519,8 +1556,9 @@ pub mod performance {
     stub_out!(MusicToReferenceTime_stub, 3, 2, S_OK, u64);
     stub_out!(ReferenceToMusicTime_stub, 4, 3);
 
-    /// IsPlaying(this, pSegment, pSegmentState): TRUE while the segment's
-    /// synth state is live.
+    /// IsPlaying(this, pSegment, pSegmentState): `S_OK` while the segment's
+    /// synth state is live, `S_FALSE` once it stops. (The game treats this
+    /// as an HRESULT, not a BOOL.)
     #[allow(non_snake_case)]
     pub fn IsPlaying_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
@@ -1536,7 +1574,7 @@ pub mod performance {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|p| p.seg == key || obj == 0);
-        ctx.cpu.regs.eax = live as u32;
+        ctx.cpu.regs.eax = if live { S_OK } else { S_FALSE };
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
         ctx.indirect(return_addr)
     }
@@ -4776,6 +4814,11 @@ mod tests {
         crate::kernel32::ensure_test_state();
         let mut k32 = crate::kernel32::lock();
         k32.process_heap = crate::heap::Heap::new(0x1000, 0x1000);
+        // The fresh heap recycles object addresses, so document state keyed
+        // by address must not carry over between tests.
+        docs().clear();
+        DOC_OBJS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DOC_REFS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn write_guid(ctx: &mut Context, addr: u32, guid: &GUID) {
@@ -5102,6 +5145,53 @@ mod tests {
         let seg = ctx.memory.read::<u32>(PPV);
         call_raw(&mut ctx, segment::GetLength_stub, &[seg, OUT]);
         assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+    }
+
+    #[test]
+    fn document_outlives_the_released_root_interface() {
+        // MM2 loads a song through a short-lived IPersistStream, releases it
+        // and the aggregate's root object, and keeps the IDirectMusicSegment.
+        // The parsed document must stay resolvable from the segment — the
+        // root's block must not be recycled while siblings share its key,
+        // or a later aggregate could inherit the document.
+        let mut ctx = context();
+        test_heap();
+        const PPV: u32 = 0x3000;
+        const RIID: u32 = 0x3800;
+
+        let mut data = b"RIFF    DMSG".to_vec();
+        data.extend_from_slice(b"segh\x18\x00\x00\x00");
+        data.extend_from_slice(&[0; 24]);
+        let riff_size = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        // The aggregate root and a sibling interface sharing its document.
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicSegment);
+        assert_eq!(segment::create(&mut ctx, RIID, PPV), S_OK);
+        let seg = ctx.memory.read::<u32>(PPV);
+        write_guid(&mut ctx, RIID, &IID_IPersistStream);
+        call_raw(
+            &mut ctx,
+            segment::QueryInterface_stub,
+            &[seg, RIID, PPV + 4],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        let ps = ctx.memory.read::<u32>(PPV + 4);
+        assert_ne!(ps, 0);
+        let doc = doc_of(&ctx, seg);
+        assert_eq!(doc_of(&ctx, ps), doc);
+        docs().insert(doc, parse_doc(&data));
+
+        // Releasing the root keeps the document while the sibling lives.
+        call_raw(&mut ctx, Release_stub, &[seg]);
+        assert!(docs().contains_key(&doc));
+        // ...and the root's block is not recycled — a new aggregate cannot
+        // inherit its document key.
+        assert!(block_alive(seg));
+
+        // Releasing the last sibling drops the document.
+        call_raw(&mut ctx, Release_stub, &[ps]);
+        assert!(!docs().contains_key(&doc));
     }
 
     #[test]

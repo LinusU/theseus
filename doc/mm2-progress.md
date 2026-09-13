@@ -689,3 +689,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   silent). Verify by reaching a race where the music flag/song index
   advance (or find why they stay idle), then check
   music_value->pitch against the chord track.
+- 2026-09-13 PlaySong reaches PlaySegment — IsPlaying HRESULT + doc lifetime:
+  What: `PlaySong` fired all along (the music flag `0x6b0650` = 0xC57 has bit
+  0x800 set); two stub bugs stopped playback. `IDirectMusicPerformance::
+  IsPlaying` returned a BOOL, so `S_FALSE`-meant "not playing" read as `S_OK`
+  "already playing" and `x517a20` (SetRepeats+PlaySegment) was skipped — now
+  returns `S_OK`/`S_FALSE`. Then `PlaySegment` reported `unloaded`: each song
+  is loaded via a short-lived IPersistStream sibling of a doc root the game
+  releases, and `Release` dropped `docs[root]` while the kept
+  IDirectMusicSegment still keyed to it — plus the recycled root address let
+  the next song's aggregate clobber the key. Doc objects now register
+  `DOC_OBJS`/`DOC_REFS`: a document dies with its last sibling, and an address
+  that is a live doc key is never recycled. Repro: `RUST_LOG=warn,
+  winapi::dmusic=debug THESEUS_HEADLESS=1 THESEUS_INJECT_* ./target/fast/mm2
+  game` -> `PlaySegment seg=0xd17818 doc=0xd17760 tracks=4` (was `unloaded`),
+  instruments downloaded; `cargo test -p winapi dmusic` -> 14 tests ok incl.
+  new `document_outlives_the_released_root_interface`. Change:
+  `win32/winapi/src/dmusic.rs`, `runtime/src/memory.rs` (env-gated
+  `THESEUS_WATCH_MEM` write watchpoint kept for tracing). Check: `check.sh:
+  OK (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`. Next:
+  scripted run stayed in menus — verify a race actually starts and the
+  race-song PlaySegment synthesizes (WAV capture), then chord/pitch audit.
