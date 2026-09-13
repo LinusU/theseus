@@ -11,6 +11,11 @@
 //! arguments; the return address is popped on top of that. i64 arguments count
 //! as two slots.
 
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, MutexGuard},
+};
+
 use runtime::{ContFn, Context, Memory};
 
 use crate::{
@@ -317,6 +322,31 @@ fn new_object(ctx: &mut Context, vtable: u32) -> Option<u32> {
     Some(addr)
 }
 
+/// Allocate a doc-linked COM object: `{vtable, doc}`. The document key at
+/// +4 is the address of the root object whose loaded data every sibling
+/// interface shares (`doc = 0` keys the document to the object itself).
+fn new_doc_object(ctx: &mut Context, vtable: u32, doc: u32) -> Option<u32> {
+    if vtable == 0 {
+        return None;
+    }
+    let kernel32 = kernel32::lock();
+    let addr = kernel32.process_heap.try_alloc(&mut ctx.memory, 8)?;
+    drop(kernel32);
+    ctx.memory.write(addr, vtable);
+    ctx.memory
+        .write::<u32>(addr + 4, if doc == 0 { addr } else { doc });
+    register_object(addr);
+    Some(addr)
+}
+
+/// Read the document key stored in a doc-linked object's +4 field,
+/// defaulting to the object's own address when the field is unreadable.
+fn doc_of(ctx: &Context, this: u32) -> u32 {
+    crate::Ptr::<u32>::new(this.wrapping_add(4))
+        .read(&ctx.memory)
+        .unwrap_or(this)
+}
+
 /// Shared `AddRef(this)` for the stub objects.
 #[allow(non_snake_case)]
 pub fn AddRef_stub(ctx: &mut Context) -> runtime::Cont {
@@ -411,6 +441,197 @@ fn create(
         return E_POINTER;
     }
     S_OK
+}
+
+/// `create` for the doc-linked objects (`music_object`, `persist_stream`,
+/// `segment`): the body gains the document key the sibling interfaces of
+/// one loaded object share. `doc = 0` makes the object its own document.
+fn create_doc(
+    ctx: &mut Context,
+    riid: u32,
+    ppv: u32,
+    iids: &[GUID],
+    get_vtable: fn(&mut Context) -> u32,
+    doc: u32,
+) -> u32 {
+    if !crate::ddraw::guest_range(ctx, ppv, 4) {
+        return E_POINTER;
+    }
+    let ppv = crate::Ptr::<u32>::new(ppv);
+    let iid = match read_guid(ctx, riid) {
+        Some(iid) => iid,
+        None => {
+            if ppv.write(&mut ctx.memory, 0).is_none() {
+                return E_POINTER;
+            }
+            return E_NOINTERFACE;
+        }
+    };
+    if !iid_matches(&iid, iids) {
+        if ppv.write(&mut ctx.memory, 0).is_none() {
+            return E_POINTER;
+        }
+        return E_NOINTERFACE;
+    }
+    let vtable = get_vtable(ctx);
+    let Some(obj) = new_doc_object(ctx, vtable, doc) else {
+        if ppv.write(&mut ctx.memory, 0).is_none() {
+            return E_POINTER;
+        }
+        return E_OUTOFMEMORY;
+    };
+    if ppv.write(&mut ctx.memory, obj).is_none() {
+        return E_POINTER;
+    }
+    S_OK
+}
+
+/// `alloc_to` for a doc-linked object (`segment::create_direct`).
+fn alloc_doc_to(ctx: &mut Context, ppv: u32, get_vtable: fn(&mut Context) -> u32, doc: u32) -> u32 {
+    if !crate::ddraw::guest_range(ctx, ppv, 4) {
+        return E_POINTER;
+    }
+    let out = crate::Ptr::<u32>::new(ppv);
+    let vtable = get_vtable(ctx);
+    let Some(obj) = new_doc_object(ctx, vtable, doc) else {
+        if out.write(&mut ctx.memory, 0).is_none() {
+            return E_POINTER;
+        }
+        return E_OUTOFMEMORY;
+    };
+    if out.write(&mut ctx.memory, obj).is_none() {
+        return E_POINTER;
+    }
+    S_OK
+}
+
+/// A loaded DirectMusic document: the raw RIFF chunk bytes `Load` consumed
+/// plus the segment header fields sibling interfaces report back.
+#[derive(Default)]
+struct Doc {
+    /// The chunk payload, starting at the `RIFF`/`LIST` tag.
+    data: Vec<u8>,
+    /// `segh` `mtLength` (music ticks) for `DMSG` documents, else 0.
+    length: u32,
+    /// `segh` `dwRepeats` for `DMSG` documents, else 0.
+    repeats: u32,
+}
+
+/// Documents keyed by the root object's interface address.
+static DOCS: Mutex<BTreeMap<u32, Doc>> = Mutex::new(BTreeMap::new());
+
+fn docs() -> MutexGuard<'static, BTreeMap<u32, Doc>> {
+    DOCS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `IStream::Read` — vtable index 3 (IUnknown x3, then ISequentialStream).
+const ISTREAM_READ: u32 = 0xC;
+
+/// Read exactly one top-level RIFF/LIST chunk from an IStream through its
+/// `Read` vtable slot — the unit `IPersistStream::Load` consumes. Streams
+/// that do not start with a chunk tag are drained to EOF instead. Bounded
+/// so a bogus size cannot starve the host.
+fn read_stream_chunk(ctx: &mut Context, pstm: u32) -> Vec<u8> {
+    const CHUNK: u32 = 0x1_0000;
+    const CAP: usize = 64 * 1024 * 1024;
+    if pstm < 0x1000 {
+        return Vec::new();
+    }
+    let Some(vtable) = crate::Ptr::<u32>::new(pstm).read(&ctx.memory) else {
+        return Vec::new();
+    };
+    let Some(read_addr) =
+        crate::Ptr::<u32>::new(vtable.wrapping_add(ISTREAM_READ)).read(&ctx.memory)
+    else {
+        return Vec::new();
+    };
+    // `ctx.indirect` on an unregistered address halts the run; only call
+    // into a block the translation actually produced.
+    if ctx
+        .blocks
+        .binary_search_by_key(&read_addr, |(addr, _)| *addr)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let scratch = {
+        let kernel32 = kernel32::lock();
+        let addr = kernel32.process_heap.try_alloc(&mut ctx.memory, CHUNK + 4);
+        drop(kernel32);
+        addr
+    };
+    let Some(scratch) = scratch else {
+        return Vec::new();
+    };
+    let pcb = scratch + CHUNK;
+    let mut out = Vec::new();
+    let mut want = 0u32; // 0 = header probe first
+    loop {
+        let ask = if want == 0 {
+            12
+        } else {
+            want.saturating_sub(out.len() as u32).min(CHUNK)
+        };
+        if ask == 0 {
+            break;
+        }
+        ctx.memory.write::<u32>(pcb, 0);
+        let read_fn = ctx.indirect(read_addr);
+        ctx.call32_x86(read_fn, vec![pstm, scratch, ask, pcb]);
+        let hr = ctx.cpu.regs.eax;
+        let got = ctx.memory.read::<u32>(pcb).min(ask);
+        if got == 0 {
+            break;
+        }
+        let start = scratch as usize;
+        let end = start + got as usize;
+        out.extend_from_slice(&ctx.memory.bytes[start..end]);
+        if want == 0 && out.len() >= 12 {
+            let id = &out[0..4];
+            let size = u32::from_le_bytes(out[4..8].try_into().unwrap());
+            want = if id == b"RIFF" || id == b"LIST" {
+                // Chunks are word-aligned; the count excludes the tag+size.
+                8u32.saturating_add(size).saturating_add(size & 1)
+            } else {
+                u32::MAX // unrecognized: drain to EOF
+            };
+            if want as usize > CAP {
+                want = CAP as u32;
+            }
+        }
+        if hr != S_OK || out.len() >= CAP {
+            break;
+        }
+    }
+    kernel32::lock().process_heap.free(&mut ctx.memory, scratch);
+    out
+}
+
+/// Parse a consumed chunk into a `Doc`: `RIFF DMSG` chunks get their
+/// `segh` segment header fields lifted out for `GetLength`/`GetRepeats`.
+fn parse_doc(data: &[u8]) -> Doc {
+    let mut doc = Doc {
+        data: data.to_vec(),
+        ..Default::default()
+    };
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"DMSG" {
+        return doc;
+    }
+    let riff_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let end = data.len().min(8usize.saturating_add(riff_size));
+    let mut off = 12usize;
+    // segh is DMUS_IO_SEGMENT_HEADER: dwRepeats, mtLength, mtPlayStart,
+    // mtLoopStart, mtLoopEnd, dwResolution — 24 bytes.
+    while off + 8 <= end {
+        let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+        let body = off + 8;
+        if &data[off..off + 4] == b"segh" && size >= 24 && body + 24 <= data.len() {
+            doc.repeats = u32::from_le_bytes(data[body..body + 4].try_into().unwrap());
+            doc.length = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
+        }
+        off = body.saturating_add(size).saturating_add(size & 1);
+    }
+    doc
 }
 
 /// Allocate a bare object on `get_vtable` and write it to `ppv`, refcounted —
@@ -1007,9 +1228,11 @@ pub mod music_object {
                     IID_IDirectMusicSegment8,
                 ],
             ) {
-                ret = super::segment::create(ctx, riid, ppv);
+                let doc = doc_of(ctx, this);
+                ret = super::segment::create_for(ctx, riid, ppv, doc);
             } else if iid == IID_IPersistStream || iid == IID_IPersist {
-                ret = super::persist_stream::create(ctx, riid, ppv);
+                let doc = doc_of(ctx, this);
+                ret = super::persist_stream::create_for(ctx, riid, ppv, doc);
             } else {
                 if crate::Ptr::<u32>::new(ppv)
                     .write(&mut ctx.memory, 0)
@@ -1083,7 +1306,7 @@ pub mod music_object {
             return E_NOINTERFACE;
         };
         if iid_matches(&iid, &[IID_IDirectMusicObject]) {
-            super::create(ctx, riid, ppv, &[IID_IDirectMusicObject], get_vtable)
+            create_doc(ctx, riid, ppv, &[IID_IDirectMusicObject], get_vtable, 0)
         } else if iid_matches(
             &iid,
             &[
@@ -1099,6 +1322,26 @@ pub mod music_object {
             E_POINTER
         } else {
             E_NOINTERFACE
+        }
+    }
+
+    /// `create` for a sibling interface on an existing object: the new
+    /// object shares `doc`'s loaded data.
+    pub fn create_for(ctx: &mut Context, riid: u32, ppv: u32, doc: u32) -> u32 {
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            return E_POINTER;
+        }
+        let ppv_out = crate::Ptr::<u32>::new(ppv);
+        let Some(iid) = read_guid(ctx, riid) else {
+            if ppv_out.write(&mut ctx.memory, 0).is_none() {
+                return E_POINTER;
+            }
+            return E_NOINTERFACE;
+        };
+        if iid_matches(&iid, &[IID_IDirectMusicObject]) {
+            create_doc(ctx, riid, ppv, &[IID_IDirectMusicObject], get_vtable, doc)
+        } else {
+            create(ctx, riid, ppv)
         }
     }
 }
@@ -1137,13 +1380,23 @@ pub mod persist_stream {
         ctx.indirect(return_addr)
     }
 
-    /// Load(this, pStm): ignore the missing stream and succeed.
+    /// Load(this, pStm): consume the object's RIFF chunk from the stream
+    /// and store the parsed document under the doc key the sibling
+    /// interfaces share.
     #[allow(non_snake_case)]
     pub fn Load_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let pstm = ctx.memory.read::<u32>(esp.wrapping_add(8));
-        log::debug!("dmusic persist_stream Load pstm={pstm:#x} (ret={return_addr:#x}) = S_OK");
+        let data = read_stream_chunk(ctx, pstm);
+        if !data.is_empty() {
+            docs().insert(doc_of(ctx, this), parse_doc(&data));
+        }
+        log::debug!(
+            "dmusic persist_stream Load pstm={pstm:#x} bytes={} (ret={return_addr:#x}) = S_OK",
+            data.len()
+        );
         ctx.cpu.regs.eax = S_OK;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
         ctx.indirect(return_addr)
@@ -1160,17 +1413,22 @@ pub mod persist_stream {
         ctx.indirect(return_addr)
     }
 
-    /// GetSizeMax(this, pcbSize): report zero.
+    /// GetSizeMax(this, pcbSize): the loaded chunk's byte size (0 unloaded).
     #[allow(non_snake_case)]
     pub fn GetSizeMax_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let pcb_size = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let mut ret = S_OK;
+        let size = docs()
+            .get(&doc_of(ctx, this))
+            .map(|d| d.data.len() as u32)
+            .unwrap_or(0);
         if pcb_size != 0
             && (!crate::ddraw::guest_range(ctx, pcb_size, 8)
                 || crate::Ptr::<u32>::new(pcb_size)
-                    .write(&mut ctx.memory, 0)
+                    .write(&mut ctx.memory, size)
                     .is_none()
                 || crate::Ptr::<u32>::new(pcb_size.wrapping_add(4))
                     .write(&mut ctx.memory, 0)
@@ -1215,9 +1473,11 @@ pub mod persist_stream {
                     IID_IDirectMusicSegment8,
                 ],
             ) {
-                ret = super::segment::create(ctx, riid, ppv);
+                let doc = doc_of(ctx, this);
+                ret = super::segment::create_for(ctx, riid, ppv, doc);
             } else if iid == IID_IDirectMusicObject {
-                ret = super::music_object::create(ctx, riid, ppv);
+                let doc = doc_of(ctx, this);
+                ret = super::music_object::create_for(ctx, riid, ppv, doc);
             } else {
                 if crate::Ptr::<u32>::new(ppv)
                     .write(&mut ctx.memory, 0)
@@ -1254,6 +1514,12 @@ pub mod persist_stream {
     );
 
     pub fn create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
+        create_for(ctx, riid, ppv, 0)
+    }
+
+    /// `create` for a sibling interface on an existing object: the new
+    /// object shares `doc`'s loaded data.
+    pub fn create_for(ctx: &mut Context, riid: u32, ppv: u32, doc: u32) -> u32 {
         if !crate::ddraw::guest_range(ctx, ppv, 4) {
             return E_POINTER;
         }
@@ -1265,7 +1531,7 @@ pub mod persist_stream {
             return E_NOINTERFACE;
         };
         if iid == IID_IPersistStream || iid == IID_IPersist || iid_matches(&iid, &[IID_IUnknown]) {
-            super::create(ctx, riid, ppv, &[IID_IPersistStream], get_vtable)
+            create_doc(ctx, riid, ppv, &[IID_IPersistStream], get_vtable, doc)
         } else if iid_matches(
             &iid,
             &[
@@ -1274,9 +1540,9 @@ pub mod persist_stream {
                 IID_IDirectMusicSegment8,
             ],
         ) {
-            super::segment::create(ctx, riid, ppv)
+            super::segment::create_for(ctx, riid, ppv, doc)
         } else if iid == IID_IDirectMusicObject {
-            super::music_object::create(ctx, riid, ppv)
+            super::music_object::create_for(ctx, riid, ppv, doc)
         } else if ppv_out.write(&mut ctx.memory, 0).is_none() {
             E_POINTER
         } else {
@@ -1319,9 +1585,11 @@ pub mod segment {
                     add_ref_object(this);
                 }
             } else if iid == IID_IDirectMusicObject {
-                ret = super::music_object::create(ctx, riid, ppv);
+                let doc = doc_of(ctx, this);
+                ret = super::music_object::create_for(ctx, riid, ppv, doc);
             } else if iid == IID_IPersistStream || iid == IID_IPersist {
-                ret = super::persist_stream::create(ctx, riid, ppv);
+                let doc = doc_of(ctx, this);
+                ret = super::persist_stream::create_for(ctx, riid, ppv, doc);
             } else {
                 if crate::Ptr::<u32>::new(ppv)
                     .write(&mut ctx.memory, 0)
@@ -1341,9 +1609,55 @@ pub mod segment {
         ctx.indirect(return_addr)
     }
 
-    stub_out!(GetLength_stub, 2, 1, S_OK, u32);
+    /// GetLength(this, pmtLength): the loaded segment's `segh` length in
+    /// music ticks (0 until a document is loaded).
+    #[allow(non_snake_case)]
+    pub fn GetLength_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let out = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let mut ret = S_OK;
+        let doc = doc_of(ctx, this);
+        let length = docs().get(&doc).map(|d| d.length).unwrap_or(0);
+        if out != 0
+            && crate::Ptr::<u32>::new(out)
+                .write(&mut ctx.memory, length)
+                .is_none()
+        {
+            ret = E_POINTER;
+        }
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
+
     stub!(SetLength_stub, 2);
-    stub_out!(GetRepeats_stub, 2, 1, S_OK, u32);
+
+    /// GetRepeats(this, pdwRepeats): the loaded segment's `segh` repeat
+    /// count (0 until a document is loaded).
+    #[allow(non_snake_case)]
+    pub fn GetRepeats_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let out = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let mut ret = S_OK;
+        let repeats = docs()
+            .get(&doc_of(ctx, this))
+            .map(|d| d.repeats)
+            .unwrap_or(0);
+        if out != 0
+            && crate::Ptr::<u32>::new(out)
+                .write(&mut ctx.memory, repeats)
+                .is_none()
+        {
+            ret = E_POINTER;
+        }
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
     stub!(SetRepeats_stub, 2);
     stub_out!(GetDefaultResolution_stub, 2, 1, S_OK, u32);
     stub!(SetDefaultResolution_stub, 2);
@@ -1473,7 +1787,7 @@ pub mod segment {
                 IID_IDirectMusicSegment8,
             ],
         ) {
-            super::create(
+            create_doc(
                 ctx,
                 riid,
                 ppv,
@@ -1483,6 +1797,7 @@ pub mod segment {
                     IID_IDirectMusicSegment8,
                 ],
                 get_vtable,
+                0,
             )
         } else if iid == IID_IDirectMusicObject {
             super::music_object::create(ctx, riid, ppv)
@@ -1495,11 +1810,49 @@ pub mod segment {
         }
     }
 
+    /// `create` for a sibling interface on an existing object: the new
+    /// object shares `doc`'s loaded data.
+    pub fn create_for(ctx: &mut Context, riid: u32, ppv: u32, doc: u32) -> u32 {
+        if !crate::ddraw::guest_range(ctx, ppv, 4) {
+            return E_POINTER;
+        }
+        let ppv_out = crate::Ptr::<u32>::new(ppv);
+        let Some(iid) = read_guid(ctx, riid) else {
+            if ppv_out.write(&mut ctx.memory, 0).is_none() {
+                return E_POINTER;
+            }
+            return E_NOINTERFACE;
+        };
+        if iid_matches(
+            &iid,
+            &[
+                IID_IDirectMusicSegment,
+                IID_IDirectMusicSegment2,
+                IID_IDirectMusicSegment8,
+            ],
+        ) {
+            create_doc(
+                ctx,
+                riid,
+                ppv,
+                &[
+                    IID_IDirectMusicSegment,
+                    IID_IDirectMusicSegment2,
+                    IID_IDirectMusicSegment8,
+                ],
+                get_vtable,
+                doc,
+            )
+        } else {
+            create(ctx, riid, ppv)
+        }
+    }
+
     /// Allocate a segment for a caller that produces one directly (a band's
     /// `CreateSegment`, a style's `GetMotif`) rather than through
     /// `QueryInterface`.
     pub fn create_direct(ctx: &mut Context, ppv: u32) -> u32 {
-        super::alloc_to(ctx, ppv, get_vtable)
+        super::alloc_doc_to(ctx, ppv, get_vtable, 0)
     }
 }
 
@@ -1776,7 +2129,7 @@ pub mod dmusic_obj {
                     add_ref_object(this);
                 }
             } else if iid == IID_IPersistStream || iid == IID_IPersist {
-                ret = super::persist_stream::create(ctx, riid, ppv);
+                ret = super::persist_stream::create_for(ctx, riid, ppv, this);
             } else if class == Some(CLSID_DirectMusicBand) && iid == IID_IDirectMusicBand {
                 ret = super::band::create(ctx, riid, ppv);
             } else if class == Some(CLSID_DirectMusicStyle) && iid == IID_IDirectMusicStyle {
@@ -2297,6 +2650,48 @@ mod tests {
         // A null size pointer cannot be answered at all.
         call_raw(&mut ctx, port::GetFormat_stub, &[port, 0, 0, BUFSIZE]);
         assert_eq!(ctx.cpu.regs.eax, E_POINTER);
+    }
+
+    #[test]
+    fn loaded_doc_reports_its_segment_header() {
+        // A RIFF DMSG chunk's segh feeds GetLength/GetRepeats on every
+        // sibling interface sharing the document.
+        let mut ctx = context();
+        test_heap();
+        const PPV: u32 = 0x3000;
+        const RIID: u32 = 0x3800;
+        const OUT: u32 = 0x3900;
+
+        let mut data = b"RIFF    DMSG".to_vec();
+        data.extend_from_slice(b"segh\x18\x00\x00\x00");
+        data.extend_from_slice(&3u32.to_le_bytes()); // dwRepeats
+        data.extend_from_slice(&0x100u32.to_le_bytes()); // mtLength
+        data.extend_from_slice(&[0; 16]); // playStart/loopStart/loopEnd/resolution
+        let riff_size = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        write_guid(&mut ctx, RIID, &IID_IPersistStream);
+        assert_eq!(persist_stream::create(&mut ctx, RIID, PPV), S_OK);
+        let ps = ctx.memory.read::<u32>(PPV);
+        docs().insert(doc_of(&ctx, ps), parse_doc(&data));
+
+        // A sibling segment produced through the persist object shares it.
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicSegment);
+        let doc = doc_of(&ctx, ps);
+        assert_eq!(persist_stream::create_for(&mut ctx, RIID, PPV, doc), S_OK);
+        let seg = ctx.memory.read::<u32>(PPV);
+        call_raw(&mut ctx, segment::GetLength_stub, &[seg, OUT]);
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0x100);
+        call_raw(&mut ctx, segment::GetRepeats_stub, &[seg, OUT]);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 3);
+
+        // An unrelated segment reports defaults, not this document.
+        write_guid(&mut ctx, RIID, &IID_IDirectMusicSegment);
+        assert_eq!(segment::create(&mut ctx, RIID, PPV), S_OK);
+        let seg = ctx.memory.read::<u32>(PPV);
+        call_raw(&mut ctx, segment::GetLength_stub, &[seg, OUT]);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0);
     }
 
     #[test]

@@ -565,3 +565,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   reaches GameLoop, no non-PCM warning, no `missing.txt`. Next:
   `DMusicObject::ScanDirectory` still finds no files — trace whether it
   should enumerate `aud/dmusic` inside `mm2aud.ar`.
+- 2026-09-13 IPersistStream::Load consumes the stream: What: `Load` ignored
+  its IStream, so the nine content objects the game streams in per music
+  cluster all saw position 0 and carried no data. Repro:
+  `RUST_LOG=warn,winapi::dmusic=debug THESEUS_HEADLESS=1 .../mm2 game` ->
+  `persist_stream Load pstm=0x6197610` 9x, all silent. Change: `Load` now
+  reads exactly one top-level RIFF/LIST chunk through the guest
+  `IStream::Read` (via `call32_x86`, registered-block-checked), parses
+  `RIFF DMSG` `segh`, and stores a `Doc` keyed by a document field the
+  `music_object`/`persist_stream`/`segment` sibling objects share through
+  `create_for`; `GetLength`/`GetRepeats`/`GetSizeMax` report the loaded
+  values (`win32/winapi/src/dmusic.rs`); new test
+  `loaded_doc_reports_its_segment_header`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`; 95s headless race:
+  Loads now consume real chunks (3326..84532 bytes each, distinct sizes),
+  PlaySegment reached, GameLoop stable, no `missing.txt`. Next: `GetTrack`
+  still returns S_FALSE — the game iterates segment tracks and calls track
+  methods; implementing IDirectMusicTrack objects over the parsed `trkl`
+  data is the next step toward audible music.
