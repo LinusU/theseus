@@ -768,6 +768,10 @@ struct StyPattern {
     measures: u16,
     /// `ptnh` `wEmbellishment` (fill/break/intro/end/motif).
     embellishment: u16,
+    /// `ptnh` `bGrooveBottom`/`bGrooveTop` — the groove levels this
+    /// pattern covers.
+    groove_bottom: u8,
+    groove_top: u8,
     /// `ptnh` timesig `bBeatsPerMeasure` × `wGridsPerBeat`: grids in a
     /// measure of this pattern.
     measure_grids: u32,
@@ -804,6 +808,17 @@ struct SegChord {
     name: String,
     /// `SubChordList` — parts pick subchords by level bit.
     subs: Vec<SegSubChord>,
+}
+
+/// One `cmnd` groove command (`DMUS_IO_COMMAND` with
+/// `DMUS_COMMANDT_GROOVE`): sets the groove level at `time`.
+struct SegCmd {
+    /// `mtTime` in music ticks.
+    time: i32,
+    /// `bGrooveLevel`.
+    groove: u8,
+    /// `bGrooveRange` — widens the pattern match past `groove`.
+    range: u8,
 }
 
 /// `DMUS_PLAYMODE_*` bits carried by part headers and note records.
@@ -954,6 +969,9 @@ struct Doc {
     /// Chords parsed out of a chord track's `LIST cord` (`crdb` records),
     /// ordered by `mtTime`.
     chords: Vec<SegChord>,
+    /// Groove commands parsed out of a command track's `cmnd` chunk,
+    /// ordered by `mtTime`.
+    commands: Vec<SegCmd>,
 }
 
 /// Documents keyed by the root object's interface address.
@@ -1187,6 +1205,8 @@ fn parse_pttn(data: &[u8], start: usize, end: usize) -> StyPattern {
         embellishment: 0,
         measure_grids: 8,
         grids_per_beat: 2,
+        groove_bottom: 0,
+        groove_top: 0,
         motif: false,
         parts: Vec::new(),
     };
@@ -1198,6 +1218,8 @@ fn parse_pttn(data: &[u8], start: usize, end: usize) -> StyPattern {
                 let grids = u16::from_le_bytes(data[body + 2..body + 4].try_into().unwrap());
                 pat.grids_per_beat = grids.max(1);
                 pat.measure_grids = beats.max(1) * grids.max(1) as u32;
+                pat.groove_bottom = data[body + 4];
+                pat.groove_top = data[body + 5];
                 pat.embellishment =
                     u16::from_le_bytes(data[body + 6..body + 8].try_into().unwrap());
                 pat.measures = u16::from_le_bytes(data[body + 8..body + 10].try_into().unwrap());
@@ -1491,6 +1513,28 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
                         if t > 0.0 {
                             doc.tempo = t;
                         }
+                    }
+                }
+                if &data[inner..inner + 4] == b"cmnd" && isz >= 4 {
+                    // Command track: u32 record size + DMUS_IO_COMMAND
+                    // records {mtTime i32, wMeasure, bBeat, bCommand,
+                    // bGrooveLevel, bGrooveRange, ...} — keep the groove
+                    // commands (bCommand 0).
+                    let rec =
+                        u32::from_le_bytes(data[ibody..ibody + 4].try_into().unwrap()) as usize;
+                    if rec >= 11 {
+                        let n = (isz - 4) / rec;
+                        for i in 0..n.min(1024) {
+                            let r = &data[ibody + 4 + i * rec..];
+                            if r[7] == 0 {
+                                doc.commands.push(SegCmd {
+                                    time: i32::from_le_bytes(r[0..4].try_into().unwrap()),
+                                    groove: r[8],
+                                    range: r[9],
+                                });
+                            }
+                        }
+                        doc.commands.sort_by_key(|c| c.time);
                     }
                 }
                 if &data[inner..inner + 4] == b"trkh" && isz >= 32 && ibody + 32 <= data.len() {
@@ -2336,6 +2380,9 @@ struct Playing {
     tempo: f64,
     /// `GetMotif` index for motif segments.
     motif: Option<u32>,
+    /// Total output frames played — the groove timeline is indexed by
+    /// segment ticks derived from it.
+    elapsed: u64,
     /// Cursor in output frames within the current pattern lap.
     pos: u64,
     /// Pattern length in output frames; 0 = the pattern plays once.
@@ -2562,24 +2609,70 @@ fn pattern_events(
     events
 }
 
-/// The pattern a segment plays: the `motif`-th `mtfs`-flagged pattern for
-/// a motif segment, else the busiest non-embellishment pattern.
-fn pick_pattern(sty: &Doc, motif: Option<u32>) -> Option<&StyPattern> {
+/// The groove level and range in force at `tick`: the last groove command
+/// at or before it (`(0, 0)` when the segment has no command track).
+fn groove_at(doc: &Doc, tick: i32) -> (i32, i32) {
+    doc.commands
+        .iter()
+        .rfind(|c| c.time <= tick)
+        .map(|c| (c.groove as i32, c.range as i32))
+        .unwrap_or((0, 0))
+}
+
+/// The pattern a segment plays at `groove`: the `motif`-th `mtfs`-flagged
+/// pattern for a motif segment; otherwise a normal (non-embellishment)
+/// pattern whose groove range intersects `[groove, groove + range]` — DX7
+/// repeat behavior is random among the eligible set, which a
+/// per-(seg,groove) hash keeps stable for a given groove. Falls back to
+/// the busiest normal pattern when nothing matches.
+fn pick_pattern(
+    sty: &Doc,
+    motif: Option<u32>,
+    groove: i32,
+    range: i32,
+    seg: u32,
+) -> Option<&StyPattern> {
     match motif {
         Some(i) => sty.patterns.iter().filter(|p| p.motif).nth(i as usize),
-        None => sty
-            .patterns
-            .iter()
-            .filter(|p| p.embellishment == 0)
-            .max_by_key(|p| {
-                p.parts
-                    .iter()
-                    .filter_map(|pr| sty.parts.iter().find(|x| x.id == pr.part_id))
-                    .map(|x| x.notes.len())
-                    .sum::<usize>()
-            })
-            .or_else(|| sty.patterns.first()),
+        None => {
+            let eligible: Vec<&StyPattern> = sty
+                .patterns
+                .iter()
+                .filter(|p| {
+                    p.embellishment == 0
+                        && p.groove_bottom as i32 <= groove + range
+                        && p.groove_top as i32 >= groove
+                })
+                .collect();
+            if !eligible.is_empty() {
+                let mut h =
+                    seg.wrapping_mul(0x9e37_79b1) ^ (groove as u32).wrapping_mul(0x85eb_ca77);
+                h ^= h >> 15;
+                return Some(eligible[h as usize % eligible.len()]);
+            }
+            sty.patterns
+                .iter()
+                .filter(|p| p.embellishment == 0)
+                .max_by_key(|p| {
+                    p.parts
+                        .iter()
+                        .filter_map(|pr| sty.parts.iter().find(|x| x.id == pr.part_id))
+                        .map(|x| x.notes.len())
+                        .sum::<usize>()
+                })
+                .or_else(|| sty.patterns.first())
+        }
     }
+}
+
+/// A pattern's loop length in output frames at `tempo` bpm; 0 when the
+/// pattern has no measures (plays once).
+fn pattern_loop_frames(pattern: &StyPattern, tempo: f64) -> u64 {
+    if pattern.measures == 0 {
+        return 0;
+    }
+    let loop_grids = pattern.measures as f64 * pattern.measure_grids as f64;
+    (loop_grids / pattern.grids_per_beat.max(1) as f64 / (tempo / 60.0) * SYNTH_RATE as f64) as u64
 }
 
 /// Build the synth state for a segment playing `sty`'s best pattern at
@@ -2592,23 +2685,16 @@ fn build_playing(
     sty_key: u32,
     sty: &Doc,
     chords: &[SegChord],
+    groove: (i32, i32),
     motif: Option<u32>,
     repeats: u32,
 ) -> Option<Playing> {
-    let pattern = pick_pattern(sty, motif)?;
+    let pattern = pick_pattern(sty, motif, groove.0, groove.1, seg)?;
     let events = pattern_events(sty, pattern, chords, tempo, seg, 0);
     if events.is_empty() {
         return None;
     }
-    // Loop length: measures × measure_grids grids, at the pattern's own
-    // grids-per-beat.
-    let loop_frames = if pattern.measures > 0 {
-        let loop_grids = pattern.measures as f64 * pattern.measure_grids as f64;
-        (loop_grids / pattern.grids_per_beat.max(1) as f64 / (tempo / 60.0) * SYNTH_RATE as f64)
-            as u64
-    } else {
-        0
-    };
+    let loop_frames = pattern_loop_frames(pattern, tempo);
     log::debug!(
         "dmusic playing seg={seg:#x} pattern={:?} events={} loop={}f tempo={tempo}",
         pattern.name,
@@ -2622,6 +2708,7 @@ fn build_playing(
         tempo,
         motif,
         pos: 0,
+        elapsed: 0,
         loop_frames,
         repeats,
         laps: 0,
@@ -2704,8 +2791,14 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             .get(&seg_key)
             .map(|d| d.chords.as_slice())
             .unwrap_or(&[]);
+        let groove = docs
+            .get(&seg_key)
+            .map(|d| groove_at(d, 0))
+            .unwrap_or((0, 0));
         sty.and_then(|sty| {
-            build_playing(seg_key, port, tempo, sty_key, sty, chords, motif, repeats)
+            build_playing(
+                seg_key, port, tempo, sty_key, sty, chords, groove, motif, repeats,
+            )
         })
     };
     let Some(playing) = playing else { return };
@@ -2742,14 +2835,27 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                 seg.loop_frames = 0;
                 break;
             }
-            // A new lap picks new part variations — rebuild the event list.
+            // A new lap picks new part variations — and the groove level
+            // the command track reached can switch the whole pattern.
+            // Rebuild the event list at the new level.
+            seg.elapsed += seg.loop_frames;
             if let Some(sty) = docs.get(&seg.sty) {
                 let chords = docs
                     .get(&seg.seg)
                     .map(|d| d.chords.as_slice())
                     .unwrap_or(&[]);
-                if let Some(pattern) = pick_pattern(sty, seg.motif) {
-                    seg.events = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
+                let tick =
+                    (seg.elapsed as f64 / SYNTH_RATE as f64 * (seg.tempo / 60.0) * 768.0) as i32;
+                let (groove, range) = docs
+                    .get(&seg.seg)
+                    .map(|d| groove_at(d, tick))
+                    .unwrap_or((0, 0));
+                if let Some(pattern) = pick_pattern(sty, seg.motif, groove, range, seg.seg) {
+                    let ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
+                    if !ev.is_empty() {
+                        seg.events = ev;
+                        seg.loop_frames = pattern_loop_frames(pattern, seg.tempo);
+                    }
                 }
             }
         }
@@ -5923,7 +6029,7 @@ mod tests {
         port_download(port, 0x118, coll, 0);
         let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
         let sty = parse_doc(&dmst_fixture(&part_id));
-        let seg = build_playing(0x55, port, 120.0, 0x77, &sty, &[], None, u32::MAX)
+        let seg = build_playing(0x55, port, 120.0, 0x77, &sty, &[], (0, 0), None, u32::MAX)
             .expect("a pattern with events");
         assert!(!seg.events.is_empty());
         assert!(seg.loop_frames > 0);
@@ -6084,6 +6190,80 @@ mod tests {
             ..part
         };
         assert_eq!(variation_mask(&flat, 0, 0, 0), u32::MAX);
+    }
+
+    #[test]
+    fn command_track_parses_groove_levels() {
+        // A `cmnd` chunk in a `DMTK` is a u32 record size followed by
+        // DMUS_IO_COMMAND records; the groove commands land in
+        // doc.commands in mtTime order.
+        let mut t = b"DMTK".to_vec();
+        t.extend_from_slice(b"trkh\x20\x00\x00\x00");
+        t.extend_from_slice(&[0; 32]);
+        let mut cmnd = 12u32.to_le_bytes().to_vec(); // cbCmd
+        for (time, groove) in [(1536i32, 5u8), (0, 1)] {
+            cmnd.extend_from_slice(&time.to_le_bytes()); // mtTime
+            cmnd.extend_from_slice(&0u16.to_le_bytes()); // wMeasure
+            cmnd.extend_from_slice(&[0, 0, groove, 0, 0, 0]); // beat/cmd/groove/range/repeat/pad
+        }
+        t.extend_from_slice(b"cmnd");
+        t.extend_from_slice(&(cmnd.len() as u32).to_le_bytes());
+        t.extend_from_slice(&cmnd);
+        let mut chunk = b"RIFF    ".to_vec();
+        chunk.extend_from_slice(&t);
+        let n = chunk.len() as u32 - 8;
+        chunk[4..8].copy_from_slice(&n.to_le_bytes());
+        let mut trkl = b"trkl".to_vec();
+        trkl.extend_from_slice(&chunk);
+        let mut body = b"DMSG".to_vec();
+        body.extend_from_slice(b"LIST    ");
+        let n = trkl.len() as u32;
+        let at = body.len() - 4;
+        body[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&trkl);
+        let mut data = b"RIFF    ".to_vec();
+        data.extend_from_slice(&body);
+        let n = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&n.to_le_bytes());
+        let doc = parse_doc(&data);
+        assert_eq!(doc.commands.len(), 2);
+        assert_eq!(doc.commands[0].time, 0);
+        assert_eq!(doc.commands[1].time, 1536);
+        // groove_at picks the last command at or before the tick.
+        assert_eq!(groove_at(&doc, 0), (1, 0));
+        assert_eq!(groove_at(&doc, 1000), (1, 0));
+        assert_eq!(groove_at(&doc, 1536), (5, 0));
+        assert_eq!(groove_at(&doc, i32::MAX), (5, 0));
+    }
+
+    #[test]
+    fn groove_level_selects_the_matching_pattern() {
+        // Patterns carry a groove range; the command track's level picks
+        // the covering normal pattern (embellishments never match).
+        let mk = |name: &str, lo: u8, hi: u8| StyPattern {
+            name: name.into(),
+            measures: 1,
+            embellishment: 0,
+            groove_bottom: lo,
+            groove_top: hi,
+            measure_grids: 8,
+            grids_per_beat: 2,
+            motif: false,
+            parts: Vec::new(),
+        };
+        let mut end = mk("ending", 0, 255);
+        end.embellishment = 8;
+        let sty = Doc {
+            patterns: vec![mk("low", 1, 10), mk("high", 50, 100), end],
+            ..Doc::default()
+        };
+        assert_eq!(pick_pattern(&sty, None, 5, 0, 0).unwrap().name, "low");
+        assert_eq!(pick_pattern(&sty, None, 60, 0, 0).unwrap().name, "high");
+        // The command's range widens the match: groove 30 with range 30
+        // reaches the 50-100 pattern.
+        assert_eq!(pick_pattern(&sty, None, 30, 30, 0).unwrap().name, "high");
+        // A level nothing covers falls back to a normal pattern.
+        assert_ne!(pick_pattern(&sty, None, 30, 0, 0).unwrap().name, "ending");
     }
 
     #[test]

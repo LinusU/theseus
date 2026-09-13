@@ -776,3 +776,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — 234 winapi tests pass. Next: inversions/inversion points
   still ignored; motif segments still use the motif doc's chords.
   Remaining backlog items are external content or live-display checks.
+- 2026-09-13 groove commands drive pattern selection: What: the command
+  track (`cmnd`, in all but one segment) ramps groove level over segment
+  time — LondonStart walks 1→11, BulletStart 18 commands, Pimphand 10→19 —
+  and each `ptnh` carries a groove range (bytes 4-5). The old code always
+  played the busiest pattern (LondonCalling/Bullet), so every segment
+  sounded like its finale. Now `cmnd` parses to `Doc::commands`, `ptnh`
+  keeps groove bottom/top, `pick_pattern` selects the normal pattern
+  covering `[groove, groove+range]` (stable hash among eligible), and each
+  lap re-evaluates the groove at the elapsed tick — patterns switch per
+  the authored ramp. Repro: same smoke -> race seg plays
+  `pattern="BulletIntro"` events=222 (groove 1) instead of `Bullet`;
+  `PauseBreakDown` events=354. Change: `win32/winapi/src/dmusic.rs` (+2
+  tests: cmnd parse/groove_at, groove pick). Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)` — 236 winapi tests.
+  Next: embellishment commands (fill/break/intro/end) and the wave/seqt
+  tracks in bigair.sgt are still ignored; remaining backlog is external
+  content or live-display checks.
