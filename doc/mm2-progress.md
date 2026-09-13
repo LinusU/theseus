@@ -657,4 +657,30 @@ Suspects worth a look when the backlog is otherwise blocked:
   trace how the game actually starts music (GetMotif -> band
   CreateSegment -> PlaySegment on the race path, or a settings gate);
   music_value -> pitch currently uses the high byte and ignores chord/
-  scale mapping, so melodies will be off until chordmap resolution lands.
+- 2026-09-13 segstate/Stop/IsPlaying + GetMotif-by-name + doc cleanup: What:
+  `style::GetMotif` arg is `pwszName` (not an index): it reads the UTF-16
+  name, matches it against `mtfs`-flagged pattern `UNAM`s (with a
+  whole-`docs` fallback when the style's own doc key isn't where the .sty
+  loaded — observed `GetMotif "BigAir" -> motif 9`), and returns a segment
+  sharing that doc. `band::CreateSegment` links the produced segment to the
+  band doc. `perf::PlaySegment`/`PlaySegmentEx` now hand back a real
+  `IDirectMusicSegmentState` object sharing the segment doc, `Stop`/`StopEx`
+  drop matching `PLAYING` entries, `IsPlaying` accepts either a segment or
+  a segment-state object, and `segment::SetRepeats` records per-object
+  repeats (the game's play call is `seg->SetRepeats(n)` then
+  `perf->PlaySegment(seg, 0x1000, 0, &state)` at 0x517a20; disasm shows the
+  band play is a separate control-segment path at 0x517980 using flags
+  0x1080). Doc-root `Release` now drops stale `docs`/`SEG_MOTIF`/
+  `SEG_REPEATS` entries — a band object reusing a freed style root's
+  address was overwriting the loaded DMST. Repro: `RUST_LOG=warn,
+  winapi::dmusic=debug THESEUS_HEADLESS=1 THESEUS_INJECT_* ./target/fast/
+  mm2 game` -> `GetMotif "BigAir" -> motif 9`,
+  `band CreateSegment seg=...`, `PlaySegment seg=0x11d6c38 doc=...
+  patterns=0` (band control segment, correctly silent); `cargo test -p
+  winapi dmusic` -> 13 tests ok. Change: `win32/winapi/src/dmusic.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: the game's song player (PlaySong at 0x516840 ->
+  perf->PlaySegment(loaded .sgt)) never fires in scripted runs — the race
+  music trigger is probably a race-state transition (race never starts
+  with the scripted hold); verify by reaching a started race, then check
+  the music_value->pitch mapping against the segment's chord track.

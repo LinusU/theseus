@@ -174,6 +174,18 @@ const IID_IDirectMusicSegment8: GUID = GUID::new(
     0x418f,
     [0xaa, 0x15, 0xb3, 0x50, 0x93, 0xba, 0x42, 0xd4],
 );
+const IID_IDirectMusicSegmentState: GUID = GUID::new(
+    0xa3af_dcc7,
+    0xc3ee,
+    0x11d1,
+    [0xbc, 0xf6, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd],
+);
+const IID_IDirectMusicSegmentState8: GUID = GUID::new(
+    0xa50e_4730,
+    0x0ae4,
+    0x48a7,
+    [0x98, 0x39, 0xbc, 0xb8, 0xbf, 0x77, 0xd8, 0x90],
+);
 const IID_IPersist: GUID = GUID::new(
     0x0000_010c,
     0x0000,
@@ -433,6 +445,19 @@ pub fn Release_stub(ctx: &mut Context) -> runtime::Cont {
     let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
     let remaining = release_object(this);
     if remaining == 0 {
+        // A doc-root object dying invalidates its `docs` entry — otherwise a
+        // later object that reuses this address inherits a stale document.
+        if doc_of(ctx, this) == this {
+            docs().remove(&this);
+            SEG_MOTIF
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&this);
+            SEG_REPEATS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&this);
+        }
         kernel32::lock().process_heap.free(&mut ctx.memory, this);
     }
     ctx.cpu.regs.eax = remaining;
@@ -1434,12 +1459,19 @@ pub mod performance {
         let segment = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let pp_segment_state = ctx.memory.read::<u32>(esp.wrapping_add(24));
         let mut ret = S_OK;
-        if pp_segment_state != 0
-            && crate::Ptr::<u32>::new(pp_segment_state)
-                .write(&mut ctx.memory, 0)
-                .is_none()
-        {
-            ret = E_POINTER;
+        if pp_segment_state != 0 {
+            if !crate::ddraw::guest_range(ctx, pp_segment_state, 4) {
+                ret = E_POINTER;
+            } else {
+                // Hand back a segment-state object sharing the segment's doc;
+                // the game holds it for IsPlaying/Stop.
+                let doc = if segment != 0 {
+                    doc_of(ctx, segment)
+                } else {
+                    0
+                };
+                ret = super::segstate::create(ctx, pp_segment_state, doc);
+            }
         }
         if ret == S_OK && segment != 0 {
             super::start_playing(ctx, this, segment);
@@ -1450,7 +1482,34 @@ pub mod performance {
         ctx.indirect(return_addr)
     }
 
-    stub!(Stop_stub, 5);
+    /// Stop(this, pSegment, pSegmentState, mtTime, dwFlags): drop the matching
+    /// playing entry (all of them when both object args are null).
+    #[allow(non_snake_case)]
+    pub fn Stop_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let seg = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let state = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+        if seg == 0 && state == 0 {
+            playing.clear();
+        } else {
+            let keys = [seg, state]
+                .into_iter()
+                .filter(|&o| o != 0)
+                .map(|o| doc_of(ctx, o))
+                .collect::<Vec<_>>();
+            playing.retain(|p| !keys.contains(&p.seg));
+        }
+        log::debug!(
+            "dmusic Stop seg={seg:#x} state={state:#x} live={} (ret={return_addr:#x})",
+            playing.len()
+        );
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(6 * 4);
+        ctx.indirect(return_addr)
+    }
+
     stub_out!(GetSegmentState_stub, 3, 1);
     stub!(SetPrepareTime_stub, 2);
     stub_out!(GetPrepareTime_stub, 2, 1);
@@ -1467,12 +1526,16 @@ pub mod performance {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
         let seg = ctx.memory.read::<u32>(esp.wrapping_add(8));
-        let key = if seg != 0 { doc_of(ctx, seg) } else { 0 };
+        let state = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        // Either object resolves to the playing segment's doc — a segment
+        // state shares its segment's document.
+        let obj = if seg != 0 { seg } else { state };
+        let key = if obj != 0 { doc_of(ctx, obj) } else { 0 };
         let live = PLAYING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|p| p.seg == key || seg == 0);
+            .any(|p| p.seg == key || obj == 0);
         ctx.cpu.regs.eax = live as u32;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
         ctx.indirect(return_addr)
@@ -1632,8 +1695,44 @@ pub mod performance {
 
     // IDirectMusicPerformance2 additions.
     stub!(InitAudio_stub, 8);
-    stub_out!(PlaySegmentEx_stub, 10, 7);
-    stub!(StopEx_stub, 5);
+
+    /// PlaySegmentEx(this, pSource, pwzName, pTransition, dwFlags,
+    /// i64StartTime, ppSegmentState, pFrom, pAudioPath): same as PlaySegment
+    /// when `pSource` is a segment; the music-object+name shape isn't
+    /// supported yet.
+    #[allow(non_snake_case)]
+    pub fn PlaySegmentEx_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let source = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let name_addr = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let pp_segment_state = ctx.memory.read::<u32>(esp.wrapping_add(32));
+        let mut ret = S_OK;
+        if pp_segment_state != 0 {
+            if !crate::ddraw::guest_range(ctx, pp_segment_state, 4) {
+                ret = E_POINTER;
+            } else {
+                let doc = if source != 0 { doc_of(ctx, source) } else { 0 };
+                ret = super::segstate::create(ctx, pp_segment_state, doc);
+            }
+        }
+        if ret == S_OK && source != 0 {
+            super::start_playing(ctx, this, source);
+        }
+        log::debug!(
+            "dmusic PlaySegmentEx source={source:#x} name={name_addr:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(11 * 4);
+        ctx.indirect(return_addr)
+    }
+    /// StopEx(this, pSource, pSegmentState, mtTime, dwFlags): same shape as
+    /// `Stop`.
+    #[allow(non_snake_case)]
+    pub fn StopEx_stub(ctx: &mut Context) -> runtime::Cont {
+        Stop_stub(ctx)
+    }
     stub_out!(ClonePMsg_stub, 3, 2);
     stub_out!(CreateAudioPath_stub, 4, 3);
     stub_out!(CreateStandardAudioPath_stub, 5, 4);
@@ -1971,6 +2070,10 @@ struct Playing {
     pos: u64,
     /// Pattern length in output frames; 0 = the pattern plays once.
     loop_frames: u64,
+    /// `segh`/`SetRepeats` repeat count (0xffffffff = infinite).
+    repeats: u32,
+    /// How many times the pattern has wrapped.
+    laps: u32,
     /// Events sorted by `frame`.
     events: Vec<Event>,
     /// Next event to trigger.
@@ -1985,6 +2088,11 @@ static PLAYING: Mutex<Vec<Playing>> = Mutex::new(Vec::new());
 /// `style::GetMotif` returns segments that share the style's document; this
 /// records which motif index each returned object picked.
 static SEG_MOTIF: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+/// `segment::SetRepeats` records the repeat count per segment object —
+/// segments sharing a doc (motifs) must not write it back into the shared
+/// `Doc`.
+static SEG_REPEATS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
 /// Sample `voice`'s wave at its current position: `None` once the wave's
 /// data runs out (or past the loop end for non-looping regions).
@@ -2085,6 +2193,7 @@ fn build_playing(
     tempo: f64,
     sty: &Doc,
     motif: Option<u32>,
+    repeats: u32,
 ) -> Option<Playing> {
     let pattern = match motif {
         // A motif segment plays the `motif`-th `mtfs`-flagged pattern.
@@ -2146,6 +2255,8 @@ fn build_playing(
         port,
         pos: 0,
         loop_frames,
+        repeats,
+        laps: 0,
         events,
         next: 0,
         voices: Vec::new(),
@@ -2165,18 +2276,33 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
         .unwrap_or_else(|e| e.into_inner())
         .get(&seg)
         .copied();
-    let (sty_key, tempo) = {
+    let (sty_key, tempo, repeats) = {
         let docs = docs();
         let Some(doc) = docs.get(&seg_key) else {
+            log::debug!("dmusic PlaySegment seg={seg:#x} doc={seg_key:#x} unloaded");
             return;
         };
+        log::debug!(
+            "dmusic PlaySegment seg={seg:#x} doc={seg_key:#x} tracks={} instruments={} parts={} patterns={} tempo={}",
+            doc.tracks.len(),
+            doc.instruments.len(),
+            doc.parts.len(),
+            doc.patterns.len(),
+            doc.tempo
+        );
+        let repeats = SEG_REPEATS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&seg)
+            .copied()
+            .unwrap_or(doc.repeats);
         if !doc.patterns.is_empty() {
             // A motif segment's doc is the style itself.
-            (seg_key, doc.tempo.max(1.0))
+            (seg_key, doc.tempo.max(1.0), repeats)
         } else {
             match doc.tracks.iter().find_map(|t| t.style_file.clone()) {
                 Some(f) => match collection_doc(ctx, &f) {
-                    Some(key) => (key, doc.tempo.max(1.0)),
+                    Some(key) => (key, doc.tempo.max(1.0), repeats),
                     None => {
                         log::debug!("dmusic segment style {f:?} unresolved");
                         return;
@@ -2189,7 +2315,7 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
     let playing = {
         let docs = docs();
         docs.get(&sty_key)
-            .and_then(|sty| build_playing(seg_key, port, tempo, sty, motif))
+            .and_then(|sty| build_playing(seg_key, port, tempo, sty, motif, repeats))
     };
     let Some(playing) = playing else { return };
     log::debug!("dmusic PlaySegment events={}", playing.events.len());
@@ -2215,9 +2341,16 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
             seg.next += 1;
         }
         seg.pos = end;
-        if seg.loop_frames != 0 && seg.pos >= seg.loop_frames {
+        while seg.loop_frames != 0 && seg.pos >= seg.loop_frames {
             seg.pos -= seg.loop_frames;
             seg.next = 0;
+            seg.laps += 1;
+            if seg.laps > seg.repeats {
+                // Past the repeat count: schedule nothing more; voices already
+                // spawned ring out until `left` exhausts them.
+                seg.loop_frames = 0;
+                break;
+            }
         }
         for voice in seg.voices.iter_mut() {
             let Some(doc) = docs.get(&voice.doc) else {
@@ -2923,7 +3056,24 @@ pub mod segment {
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
         ctx.indirect(return_addr)
     }
-    stub!(SetRepeats_stub, 2);
+
+    /// SetRepeats(this, dwRepeats): record the repeat count on the segment
+    /// object — motif segments share a doc, so it can't live on `Doc`.
+    #[allow(non_snake_case)]
+    pub fn SetRepeats_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
+        let repeats = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        SEG_REPEATS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(this, repeats);
+        log::debug!("dmusic segment SetRepeats this={this:#x} repeats={repeats:#x}");
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
+        ctx.indirect(return_addr)
+    }
     stub_out!(GetDefaultResolution_stub, 2, 1, S_OK, u32);
     stub!(SetDefaultResolution_stub, 2);
 
@@ -3185,6 +3335,47 @@ pub mod segment {
     pub fn create_direct(ctx: &mut Context, ppv: u32) -> u32 {
         super::alloc_doc_to(ctx, ppv, get_vtable, 0)
     }
+}
+
+/// `IDirectMusicSegmentState`: the object `PlaySegment` returns for tracking
+/// and stopping a running segment. It shares the segment's document so
+/// `IsPlaying`/`Stop` resolve to the same playing entry.
+pub mod segstate {
+    use super::*;
+
+    query_interface!(
+        QueryInterface_stub,
+        &[IID_IDirectMusicSegmentState, IID_IDirectMusicSegmentState8,]
+    );
+
+    // GetSegment(this, ppSegment): the segment this state is playing — the
+    // state's `doc` field is the segment doc, which is the segment object
+    // itself for loaded segments.
+    stub_out!(GetSegment_stub, 2, 1);
+    stub_out!(GetStartTime_stub, 2, 1, S_OK, u64);
+    stub_out!(GetSeek_stub, 2, 1);
+    stub_out!(GetStartPoint_stub, 2, 1);
+
+    /// Allocate a segment-state object sharing `doc` (the playing segment's
+    /// document).
+    pub fn create(ctx: &mut Context, ppv: u32, doc: u32) -> u32 {
+        super::alloc_doc_to(ctx, ppv, get_vtable, doc)
+    }
+
+    vtable!(
+        SEGSTATE_VTABLE,
+        get_vtable,
+        0xfafc_6000,
+        [
+            QueryInterface_stub,
+            AddRef_stub,
+            Release_stub,
+            GetSegment_stub,
+            GetStartTime_stub,
+            GetSeek_stub,
+            GetStartPoint_stub,
+        ]
+    );
 }
 
 pub mod track {
@@ -3793,9 +3984,16 @@ pub mod band {
     pub fn CreateSegment_stub(ctx: &mut Context) -> runtime::Cont {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
+        let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let pp_segment = ctx.memory.read::<u32>(esp.wrapping_add(8));
-        let ret = super::segment::create_direct(ctx, pp_segment);
-        log::debug!("dmusic band CreateSegment (ret={return_addr:#x}) = {ret:#x}");
+        // The produced segment shares the band's document so `PlaySegment`
+        // can find the instruments it plays.
+        let doc = doc_of(ctx, this);
+        let ret = super::alloc_doc_to(ctx, pp_segment, super::segment::get_vtable, doc);
+        let obj = crate::Ptr::<u32>::new(pp_segment)
+            .read(&ctx.memory)
+            .unwrap_or(0);
+        log::debug!("dmusic band CreateSegment seg={obj:#x} (ret={return_addr:#x}) = {ret:#x}");
         ctx.cpu.regs.eax = ret;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(3 * 4);
         ctx.indirect(return_addr)
@@ -4004,26 +4202,79 @@ pub mod style {
         let esp = ctx.cpu.regs.esp;
         let return_addr = ctx.memory.read::<u32>(esp);
         let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
-        let index = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let name_addr = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let pp_motif = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        // pwszName selects a motif pattern by its `UNAM` name.
+        let mut name = String::new();
+        if name_addr != 0 {
+            let mut units = Vec::new();
+            for i in 0..260u32 {
+                match crate::Ptr::<u16>::new(name_addr.wrapping_add(i * 2)).read(&ctx.memory) {
+                    Some(0) | None => break,
+                    Some(u) => units.push(u),
+                }
+            }
+            name = String::from_utf16_lossy(&units);
+        }
         let doc = doc_of(ctx, this);
         if !crate::ddraw::guest_range(ctx, pp_motif, 4) {
             ctx.cpu.regs.eax = E_POINTER;
             ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
             return ctx.indirect(return_addr);
         }
-        let ret = super::alloc_doc_to(ctx, pp_motif, super::segment::get_vtable, doc);
+        // The returned segment shares the doc that holds the named motif:
+        // normally the style's own doc, but fall back to any loaded style doc
+        // that has the pattern — the game may have loaded the .sty through a
+        // sibling object, so the caller's doc key isn't always the one that
+        // holds it.
+        let (motif_doc, position) = {
+            let docs = docs();
+            let find = |d: &Doc| {
+                d.patterns
+                    .iter()
+                    .filter(|p| p.motif)
+                    .position(|p| p.name.eq_ignore_ascii_case(&name))
+                    .map(|i| i as u32)
+            };
+            match docs.get(&doc).and_then(|d| find(d).map(|p| (doc, p))) {
+                Some(hit) => hit,
+                None => {
+                    let hit = docs.iter().find_map(|(k, d)| find(d).map(|p| (*k, p)));
+                    if hit.is_none() {
+                        let names: Vec<&str> = docs
+                            .values()
+                            .flat_map(|d| {
+                                d.patterns
+                                    .iter()
+                                    .filter(|p| p.motif)
+                                    .map(|p| p.name.as_str())
+                            })
+                            .collect();
+                        log::debug!("dmusic GetMotif {name:?} no match in {names:?}");
+                    }
+                    match hit {
+                        Some(h) => h,
+                        None => (doc, u32::MAX),
+                    }
+                }
+            }
+        };
+        let ret = super::alloc_doc_to(ctx, pp_motif, super::segment::get_vtable, motif_doc);
         if ret == S_OK
+            && position != u32::MAX
             && let Some(obj) = crate::Ptr::<u32>::new(pp_motif).read(&ctx.memory)
             && obj != 0
         {
             SEG_MOTIF
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(obj, index);
+                .insert(obj, position);
         }
+        let obj = crate::Ptr::<u32>::new(pp_motif)
+            .read(&ctx.memory)
+            .unwrap_or(0);
         log::debug!(
-            "dmusic style GetMotif index={index} doc={doc:#x} (ret={return_addr:#x}) = {ret:#x}"
+            "dmusic style GetMotif {name:?} -> motif {position:?} seg={obj:#x} doc={doc:#x} (ret={return_addr:#x}) = {ret:#x}"
         );
         ctx.cpu.regs.eax = ret;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 * 4);
@@ -5217,7 +5468,8 @@ mod tests {
         port_download(port, 0x118, coll, 0);
         let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
         let sty = parse_doc(&dmst_fixture(&part_id));
-        let seg = build_playing(0x55, port, 120.0, &sty, None).expect("a pattern with events");
+        let seg =
+            build_playing(0x55, port, 120.0, &sty, None, u32::MAX).expect("a pattern with events");
         assert!(!seg.events.is_empty());
         assert!(seg.loop_frames > 0);
         let mut playing = PLAYING.lock().unwrap();
