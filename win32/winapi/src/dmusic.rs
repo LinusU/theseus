@@ -821,6 +821,21 @@ struct SegCmd {
     range: u8,
 }
 
+/// A `seqt`/`evtl` note (`DMUS_IO_SEQ_ITEM` with a note-on status): a raw
+/// MIDI event at an absolute segment tick.
+struct SegEvent {
+    /// `mtTime` in music ticks.
+    tick: i32,
+    /// `mtDuration` in music ticks.
+    dur: i32,
+    /// `dwPChannel` — the band channel the note plays on.
+    pchannel: u32,
+    /// `bByte1` — MIDI pitch.
+    pitch: u8,
+    /// `bByte2` — velocity.
+    vel: u8,
+}
+
 /// `DMUS_PLAYMODE_*` bits carried by part headers and note records.
 const PM_KEY_ROOT: u8 = 1;
 const PM_CHORD_ROOT: u8 = 2;
@@ -975,6 +990,9 @@ struct Doc {
     /// Groove commands parsed out of a command track's `cmnd` chunk,
     /// ordered by `mtTime`.
     commands: Vec<SegCmd>,
+    /// Raw MIDI notes parsed out of a sequence track's `evtl` chunk,
+    /// ordered by `mtTime`.
+    seq: Vec<SegEvent>,
 }
 
 /// Documents keyed by the root object's interface address.
@@ -1551,6 +1569,37 @@ fn parse_track_list(doc: &mut Doc, data: &[u8], mut off: usize, end: usize) {
                         }
                         doc.commands.sort_by_key(|c| c.time);
                     }
+                }
+                if &data[inner..inner + 4] == b"seqt" && isz >= 4 {
+                    // Sequence track: holds `evtl` (DMUS_IO_SEQ_ITEM
+                    // array) and `curl` chunks. Keep note-on items only.
+                    for (soff, ssize) in each_chunk(data, ibody, ibody + isz) {
+                        let sbody = soff + 8;
+                        if &data[soff..soff + 4] != b"evtl" || ssize < 4 {
+                            continue;
+                        }
+                        let rec =
+                            u32::from_le_bytes(data[sbody..sbody + 4].try_into().unwrap()) as usize;
+                        if rec < 17 {
+                            continue;
+                        }
+                        let n = (ssize as usize - 4) / rec;
+                        for i in 0..n.min(8192) {
+                            let r = &data[sbody + 4 + i * rec..];
+                            // bStatus high nibble 0x9 = note on; velocity
+                            // 0 means off.
+                            if r[14] & 0xf0 == 0x90 && r[16] > 0 {
+                                doc.seq.push(SegEvent {
+                                    tick: i32::from_le_bytes(r[0..4].try_into().unwrap()),
+                                    dur: i32::from_le_bytes(r[4..8].try_into().unwrap()),
+                                    pchannel: u32::from_le_bytes(r[8..12].try_into().unwrap()),
+                                    pitch: r[15],
+                                    vel: r[16],
+                                });
+                            }
+                        }
+                    }
+                    doc.seq.sort_by_key(|e| e.tick);
                 }
                 if &data[inner..inner + 4] == b"trkh" && isz >= 32 && ibody + 32 <= data.len() {
                     let clsid = GUID::read_from_bytes(&data[ibody..ibody + 16]).unwrap();
@@ -2690,6 +2739,23 @@ fn pick_pattern(
     }
 }
 
+/// Sequence-track notes that fall inside the lap starting at `lap_tick`,
+/// converted to lap-relative events at `tempo` bpm.
+fn seq_events(seq: &[SegEvent], lap_tick: i32, lap_ticks: i32, tempo: f64) -> Vec<Event> {
+    let tick_frame =
+        |t: i64| -> u64 { (t.max(0) as f64 / 768.0 / (tempo / 60.0) * SYNTH_RATE as f64) as u64 };
+    seq.iter()
+        .filter(|e| e.tick >= lap_tick && e.tick < lap_tick + lap_ticks)
+        .map(|e| Event {
+            frame: tick_frame((e.tick - lap_tick) as i64),
+            dur: tick_frame(e.dur as i64),
+            pitch: e.pitch,
+            vel: e.vel,
+            pchannel: e.pchannel,
+        })
+        .collect()
+}
+
 /// A pattern's loop length in output frames at `tempo` bpm; 0 when the
 /// pattern has no measures (plays once).
 fn pattern_loop_frames(pattern: &StyPattern, tempo: f64) -> u64 {
@@ -2710,16 +2776,26 @@ fn build_playing(
     sty_key: u32,
     sty: &Doc,
     chords: &[SegChord],
+    seq: &[SegEvent],
     groove: (i32, i32),
     motif: Option<u32>,
     repeats: u32,
 ) -> Option<Playing> {
     let pattern = pick_pattern(sty, motif, groove.0, groove.1, seg)?;
-    let events = pattern_events(sty, pattern, chords, tempo, seg, 0);
+    let mut events = pattern_events(sty, pattern, chords, tempo, seg, 0);
+    let loop_frames = pattern_loop_frames(pattern, tempo);
+    // Sequence-track notes are absolute segment ticks — lap 0 covers
+    // [0, lap_ticks), or everything when the pattern plays once.
+    let lap_ticks = if loop_frames == 0 {
+        i32::MAX
+    } else {
+        (loop_frames as f64 / SYNTH_RATE as f64 * (tempo / 60.0) * 768.0) as i32
+    };
+    events.extend(seq_events(seq, 0, lap_ticks, tempo));
+    events.sort_by_key(|e| e.frame);
     if events.is_empty() {
         return None;
     }
-    let loop_frames = pattern_loop_frames(pattern, tempo);
     log::debug!(
         "dmusic playing seg={seg:#x} pattern={:?} events={} loop={}f tempo={tempo}",
         pattern.name,
@@ -2820,9 +2896,10 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             .get(&seg_key)
             .map(|d| groove_at(d, 0))
             .unwrap_or((0, 0));
+        let seq = docs.get(&seg_key).map(|d| d.seq.as_slice()).unwrap_or(&[]);
         sty.and_then(|sty| {
             build_playing(
-                seg_key, port, tempo, sty_key, sty, chords, groove, motif, repeats,
+                seg_key, port, tempo, sty_key, sty, chords, seq, groove, motif, repeats,
             )
         })
     };
@@ -2883,10 +2960,22 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                     seg.tempo = tempo;
                 }
                 if let Some(pattern) = pick_pattern(sty, seg.motif, groove, range, seg.seg) {
-                    let ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
+                    let mut ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
+                    let new_loop = pattern_loop_frames(pattern, seg.tempo);
+                    // Sequence-track notes landing in this lap's tick
+                    // window join its event list.
+                    let lap_ticks = if new_loop == 0 {
+                        i32::MAX
+                    } else {
+                        (new_loop as f64 / SYNTH_RATE as f64 * (seg.tempo / 60.0) * 768.0) as i32
+                    };
+                    if let Some(sdoc) = docs.get(&seg.seg) {
+                        ev.extend(seq_events(&sdoc.seq, tick, lap_ticks, seg.tempo));
+                    }
+                    ev.sort_by_key(|e| e.frame);
                     if !ev.is_empty() {
                         seg.events = ev;
-                        seg.loop_frames = pattern_loop_frames(pattern, seg.tempo);
+                        seg.loop_frames = new_loop;
                     }
                 }
             }
@@ -6061,8 +6150,19 @@ mod tests {
         port_download(port, 0x118, coll, 0);
         let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
         let sty = parse_doc(&dmst_fixture(&part_id));
-        let seg = build_playing(0x55, port, 120.0, 0x77, &sty, &[], (0, 0), None, u32::MAX)
-            .expect("a pattern with events");
+        let seg = build_playing(
+            0x55,
+            port,
+            120.0,
+            0x77,
+            &sty,
+            &[],
+            &[],
+            (0, 0),
+            None,
+            u32::MAX,
+        )
+        .expect("a pattern with events");
         assert!(!seg.events.is_empty());
         assert!(seg.loop_frames > 0);
         // wMusicValue 0x3000 (octave 3, chord tone 0) vs the default C
@@ -6297,6 +6397,45 @@ mod tests {
         assert_eq!(tempo_at(&doc, 767), 150.0);
         assert_eq!(tempo_at(&doc, 768), 146.0);
         assert_eq!(tempo_at(&doc, 9999), 146.0);
+    }
+
+    #[test]
+    fn sequence_track_notes_schedule_at_their_ticks() {
+        // `seqt` > `evtl` holds raw MIDI items; note-ons land in doc.seq
+        // and seq_events maps the ones inside the lap's tick window to
+        // lap-relative frames.
+        let mut t = b"DMTK".to_vec();
+        t.extend_from_slice(b"trkh\x20\x00\x00\x00");
+        t.extend_from_slice(&[0; 32]);
+        let mut evtl = 20u32.to_le_bytes().to_vec(); // cbSeqItem
+        for (tick, pitch) in [(0i32, 60u8), (1536, 67)] {
+            evtl.extend_from_slice(&tick.to_le_bytes()); // mtTime
+            evtl.extend_from_slice(&96i32.to_le_bytes()); // mtDuration
+            evtl.extend_from_slice(&2u32.to_le_bytes()); // dwPChannel
+            evtl.extend_from_slice(&0i16.to_le_bytes()); // nOffset
+            evtl.extend_from_slice(&[0x90, pitch, 0x70]); // status/b1/b2
+            evtl.extend_from_slice(&[0; 3]); // pad to 20
+        }
+        let mut seqt = Vec::new();
+        seqt.extend_from_slice(b"evtl");
+        seqt.extend_from_slice(&(evtl.len() as u32).to_le_bytes());
+        seqt.extend_from_slice(&evtl);
+        t.extend_from_slice(b"seqt");
+        t.extend_from_slice(&(seqt.len() as u32).to_le_bytes());
+        t.extend_from_slice(&seqt);
+        let doc = parse_doc(&dmsg_with_tracks(&[&t]));
+        assert_eq!(doc.seq.len(), 2);
+        assert_eq!(doc.seq[1].pitch, 67);
+        assert_eq!(doc.seq[1].pchannel, 2);
+        // Lap starting at tick 768 covering 3072 ticks holds only the
+        // second note, at (1536-768)=768 ticks = 1 beat = 22050 frames
+        // at 120 bpm / 44100 Hz.
+        let ev = seq_events(&doc.seq, 768, 3072, 120.0);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].frame, 22050);
+        assert_eq!(ev[0].pitch, 67);
+        // 96 ticks = 1/8 beat at 120 bpm = 62.5 ms = 2756 frames.
+        assert_eq!(ev[0].dur, 2756);
     }
 
     #[test]

@@ -804,3 +804,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   build mm2, whitespace)` — 237 winapi tests. Next: embellishment
   commands do not exist in the data (all 256 cmnd records are groove);
   seqt/wave/tims tracks exist only in bigair.sgt.
+- 2026-09-13 sequence-track (seqt/evtl) notes play at absolute ticks:
+  What: `bigair.sgt` is the only segment with a sequence track — raw
+  DMUS_IO_SEQ_ITEM note-ons (mtTime, mtDuration, dwPChannel, pitch, vel)
+  that were silently dropped. `seqt`>`evtl` now parses to `Doc::seq`
+  (note-on, vel>0 only), and both `build_playing` and the lap rebuild
+  merge the notes whose tick falls inside the lap's tick window into the
+  lap-relative event list — they schedule once at their absolute segment
+  time, not per lap. Repro: `sequence_track_notes_schedule_at_their_
+  ticks` test; audit shows bigair carries 2 seq notes. Change:
+  `win32/winapi/src/dmusic.rs` (+1 test). Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)` — 238 winapi tests.
+  Next: `curl` curve items and `tims` remain unparsed (bigair only);
+  DirectMusic content gaps are otherwise closed — remaining backlog is
+  live-display/graphics verification.
