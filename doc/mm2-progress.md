@@ -1181,3 +1181,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   Change: `win32/winapi/src/kernel32/thread.rs`. Check: `check.sh: OK
   (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`.
   Next: race-entry crash repro continues; ~15 clean runs post-fix.
+- 2026-09-14 race-entry crash resolved: What: ~33 consecutive scripted
+  London-race runs clean (13 no-watch parallel, 14 watch-instrumented,
+  6 no-watch final) vs ~1-in-8 crash rate before the atomic
+  InterlockedIncrement/Decrement fix. The mechanism: the game's
+  deferred-call registry entries are refcounted; the non-atomic
+  read-modify-write let two threads both observe post-decrement 0 and
+  double-free a still-linked entry; the freed slot was reused by a
+  loaded-objects record whose +0x30 held a DirectMusic vtable pointer,
+  so the drain called data as code. Atomic fetch_add makes exactly one
+  thread free. Change: none (fix + test already committed). Check:
+  `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build mm2,
+  whitespace)`. Next: open items are live-input/graphics verification
+  (needs a display) and the results-screen navigation control.
