@@ -982,6 +982,21 @@ impl Host {
         Some(vkeys)
     }
 
+    /// How long an injected tap (key or mouse button) stays down. The old
+    /// fixed 50-100ms presses could fall entirely between two guest input
+    /// polls on a slow frame — the press then never existed for an
+    /// immediate-state reader. 200ms survives ~6 frames at 30fps and still
+    /// reads as a tap to any UI; THESEUS_INJECT_TAP_MS overrides it.
+    fn inject_tap_ms() -> u32 {
+        static TAP_MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *TAP_MS.get_or_init(|| {
+            std::env::var("THESEUS_INJECT_TAP_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(200)
+        })
+    }
+
     pub fn poll(&self) -> Option<host::Message> {
         // Debug aid: synthesize key presses so scripted or headless runs can
         // exercise the target's input path. THESEUS_INJECT_VKEY is a
@@ -999,7 +1014,7 @@ impl Host {
             let down = phase.is_multiple_of(2);
             if key < vkeys.len() {
                 let (vkey, at) = vkeys[key];
-                let at = at + if down { 0 } else { 100 };
+                let at = at + if down { 0 } else { Self::inject_tap_ms() };
                 if self.time() >= at {
                     PHASE.store(phase as u16 + 1, Relaxed);
                     let msg = inject_vkey(vkey)?;
@@ -1042,9 +1057,9 @@ impl Host {
                 return None;
             }
             let at_ms = std::env::var("THESEUS_INJECT_CLICK_MS")
-                .ok()?
-                .parse()
-                .ok()?;
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             let gap = std::env::var("THESEUS_INJECT_CLICK_GAP")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -1060,7 +1075,17 @@ impl Host {
                 let click_start = clicks[click as usize]
                     .2
                     .unwrap_or_else(|| at_ms + click * (150 + gap));
-                let at = click_start + sub * 50;
+                // The down->up hold must outlast a guest input poll or an
+                // immediate-state reader (GetDeviceState/GetKeyState) can miss
+                // the press entirely on a slow frame. THESEUS_INJECT_TAP_MS
+                // overrides the default 200ms; buffered DI and WM messages
+                // queue regardless.
+                let at = click_start
+                    + match sub {
+                        0 => 0,
+                        1 => 50,
+                        _ => 50 + Self::inject_tap_ms(),
+                    };
                 if self.time() >= at {
                     CLICK_PHASE.store((phase + 1) as u16, Relaxed);
                     let (x, y, _) = clicks[click as usize];

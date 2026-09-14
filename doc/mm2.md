@@ -185,8 +185,13 @@ Debug environment knobs, all optional:
   lowercase, no shift state).
 - `THESEUS_INJECT_CLICK` / `THESEUS_INJECT_CLICK_MS` /
   `THESEUS_INJECT_CLICK_GAP` — `;`-separated `x,y` left-clicks (move, down,
-  up 50ms apart) with a configurable gap. An `x,y@ms` suffix overrides the
+  up; `CLICK_MS` defaults to 0 and only matters for un-timed clicks) with a
+  configurable gap. An `x,y@ms` suffix overrides the
   `CLICK_MS + i*GAP` schedule with an absolute time for that click.
+- `THESEUS_INJECT_TAP_MS` — how long an injected key or button tap stays
+  down (default 200ms). The old fixed 50-100ms presses could fall between
+  two guest input polls on a slow frame and be missed by immediate-state
+  readers; the longer hold makes scripted taps reliable.
 - `THESEUS_INJECT_HOLD` — `;`-separated `vkey@down_ms[+up_ms]` entries that
   hold keys for gameplay input.
 - `THESEUS_MISSING_ADDRS=<path>` — append dynamically reached but
