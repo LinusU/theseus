@@ -482,3 +482,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   remaining pass could pin the corner-button hitbox source (guest
   widget vs missing-asset dims) or move to NET NAME entry — scripted
   surface coverage is otherwise complete.
+- 2026-09-14 TIME OF DAY spinner -> SUNSET verified + one transient
+  garbage frame: What: the TIME OF DAY field's far-right chevron is at
+  ~518 (not ~625 — the mode/location fields are narrower than RACE
+  NAME); three clicks cycled MORNING -> SUNSET, and the in-race scene
+  rendered dusk: orange/pink cloud sky, warm building/sidewalk tones,
+  CHECKPOINT gantry + arrow, minimap — sustained and stable, a new
+  verified lighting state (morning/daylight was the prior axis).
+  Observation: one dumped frame mid menu->loading transition was pure
+  magenta static — a single uninitialized/mid-blit present that
+  self-recovered next frame (the dump may also have read the surface
+  mid-write); flagged as a transient artifact, not reproduced, not a
+  blocker. Repro: `THESEUS_INJECT_CLICK="62,102;518,262;518,262;
+  518,262;535,447;530,440"` on /tmp/mm2g -> dusk in-race frames.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` (prior run; doc-only). Next: remaining passes could pin
+  the corner-button hitbox source or cover WEATHER (fog/rain states) —
+  scripted coverage is otherwise complete.
