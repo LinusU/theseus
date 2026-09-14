@@ -1112,3 +1112,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`. Next: beat
   alignment of queued segments (BEAT starts immediately today — cosmetic
   timing only); live-display verification still blocked on environment.
+- 2026-09-14 `IDirectMusicPerformance::CloseDown` stops playback: What:
+  the game calls CloseDown at session teardown (seen at ret 0x515ea0 in
+  the race trace) but the stub never cleared PLAYING — any path that
+  CloseDowns without a prior Stop would leak music into the next
+  session. It now drains PLAYING per the documented contract. Also this
+  pass: `probe-input.sh` ran on the console session and showed
+  `frontmost=mm2` plus the full WM_ACTIVATE/WM_SETFOCUS sequence —
+  window activation works live; real keystroke delivery is blocked by
+  missing Accessibility permission for the controlling process
+  (`osascript key code` -> "not allowed", `AXIsProcessTrusted=0`), so
+  physical key input stays open. Repro: `cargo test -p winapi dmusic`.
+  Change: `win32/winapi/src/dmusic.rs` (+close_down_stops_all_playing
+  test, empty_playing helper). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` — 244 tests. Next: nothing
+  actionable in dmusic — remaining items are environment-blocked
+  (live keys) or missing content.

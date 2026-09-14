@@ -2182,7 +2182,24 @@ pub mod performance {
     stub_out!(GetLatencyTime_stub, 2, 1, S_OK, u64);
     stub_out!(GetQueueTime_stub, 2, 1, S_OK, u64);
     stub!(AdjustTime_stub, 3);
-    stub!(CloseDown_stub, 1);
+
+    /// CloseDown(this): stops every playing segment and frees the
+    /// performance's ports — the game calls it when the DMusic session
+    /// ends (menu teardown, shutdown).
+    #[allow(non_snake_case)]
+    pub fn CloseDown_stub(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let live = PLAYING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .count();
+        log::debug!("dmusic CloseDown stopped={live} (ret={return_addr:#x})");
+        ctx.cpu.regs.eax = S_OK;
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(2 * 4);
+        ctx.indirect(return_addr)
+    }
     stub_out!(GetResolvedTime_stub, 5, 3, S_OK, u64);
     stub!(MIDIToMusic_stub, 6);
     stub!(MusicToMIDI_stub, 6);
@@ -6838,6 +6855,51 @@ mod tests {
         assert!((2000..2400).contains(&n), "release frames {n}");
         assert_eq!(eg.level, 0.0);
         assert!(!eg.step());
+    }
+
+    /// A `Playing` shell for tests that only need the bookkeeping fields.
+    fn empty_playing(seg: u32) -> Playing {
+        Playing {
+            seg,
+            sty: 0,
+            chord_doc: 0,
+            port: 0,
+            tempo: 120.0,
+            motif: None,
+            elapsed: 0,
+            pos: 0,
+            loop_frames: 0,
+            loop_start: 0,
+            loop_end: 0,
+            seg_end: 0,
+            repeats: 0,
+            laps: 0,
+            passes: 0,
+            events: Vec::new(),
+            next: 0,
+            curves: Vec::new(),
+            next_curve: 0,
+            voices: Vec::new(),
+            chan: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn close_down_stops_all_playing_segments() {
+        // CloseDown is the documented "stop everything" call: it drains
+        // every playing segment even when no Stop ran first.
+        let mut ctx = context();
+        ctx.cpu.regs.esp = 0x8000;
+        ctx.memory.write::<u32>(0x8000, 0x1234); // return address
+        ctx.memory.write::<u32>(0x8004, 0xc0ffee); // this
+        PLAYING
+            .lock()
+            .unwrap()
+            .extend([empty_playing(0x11), empty_playing(0x22)]);
+        performance::CloseDown_stub(&mut ctx);
+        assert!(PLAYING.lock().unwrap().is_empty());
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.cpu.regs.esp, 0x8008);
     }
 
     /// Build a minimal `RIFF DMST`: `styh` tempo + one `LIST part` with a
