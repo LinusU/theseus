@@ -1276,3 +1276,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   (prior run). Next: the scripted-path survey list is complete —
   remaining work is live-input verification (needs a display) or a new
   blocker class.
+- 2026-09-14 dmusic format coverage audit closed: What: a full chunk
+  walk of mm2aud.ar shows every shipped record type is now parsed —
+  .sty parts carry only `prth`/`note`/`crve` (no `rsln`/`anpn`/`mrkr`
+  anywhere in the 17 styles, so those format features are dead for MM2);
+  .sgt tracks are `sttr`(62) `cmnd`(61) `tetr`(62) `seqt`(1)
+  `cord`(1, bigair) plus a single `tims` in bigair.sgt carrying 4/4 at 2
+  grids/beat — identical to the parser's assumed default, so the skipped
+  chunk is inert. Combined with the inversion-bounds implementation and
+  the zero `bInversionID` finding, the DirectMusic data model is
+  format-complete for the shipped content. Repro: python RIFF walk over
+  all .sty/.sgt members. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next: remaining
+  known gaps are a real DirectPlay service provider (out of scope) and
+  live-input verification (needs a display).
