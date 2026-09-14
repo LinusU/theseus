@@ -439,3 +439,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: CIRCUIT race idle
   to watch AI opponent cars render/drive past.
+- 2026-09-14 London Blitz idle watch — multi-vehicle render verified:
+  What: a headless London Blitz on /tmp/mm2g (radio click landed on
+  BLITZ, `GAMETYPE: blitz0`, position HUD "8/8TH") with the player left
+  idle shows the full dusk street — checkpoint banner + green arrow,
+  timer counting up past 01:56, route-dotted minimap — while other
+  vehicles drive themselves between frames (grey hatchback gone, teal
+  sedan advanced, an orange truck arrived), so the ambient/opponent
+  vehicle update+render path works with no player motion. No panic, no
+  missing.txt. Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=
+  /tmp/mm2circ/s.ppm EVERY=120 THESEUS_INJECT_CLICK="515,331;62,146;
+  520,447;530,440"` on /tmp/mm2g. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next: in-race
+  camera/view keys (V/C/B) under the good profile, now that views are
+  externally visible.
