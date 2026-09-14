@@ -459,3 +459,26 @@ Suspects worth a look when the backlog is otherwise blocked:
   Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)` (prior run; doc-only). Next: NET NAME entry or a new
   blocker class — the in-race menu surface is now covered.
+- 2026-09-14 in-race GRAPHICS OPTIONS panel + corner-button input
+  asymmetry: What: OPTIONS -> GRAPHICS OPTIONS mid-race renders the
+  in-race quality panel (OBJECT DETAIL VERY HIGH, CLOUD SHADOWS HIGH,
+  VISIBILITY/LIGHTING QUALITY sliders, VEHICLE REFLECTIONS OFF,
+  TEXTURED SKY ON, CANCEL/OK) over the frozen world. Behavioral
+  finding: in-race modal menus respond to clicks on their text-list
+  items (submenu items, PREVIOUS MENU navigation via item/dismiss
+  clicks) but the bordered corner buttons — RESUME DRIVING, CANCEL/OK,
+  PREVIOUS MENU — do not respond to injected clicks, and ESC does not
+  unpause the top-level pause menu; out-of-race screens' corner
+  buttons (DONE/GO DRIVE/SELECT VEHICLE) do respond. Likely the
+  in-race overlay buttons' hitboxes come from the missing
+  nodeGetBitmap art or are keyboard-focus-only — consistent with the
+  entry-859 unprobeable pause controls; keyboard Enter activates the
+  focused list item (restarted the race in an earlier run). Left open
+  as an observation, not a confirmed defect. Repro: SF blitz +
+  `0x1b@60000` + `295,160@68000;320,297@78000;625,222@88000;415,410@
+  110000` on /tmp/mm2g -> graphics panel renders, RESUME DRIVING click
+  leaves the menu up. Change: `doc/mm2-progress.md`. Check: `check.sh:
+  OK (fmt 0 files, whitespace)` (prior run; doc-only). Next: a
+  remaining pass could pin the corner-button hitbox source (guest
+  widget vs missing-asset dims) or move to NET NAME entry — scripted
+  surface coverage is otherwise complete.
