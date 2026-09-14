@@ -1155,3 +1155,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   "entry" is a guest loader record ([+0x30]=a band-record ptr); the
   node a floor() lookup picked held it — keep reproducing to see the
   node itself.
+- 2026-09-14 crash forensics + atomic Interlocked ops: What: the race-entry
+  crash is now characterized — the game's deferred-call registry is an
+  intrusive circular list (next@0/prev@4, key@0x1C) of audio-callback
+  entries (handler thunks at +0x24..+0x40; type-0 ops read the DirectSound
+  singleton at 0x6B3C0C); x5a11b0 floor()-searches a 5-bucket container and
+  x5a0650 drains the found node's entry list at +0xC8. The dump showed the
+  drained "entry" 0x11fcd28 is a guest music-object record — a stale head
+  pointer after an entry free/recycle. Guest InterlockedIncrement/Decrement
+  (the refcount helpers at 0x517e/0x518c/0x5190) did a non-atomic
+  read-modify-write on shared memory — a lost update on a refcount across
+  the loader/audio threads can free a still-linked entry; now a real
+  AtomicI32 fetch_add. Context::dump additionally prints ecx windows,
+  slot-tagged heap stack words (to +0xD0), an ebp backtrace, and
+  thread_id. Repro: scripted London race headless -> ~1 in 8. Change:
+  `win32/winapi/src/kernel32/thread.rs`, `runtime/src/machine.rs`. Check:
+  `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build mm2,
+  whitespace)`. Next: re-run to see whether the atomic refcount removes
+  the crash; if it recurs, the wider dump shows the node's +0xC8 list.

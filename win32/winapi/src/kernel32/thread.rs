@@ -349,24 +349,51 @@ pub fn LeaveCriticalSection(_ctx: &mut Context, lpCriticalSection: Ptr<()>) {
     }
 }
 
-#[win32_derive::dllexport]
-pub fn InterlockedIncrement(ctx: &mut Context, Addend: Ptr<i32>) -> i32 {
-    let Some(value) = Addend.read(&ctx.memory) else {
+/// Shared implementation for the Interlocked* dword ops. The guest word is
+/// genuinely shared with other host threads, so a plain read-modify-write
+/// can lose an update when two threads bump the same refcount; perform a
+/// real atomic RMW on the aligned case and only fall back to the byte path
+/// for the (never observed) unaligned word.
+fn interlocked_add(ctx: &mut Context, Addend: Ptr<i32>, delta: i32) -> i32 {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    if Addend.addr < 0x1000 {
+        ctx.memory.null_ptr(Addend.addr);
+        return 0;
+    }
+    let start = Addend.addr as usize;
+    let Some(end) = start
+        .checked_add(4)
+        .filter(|end| *end <= ctx.memory.bytes.len())
+    else {
+        log::error!("out-of-bounds interlocked op at {:#x}", Addend.addr);
         return 0;
     };
-    let value = value.wrapping_add(1);
-    Addend.write(&mut ctx.memory, value);
-    value
+    // SAFETY: Memory is unsafely shared across threads by design (see
+    // runtime::Memory); AtomicI32 is repr(transparent) over i32, so a
+    // shared atomic reference over the word is the tightest access the
+    // emulated lock-prefixed op already assumes.
+    let ptr = unsafe { ctx.memory.bytes.as_mut_ptr().add(start) };
+    if (ptr as usize).is_multiple_of(std::mem::align_of::<AtomicI32>()) {
+        let atomic = unsafe { &*ptr.cast::<AtomicI32>() };
+        atomic
+            .fetch_add(delta, Ordering::SeqCst)
+            .wrapping_add(delta)
+    } else {
+        let cur = i32::from_ne_bytes(ctx.memory.bytes[start..end].try_into().unwrap());
+        let next = cur.wrapping_add(delta);
+        ctx.memory.bytes[start..end].copy_from_slice(&next.to_ne_bytes());
+        next
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn InterlockedIncrement(ctx: &mut Context, Addend: Ptr<i32>) -> i32 {
+    interlocked_add(ctx, Addend, 1)
 }
 
 #[win32_derive::dllexport]
 pub fn InterlockedDecrement(ctx: &mut Context, Addend: Ptr<i32>) -> i32 {
-    let Some(value) = Addend.read(&ctx.memory) else {
-        return 0;
-    };
-    let value = value.wrapping_sub(1);
-    Addend.write(&mut ctx.memory, value);
-    value
+    interlocked_add(ctx, Addend, -1)
 }
 
 #[win32_derive::dllexport]

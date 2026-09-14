@@ -167,30 +167,82 @@ impl Context {
     /// Dump the 32-bit words at `addr` when it points into mapped memory.
     /// Indirect-call failures usually implicate an object held in a `this`
     /// register, whose first word is often a vtable identifying the type.
-    /// 16 words covers the small records that carry embedded function
-    /// pointers a few fields in.
+    /// The window reaches deep enough to cover the list nodes this game
+    /// keeps handler tables and pending-call slots inside (to +0xd0).
     fn dump_pointed32(&self, name: &str, addr: u32) {
         if addr < 0x1000
             || addr
-                .checked_add(16 * 4)
+                .checked_add(52 * 4)
                 .is_none_or(|end| end > self.memory.bytes.len() as u32)
         {
             return;
         }
-        let words: Vec<u32> = (0..16)
+        let words: Vec<u32> = (0..52)
             .map(|i| self.memory.read::<u32>(addr + i * 4))
             .collect();
-        println!("{name}={addr:08x} -> {words:08x?}");
+        for (row, chunk) in words.chunks(4).enumerate() {
+            let at = addr + row as u32 * 16;
+            println!("{name}={addr:08x} +{at:08x}: {chunk:08x?}");
+        }
     }
 
     pub fn dump(&self) {
         self.cpu.dump();
+        println!("thread_id={}", self.thread_id);
         if self.cpu.real_mode {
             self.dump_stack16();
-        } else {
-            self.dump_pointed32("esi", self.cpu.regs.esi);
-            self.dump_pointed32("edi", self.cpu.regs.edi);
-            self.dump_stack32();
+            return;
+        }
+        self.dump_pointed32("ecx", self.cpu.regs.ecx);
+        self.dump_pointed32("esi", self.cpu.regs.esi);
+        self.dump_pointed32("edi", self.cpu.regs.edi);
+        self.dump_stack32();
+        // Walk the ebp chain for a mini backtrace: each frame's [ebp+4]
+        // is the caller's return address — the code site that made the
+        // call, which names the dispatch path better than the registers.
+        let mut ebp = self.cpu.regs.ebp;
+        print!("frames:");
+        for _ in 0..10 {
+            if ebp < 0x1000
+                || ebp
+                    .checked_add(8)
+                    .is_none_or(|end| end > self.memory.bytes.len() as u32)
+            {
+                break;
+            }
+            let caller_ebp = self.memory.read::<u32>(ebp);
+            let ret = self.memory.read::<u32>(ebp + 4);
+            print!(" {ret:08x}");
+            if caller_ebp <= ebp {
+                break;
+            }
+            ebp = caller_ebp;
+        }
+        println!();
+        // Heap-looking stack words are often the object behind the crash —
+        // a caller's frame local holding the node a list walk picked. The
+        // scan reaches a few frames up beyond the printed stack window.
+        let regs = [self.cpu.regs.ecx, self.cpu.regs.esi, self.cpu.regs.edi];
+        let mut seen = Vec::new();
+        for i in 0..32 {
+            let Some(addr) = self.cpu.regs.esp.checked_add(i * 4) else {
+                break;
+            };
+            if addr + 4 > self.memory.bytes.len() as u32 {
+                break;
+            }
+            let value = self.memory.read::<u32>(addr);
+            if !(0x800000..self.memory.bytes.len() as u32 - 16).contains(&value)
+                || regs.contains(&value)
+                || seen.contains(&value)
+            {
+                continue;
+            }
+            seen.push(value);
+            if seen.len() > 6 {
+                break;
+            }
+            self.dump_pointed32(&format!("stack[{addr:08x}]"), value);
         }
     }
 
