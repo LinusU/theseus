@@ -884,3 +884,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   winapi, build mm2, whitespace)` — 238 winapi tests. Next: name the cfg
   field (likely the draw-distance/visibility option); the user-side fix
   is GRAPHICS->DEFAULTS or a fresh profile. Then texture corruption.
+- 2026-09-14 corrupt cfg field named — FAR CLIP DISTANCE: What: the
+  degenerate f32 in `players/player2.cfg` is the graphics option "FAR
+  CLIP DISTANCE", bound to global `f32 [0x6B0970]` (dialog builder
+  `x4f47bc`..`x4f4824` pushes `0x6b0970` + the `0x5CF97C` label with
+  slider range 100.0–1000.0; autodetect presets it to 400/600/800/1000
+  by memory tier). The options record starts right after the
+  length-prefixed sound-driver name; field +0x18 loads/stores 0x6B0970
+  via `x526000`/`x525f90`. 7.8125 sits *below* the slider minimum, so it
+  was not set through the UI — an old emulation bug or external edit.
+  The second f32 diff (1.0 -> 1.25) feeds `0x5D3A14`, a
+  resolution-derived scalar recomputed at apply time (`x414f1a`), so it
+  is cosmetic. Repro: generated-code read + python hex dump of
+  players/player{0,2}.cfg. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)`. Next: recheck progressive
+  texture corruption under a default-profile
+  clone — main-geometry LODs are known present now.
