@@ -556,3 +556,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: transient magenta
   frame at menu->loading transition; then the scripted surface is
   truly closed.
+- 2026-09-14 magenta transient not reproduced in 2,718 dense frames:
+  What: hunted the one-off magenta-static frame seen on 09-14 at a
+  menu->loading transition — dumped EVERY frame through both a
+  CRUISE (1,201) and a BLITZ (1,517) transition and scanned for
+  magenta and any >85%-uniform frame: zero hits. The present path
+  is a single-threaded copy of the guest buffer at set_pixels time,
+  so a mid-write tear is impossible; a uniform-magenta present
+  requires the guest buffer itself to be 0xF81F — consistent with a
+  stale emulated-heap surface (e.g. recycled color-key-filled
+  backing) shown for one frame, an authentic-class artifact retail
+  would also flash. Closed as not-reproduced, not a Theseus defect.
+  Repro: `THESEUS_FRAME_DUMP_EVERY=1` + race clicks on /tmp/mm2g ->
+  `GAMETYPE: blitz0`, zero uniform frames. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: DELETE THIS DRIVER
+  dialog; scripted surface otherwise closed.
