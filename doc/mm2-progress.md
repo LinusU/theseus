@@ -484,3 +484,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)` (prior run). Next: remap-dialog row capture is a second
   still-unverified path; otherwise the scripted surface is closed.
+- 2026-09-14 probe-key.swift tool + in-race audio verified live: What:
+  two independent confirmations. (1) Added `out/mm2/probe-key.swift`, a
+  CGEvent key poster to pair with probe-click.swift for any future
+  AX-trusted session — its header now records that untrusted posts are
+  silently dropped, so a silent run means missing permission. (2) A
+  dsound-traced roam on /tmp/mm2g shows in-race audio fully driven:
+  122 buffers, 33 Play, 1536 SetFrequency (engine pitch), 696 SetPan,
+  1725 SetVolume; the mixer WAV is loud through the whole run (RMS
+  7-19k, some clips at i16 bounds — same known headroom note as the
+  menu music). Repro: `THESEUS_TRACE=dsound` + `THESEUS_DSOUND_WAV=
+  /tmp/mm2-engine.wav` roam. Change: `out/mm2/probe-key.swift` (new),
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, build mm2,
+  whitespace)`. Next: scripted surface is closed; any further blocker
+  needs a new failure report or AX trust.
