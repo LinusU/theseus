@@ -498,3 +498,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, build mm2,
   whitespace)`. Next: scripted surface is closed; any further blocker
   needs a new failure report or AX trust.
+- 2026-09-14 key-remap dialog captures keys end to end: What: CUSTOMIZE
+  CONTROLS' capture path works — clicking the MAP ZOOM row (70,109) arms
+  it and an injected K (0x4b) press replaces the binding text E->K; the
+  CANCEL button then returns to CONTROL OPTIONS discarding the change.
+  Together with the in-race DirectInput delivery this closes the last
+  unverified input path: menus take WM clicks, the remap dialog takes a
+  key press, in-race takes DI. Repro: `THESEUS_INJECT_CLICK="530,20;
+  520,392;470,332;70,109;420,447"` (CLICK_GAP=9000) +
+  `THESEUS_INJECT_VKEY="0x4b@40000,0x4b@42000"` on /tmp/mm2g — frame
+  shows MAP ZOOM=K. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 0 files, build mm2, whitespace)` (prior run). Next: nothing
+  scripted left; remaining items need AX trust or a new defect report.
