@@ -961,6 +961,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 `rhtm` audit: provably unused for MM2. What: the `rhtm`
+  chunk in `LIST pttn` is the pattern's chord-change mask — one DWORD of
+  beat flags per measure (`dwRhythmPattern`: bit set = a chord change is
+  allowed on that beat). Scanned `mm2aud.ar`: all ~170 patterns across
+  the 17 styles carry `[1, 0, 0, ...]` (changes allowed only at pattern
+  start), and the whole library has exactly ONE `crdb` record —
+  `bigair.sgt`, a single chord at tick 0 with 4 subchords. With no
+  mid-pattern chord changes anywhere, gating them on `rhtm` changes
+  nothing; the existing per-note `active_subchord` resolution is
+  already equivalent. Not implemented; DirectMusic shipped-chunk audit
+  is closed (notes/curves/chords/tempo/commands/bands/DLS/seq consumed;
+  `rhtm` dead data; no wave tracks exist). Repro: RIFF walk of every
+  `DMSG`/`DMST` member of `game/mm2aud.ar`. Check: no code change —
+  `.devin/check.sh` not run (doc-only). Next: return to the board —
+  remaining open items are live-display verification (needs
+  `probe-input.sh` + Accessibility) or further content fidelity.
 - 2026-09-14 DirectMusic `crve` channel automation: What: `crve` chunks
   in style `LIST part`s (3,720 records across the shipped styles — pitch
   bend, CC7 volume, CC10 pan, mostly instant steps) were dropped. They
