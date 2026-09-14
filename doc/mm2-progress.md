@@ -1140,3 +1140,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test runtime, build mm2, whitespace)`. Next: rerun until the
   crash recurs and read the object window — distinguishes guest
   use-after-free vs a host-freed block still linked.
+- 2026-09-14 dmusic DMUS_SEGF_BEAT start alignment: What: segments queued
+  with DMUS_SEGF_BEAT (0x1000 — every MM2 song/motif uses it) started at
+  once instead of on the playing primary's next beat; transitions could
+  land mid-bar. Now `start_playing` resolves the flag against the last
+  non-secondary entry (`beat_delay`) and `mix_frames` holds the segment
+  silent for `start_delay` frames; SECONDARY (0x80) is tracked so motifs
+  never serve as the reference. Repro: `cargo test -p winapi dmusic`
+  (new `beat_flag_delays_segment_to_the_next_beat`). Change:
+  `win32/winapi/src/dmusic.rs` (+`secondary`/`start_delay` on Playing,
+  PlaySegment/Ex pass dwFlags). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` — 245 tests. Next: the
+  intermittent race-entry crash — the first dump catch showed the
+  "entry" is a guest loader record ([+0x30]=a band-record ptr); the
+  node a floor() lookup picked held it — keep reproducing to see the
+  node itself.

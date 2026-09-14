@@ -1967,7 +1967,7 @@ pub mod performance {
             }
         }
         if ret == S_OK && segment != 0 {
-            super::start_playing(ctx, this, segment);
+            super::start_playing(ctx, this, segment, flags);
         }
         log::debug!(
             "dmusic PlaySegment seg={segment:#x} flags={flags:#x} (ret={return_addr:#x}) = {ret:#x}"
@@ -2220,6 +2220,7 @@ pub mod performance {
         let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let source = ctx.memory.read::<u32>(esp.wrapping_add(8));
         let name_addr = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let flags = ctx.memory.read::<u32>(esp.wrapping_add(20));
         let pp_segment_state = ctx.memory.read::<u32>(esp.wrapping_add(32));
         let mut ret = S_OK;
         if pp_segment_state != 0 {
@@ -2231,10 +2232,10 @@ pub mod performance {
             }
         }
         if ret == S_OK && source != 0 {
-            super::start_playing(ctx, this, source);
+            super::start_playing(ctx, this, source, flags);
         }
         log::debug!(
-            "dmusic PlaySegmentEx source={source:#x} name={name_addr:#x} (ret={return_addr:#x}) = {ret:#x}"
+            "dmusic PlaySegmentEx source={source:#x} name={name_addr:#x} flags={flags:#x} (ret={return_addr:#x}) = {ret:#x}"
         );
         ctx.cpu.regs.eax = ret;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(11 * 4);
@@ -2883,6 +2884,14 @@ struct Playing {
     seg_end: u64,
     /// `segh`/`SetRepeats` repeat count (0xffffffff = infinite).
     repeats: u32,
+    /// PlaySegment dwFlags & DMUS_SEGF_SECONDARY (0x80): a secondary
+    /// segment rides the primary's beat/chord context and never serves
+    /// as the alignment reference for other segments.
+    secondary: bool,
+    /// Output frames of silence before the segment cursor starts —
+    /// DMUS_SEGF_BEAT resolves the start to the next beat boundary of
+    /// the primary already playing.
+    start_delay: u64,
     /// How many times the pattern has wrapped.
     laps: u32,
     /// How many times the loop range has wrapped — what `repeats` counts.
@@ -3429,6 +3438,8 @@ fn build_playing(
         loop_end: tick_frames(loop_end as i64, tempo),
         seg_end: tick_frames(length as i64, tempo),
         repeats,
+        secondary: false,
+        start_delay: 0,
         laps: 0,
         passes: 0,
         next: events.partition_point(|e| e.frame < pos),
@@ -3445,7 +3456,7 @@ fn build_playing(
 /// shapes: `DMSG` docs whose style track names a `.sty` file, and the segments
 /// `style::GetMotif` returns — which share the style doc directly and select a
 /// motif pattern.
-fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
+fn start_playing(ctx: &mut Context, perf: u32, seg: u32, flags: u32) {
     let seg_key = doc_of(ctx, seg);
     let port = perf_port(perf);
     let motif = SEG_MOTIF
@@ -3510,12 +3521,14 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
     };
     // A motif segment resolves notes against the chord context of the
     // song segment that spawned it — its own style doc has no chord
-    // track. The parent is the most recently played segment.
+    // track. The parent is the most recently played primary.
     let chord_doc = if motif.is_some() {
         PLAYING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .last()
+            .iter()
+            .rev()
+            .find(|p| !p.secondary)
             .map(|p| p.seg)
             .unwrap_or(seg_key)
     } else {
@@ -3546,11 +3559,36 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             )
         })
     };
-    let Some(playing) = playing else { return };
-    log::debug!("dmusic PlaySegment events={}", playing.events.len());
+    let Some(mut playing) = playing else { return };
+    // DMUS_SEGF_SECONDARY (0x80): rides the primary's context.
+    const DMUS_SEGF_SECONDARY: u32 = 0x80;
+    // DMUS_SEGF_BEAT (0x1000): start on the next beat boundary of the
+    // primary already playing — the performance's beat clock.
+    const DMUS_SEGF_BEAT: u32 = 0x1000;
+    playing.secondary = flags & DMUS_SEGF_SECONDARY != 0;
     let mut segs = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    if flags & DMUS_SEGF_BEAT != 0
+        && let Some(reference) = segs.iter().rev().find(|p| !p.secondary)
+        && reference.tempo > 0.0
+    {
+        playing.start_delay = beat_delay(reference);
+        log::debug!(
+            "dmusic PlaySegment beat-align delay={}f",
+            playing.start_delay
+        );
+    }
+    log::debug!("dmusic PlaySegment events={}", playing.events.len());
     segs.retain(|p| p.seg != seg_key);
     segs.push(playing);
+}
+
+/// Output frames from `reference`'s current position to its next beat
+/// boundary — the delay a DMUS_SEGF_BEAT segment waits before starting.
+fn beat_delay(reference: &Playing) -> u64 {
+    let tick = frame_ticks(reference.elapsed, reference.tempo) as i64;
+    let next_beat = tick.div_euclid(768) + 1;
+    let boundary = tick_frames(next_beat * 768, reference.tempo);
+    boundary.saturating_sub(reference.elapsed)
 }
 
 /// Rebuild the event list for the lap starting at the current segment
@@ -3614,7 +3652,12 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
     let docs = docs();
     let len = mixed.len() as u64;
     for seg in playing.iter_mut() {
-        let end = seg.pos + len;
+        // A beat-aligned start holds the segment silent for `start_delay`
+        // frames; the cursor advances only by the post-delay span.
+        let skip = seg.start_delay.min(len);
+        seg.start_delay -= skip;
+        let active = len - skip;
+        let end = seg.pos + active;
         // Notes and channel curves fire in frame order — a voice spawned
         // mid-chunk picks up the channel state as of its own start frame.
         loop {
@@ -3649,7 +3692,7 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
             }
         }
         seg.pos = end;
-        seg.elapsed += len;
+        seg.elapsed += active;
         // The `segh` loop range: the cursor crossing mtLoopEnd jumps back
         // to mtLoopStart while a repeat remains — which can land
         // mid-lap, so the pattern position and event cursors re-snap.
@@ -6873,6 +6916,8 @@ mod tests {
             loop_end: 0,
             seg_end: 0,
             repeats: 0,
+            secondary: false,
+            start_delay: 0,
             laps: 0,
             passes: 0,
             events: Vec::new(),
@@ -7341,6 +7386,8 @@ mod tests {
             loop_end: 0,
             seg_end: 0,
             repeats: 0,
+            secondary: false,
+            start_delay: 0,
             laps: 0,
             passes: 0,
             events: Vec::new(),
@@ -7459,6 +7506,53 @@ mod tests {
             // overshoot.
             let elapsed = seg.elapsed;
             assert!((352800..353500).contains(&elapsed), "elapsed {elapsed}");
+        }
+        PLAYING.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn beat_flag_delays_segment_to_the_next_beat() {
+        // At 120 bpm a beat is 768 ticks = 22050 output frames. A
+        // reference mid-beat delays the new segment to the boundary.
+        let mut reference = empty_playing(0x11);
+        reference.elapsed = 22050 + 1000; // half a beat past the beat
+        assert_eq!(beat_delay(&reference), 21050);
+        // Exactly on a beat resolves forward to the next one.
+        reference.elapsed = 22050;
+        assert_eq!(beat_delay(&reference), 22050);
+
+        // mix_frames holds the delayed segment silent: the cursor and
+        // events only advance by the post-delay span of each chunk.
+        let mut seg = empty_playing(0x22);
+        seg.start_delay = 1000;
+        seg.loop_frames = 1_000_000; // keep the entry after the event fires
+        seg.events.push(Event {
+            frame: 0,
+            dur: 100,
+            pitch: 60,
+            vel: 100,
+            pchannel: 0,
+        });
+        {
+            let mut playing = PLAYING.lock().unwrap();
+            playing.clear();
+            playing.push(seg);
+        }
+        let mut mixed = [(0f32, 0f32); 512];
+        mix_frames(&mut mixed);
+        {
+            let segs = PLAYING.lock().unwrap();
+            assert_eq!(segs[0].start_delay, 488);
+            assert_eq!(segs[0].pos, 0);
+            assert_eq!(segs[0].next, 0);
+        }
+        mix_frames(&mut mixed);
+        {
+            let segs = PLAYING.lock().unwrap();
+            assert_eq!(segs[0].start_delay, 0);
+            assert_eq!(segs[0].pos, 24);
+            // The frame-0 event fired within the active span.
+            assert_eq!(segs[0].next, 1);
         }
         PLAYING.lock().unwrap().clear();
     }
