@@ -600,3 +600,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: in-race
   aux keys (Q full-screen map / E zoom / F rotate / H HUD) +
   CLOUDY, the last unverified weather.
+- 2026-09-14 in-race aux keys Q/E/F/H + CLOUDY verified: What: all
+  four remaining CUSTOMIZE CONTROLS bindings act in-race — Q
+  toggles a full-screen map (London street map fills the view with
+  the chase cam as a bottom-right inset, second tap restores), E
+  zooms the minimap to street level, F switches it to rotating
+  (map turns around the car heading), and H cycles the extended
+  HUD (damage meter + gear indicator on at first tap, off at
+  second). CLOUDY also committed and renders a fourth distinct sky
+  (patchy cloud deck) — weather axis fully covered. Repro:
+  `62,73@26000;480,299@34000;435,335@42000;535,447@50000;
+  530,440@58000` + VKEY `0x51@75000,0x51@82000,0x45@88000,
+  0x46@94000,0x48@100000,0x48@106000` on /tmp/mm2g ->
+  `GAMETYPE: roam`, WEATHER=CLOUDY. Change: `doc/mm2-progress.md`.
+  Check: <pending>. Next: driver-switch chevrons or a fresh blocker
+  hunt; scripted surface effectively closed.
