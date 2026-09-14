@@ -900,3 +900,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files, whitespace)`. Next: recheck progressive
   texture corruption under a default-profile
   clone — main-geometry LODs are known present now.
+- 2026-09-14 progressive texture corruption not reproduced: What: a
+  ~220s London CRUISE soak under a clean profile (player0 cfg/sav copied
+  into the player2 slots of a `/tmp/mm2g` clone) showed no rainbow/static
+  corruption — frames stayed clean through ~2 min of driving across
+  several blocks before the cab wedged on a storefront; all 438 bound
+  16bpp textures dumped coherent (local-contrast scan, threshold 60).
+  Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=/tmp/mm2cruise2/s.ppm
+  THESEUS_FRAME_DUMP_EVERY=300 THESEUS_TEX_DUMP=/tmp/mm2tex2
+  THESEUS_INJECT_VKEY=0x28,0x0d THESEUS_INJECT_AT_MS=6000
+  THESEUS_INJECT_CLICK="103,73;524,447;530,440" THESEUS_INJECT_CLICK_MS=
+  12000 + serpentine `THESEUS_INJECT_HOLD` ./target/fast/mm2 /tmp/mm2g`.
+  The archive observation predates the GetSurfaceDesc format fix and was
+  probably a 565-vs-4444 misdecode (or ran under the degenerate-farclip
+  profile). Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)`. Next: only
+  remaining source of rainbow texels would be a never-written surface —
+  `lock()` scribbles 0x8F; a live-capture survey (#4) still needs a human
+  at a display.
