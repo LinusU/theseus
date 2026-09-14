@@ -130,7 +130,7 @@ impl Context {
     pub fn dump_stack32(&self) {
         let esp = self.cpu.regs.esp;
         println!("stack:");
-        for i in 0..8 {
+        for i in 0..24 {
             let Some(addr) = esp.checked_add(i * 4) else {
                 break;
             };
