@@ -414,3 +414,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   (prior run; doc-only). Next: NET NAME text entry on the MULTIPLAYER
   screen (same text-field path in a different dialog), or a new blocker
   class — every scripted menu path is now verified.
+- 2026-09-14 GAME OVER end-state + post-race navigation verified: What:
+  an SF blitz under sustained crashing reached `GAME OVER!` (the
+  damage-loss path — the earlier 01:33 freeze was damage, not a time
+  limit: a 02:49 run kept going) then surfaced the post-race menu —
+  RESTART RACE / OPTIONS / QUIT TO RACE MENU / EXIT TO WINDOWS, all
+  labels rendering via DrawTextA, distinct from the pause variant (no
+  RESUME item). Clicking QUIT TO RACE MENU (340,213) returned to the
+  RACES setup screen with BLITZ + "IGNORANCE IS BLITZ" + SAN FRANCISCO
+  retained. Also confirmed the created profile persists: `ralph
+  profile loaded`. Repro: SF blitz clicks + `INJECT_HOLD` sustained
+  crash + `340,213@225000;245000;265000` on /tmp/mm2g -> GAME OVER ->
+  menu -> RACES. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 0 files, whitespace)` (prior run; doc-only). Next: NET NAME
+  entry or a fresh blocker hunt — the whole menu/race lifecycle is now
+  scripted end-to-end in both cities.
