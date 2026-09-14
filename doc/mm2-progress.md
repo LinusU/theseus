@@ -37,15 +37,21 @@ User-requested priority backlog, in order. Open items outrank every audit:
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
-   click times). Only `UIreplay.22k` is genuinely absent. Music is a
-   separate lead: `aud/dmusic` content ships, but no DirectMusic object is
-   created in the first 25 s; trace the in-race path.
+   click times). Only `UIreplay.22k` is genuinely absent. Music: DONE
+   2026-09-14 — in-race `PlaySegment`+`MedTraffic` playback confirmed by
+   mixer WAV and dmusic debug log; the game's notification thread frees
+   every PMSG unread, so the notification stubs are complete for MM2.
 6. Window resolutions and fullscreen: DONE, live-verified 2026-09-08.
    Resize to 1024x707, Alt+Enter into 1440x900 and back, and
    `THESEUS_FULLSCREEN=1` at launch all hold; a real click at the window
    centre maps to guest (320, 240) in every state.
-7. Draw distance and LOD: SURVEYED. Zero unhandled render states; the
-   difference from the original is missing LOD content.
+7. Draw distance and LOD: SURVEYED. Zero unhandled render states. The
+   "empty city" was stale profile data, not a renderer defect — the
+   install's own `player1.cfg` (Linus) stores farclip 15.625 and
+   `player2.cfg` (test) stores 7.8125, both below the 100–1000 UI range;
+   the record round-trips `0x6B0970` raw, so these profiles render the
+   void on retail too. Remaining warnings are missing LOD/bitmap
+   content that ships absent from the archives (logged, harmless).
 
 Shared-code audits (pointer validation, arithmetic, QueryInterface,
 `Ptr::write` sweeps, `runtime::ops`, `tc` gather/codegen, `dos`) were
