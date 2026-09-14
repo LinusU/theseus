@@ -1204,3 +1204,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   OK (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`
   (prior run). Next: open items are live-input/graphics verification
   (needs a display).
+- 2026-09-14 dmusic inversion bounds implemented: What: `prth` bytes
+  151/152 are the DX8-documented `bInvertUpper`/`bInvertLower`
+  no-inversion zone, not a group id — every shipped part carries
+  127/0 (full MIDI range = disabled) except one GrooverStyle.sty part
+  bounded to [44,56] whose single note already resolves to 44; note-level
+  `bInversionID` is 0 on all 155,817 notes so no inversion runs exist.
+  Repro: python RIFF walk of mm2aud.ar (17 .sty, 62 .sgt, 1786 parts).
+  Change: `SegSubChord` gains `inversion_pts` (`dwInversionPoints`,
+  OR-merged like the other masks), `StyPart` gains the bounds, and
+  `pattern_events` folds out-of-zone pitches by octaves only when a set
+  inversion point lies between the bound and the note; new test
+  `inversion_bounds_fold_out_of_range_notes_by_octaves`
+  (`win32/winapi/src/dmusic.rs`). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` — 247 winapi tests; 30s
+  headless smoke reached GameLoop, no missing.txt. Next: scripted-path
+  surveys (in-race ESC pause, OPTIONS, CREATE NEW DRIVER text entry,
+  MULTIPLAYER lobby); live-input items still need a display.

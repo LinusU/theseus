@@ -787,6 +787,12 @@ struct StyPart {
     grids_per_beat: u16,
     /// `prth` `bPlayModeFlags` — the part's `DMUS_PLAYMODE_*` mode.
     playmode: u8,
+    /// `prth` `bInvertUpper`/`bInvertLower` — the part's no-inversion
+    /// zone: notes resolving outside it fold by octaves when the
+    /// subchord's inversion-point mask allows (see `inversion_fold`).
+    /// `127`/`0` spans all of MIDI, i.e. inversion disabled.
+    invert_upper: u8,
+    invert_lower: u8,
     /// `note` records.
     notes: Vec<StyNote>,
     /// `crve` records — per-channel automation (bend/CC) the part runs.
@@ -839,6 +845,9 @@ struct SegSubChord {
     chord_pat: u32,
     /// `dwScalePattern` — set bits are scale tones above the scale root.
     scale_pat: u32,
+    /// `dwInversionPoints` — the semitone positions (relative to
+    /// `scale_root`, over two octaves) where a note may invert.
+    inversion_pts: u32,
     /// `dwLevels` — bitmask of subchord levels this subchord serves.
     levels: u32,
     /// `bChordRoot`.
@@ -897,6 +906,7 @@ const PM_NONE: u8 = 16;
 const DEFAULT_SUBCHORD: SegSubChord = SegSubChord {
     chord_pat: 0x91,
     scale_pat: 0x00ab_5ab5,
+    inversion_pts: 0x00ff_ffff,
     levels: u32::MAX,
     chord_root: 0,
     scale_root: 0,
@@ -978,6 +988,49 @@ fn music_value_pitch(mv: u16, mode: u8, sub: &SegSubChord) -> Option<i32> {
     Some(12 * oct + sub.scale_root as i32 + scale_tone(sub.scale_pat, degree) + acc)
 }
 
+/// Fold `pitch` into the part's no-inversion zone `[lower, upper]` — the
+/// `prth` `bInvertLower`/`bInvertUpper` bounds. Per the DirectMusic
+/// inversion model (a per-part no-inversion zone plus the subchord's
+/// `dwInversionPoints` mask), a note resolved outside the zone transposes
+/// by octaves until it fits, but only when an allowed inversion point —
+/// a set mask bit at a crossed semitone position relative to
+/// `scale_root` — exists between the exceeded bound and the note;
+/// otherwise the zone expands over the disallowed points and the note
+/// plays as resolved.
+fn inversion_fold(pitch: i32, lower: u8, upper: u8, sub: &SegSubChord) -> i32 {
+    let (lower, upper) = (lower as i32, upper as i32);
+    if upper < lower || (lower..=upper).contains(&pitch) {
+        return pitch;
+    }
+    let (lo, hi) = if pitch > upper {
+        (upper + 1, pitch)
+    } else {
+        (pitch, lower - 1)
+    };
+    let legal = (lo..=hi).any(|x| {
+        let pos = (x - sub.scale_root as i32).rem_euclid(24);
+        sub.inversion_pts >> pos & 1 == 1
+    });
+    if !legal {
+        return pitch;
+    }
+    let mut p = pitch;
+    if pitch > upper {
+        while p > upper && p - 12 >= lower {
+            p -= 12;
+        }
+    } else {
+        while p < lower && p + 12 <= upper {
+            p += 12;
+        }
+    }
+    if !(lower..=upper).contains(&p) {
+        pitch
+    } else {
+        p
+    }
+}
+
 /// The subchord a part at `level` hears at `tick`: the chord active then,
 /// merged over the subchords serving that level. Segments without a
 /// chord track resolve against `DEFAULT_SUBCHORD`.
@@ -998,6 +1051,7 @@ fn active_subchord(chords: &[SegChord], tick: i32, level: u8) -> SegSubChord {
             Some(mut m) => {
                 m.chord_pat |= s.chord_pat;
                 m.scale_pat |= s.scale_pat;
+                m.inversion_pts |= s.inversion_pts;
                 m
             }
         });
@@ -1226,6 +1280,8 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
         beats: 4,
         grids_per_beat: 2,
         playmode: 0,
+        invert_upper: 127,
+        invert_lower: 0,
         notes: Vec::new(),
         curves: Vec::new(),
     };
@@ -1240,6 +1296,8 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
                 part.measures =
                     u16::from_le_bytes(data[body + 148..body + 150].try_into().unwrap());
                 part.playmode = data[body + 150];
+                part.invert_upper = data[body + 151];
+                part.invert_lower = data[body + 152];
             }
             b"note" if size >= 4 => {
                 let rec = u32::from_le_bytes(data[body..body + 4].try_into().unwrap()) as usize;
@@ -1784,6 +1842,7 @@ fn parse_chord_track(doc: &mut Doc, data: &[u8], start: usize, end: usize) {
                 subs.push(SegSubChord {
                     chord_pat: u32::from_le_bytes(s[0..4].try_into().unwrap()),
                     scale_pat: u32::from_le_bytes(s[4..8].try_into().unwrap()),
+                    inversion_pts: u32::from_le_bytes(s[8..12].try_into().unwrap()),
                     levels: u32::from_le_bytes(s[12..16].try_into().unwrap()),
                     chord_root: s[16],
                     scale_root: s[17],
@@ -3172,6 +3231,7 @@ fn pattern_events(
             let Some(pitch) = music_value_pitch(n.music_value, mode, &sub) else {
                 continue;
             };
+            let pitch = inversion_fold(pitch, part.invert_lower, part.invert_upper, &sub);
             // DirectMusic folds out-of-range notes back by octaves
             // (DMUS_S_UP/DOWN_OCTAVE) rather than clamping them.
             let mut p = pitch;
@@ -6978,7 +7038,7 @@ mod tests {
         .concat();
         prth.extend_from_slice(&guid);
         prth.extend_from_slice(&1u16.to_le_bytes()); // wNbrMeasures
-        prth.extend_from_slice(&[0x0e, 0, 0, 0]); // playmode/inverts
+        prth.extend_from_slice(&[0x0e, 127, 0, 0]); // playmode/invert bounds/priority
         prth.extend_from_slice(&[0; 3]); // pad
         prth.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
         // note: u32 rec size + DMUS_IO_STYLENOTE(22): one hit at grid 0.
@@ -7152,6 +7212,7 @@ mod tests {
         let maj7 = SegSubChord {
             chord_pat: 0x891,
             scale_pat: 0x00ab_5ab5,
+            inversion_pts: 0x00ff_ffff,
             levels: 1,
             chord_root: 0,
             scale_root: 0,
@@ -7174,6 +7235,7 @@ mod tests {
         let g7 = SegSubChord {
             chord_pat: 0x891,
             scale_pat: 0x00ab_5ab5,
+            inversion_pts: 0x00ff_ffff,
             levels: 1,
             chord_root: 7,
             scale_root: 0,
@@ -7190,6 +7252,39 @@ mod tests {
         // chord — a C major triad in a C major scale.
         let sub = active_subchord(&[], 0, 0);
         assert_eq!(music_value_pitch(0x5210, 0x0e, &sub), Some(69));
+    }
+
+    #[test]
+    fn inversion_bounds_fold_out_of_range_notes_by_octaves() {
+        // bInvertUpper/bInvertLower bound a part's no-inversion zone: a
+        // note above the upper bound folds down by octaves when the
+        // subchord's inversion-point mask allows a crossing.
+        let sub = SegSubChord {
+            inversion_pts: 0x00ff_ffff,
+            ..DEFAULT_SUBCHORD.clone()
+        };
+        // Full-range bounds never move a note.
+        assert_eq!(inversion_fold(96, 0, 127, &sub), 96);
+        // GrooverStyle.sty's one bounded part: [44, 56]. A note at 44
+        // (its only note resolves there) is already inside.
+        assert_eq!(inversion_fold(44, 44, 56, &sub), 44);
+        // 68 is above 56: fold down once to 56.
+        assert_eq!(inversion_fold(68, 44, 56, &sub), 56);
+        // 30 is below 44: folds up twice (30 -> 42 -> 54 inside).
+        assert_eq!(inversion_fold(30, 44, 56, &sub), 54);
+        // 80 folds down two octaves into the window.
+        assert_eq!(inversion_fold(80, 44, 56, &sub), 56);
+        // A window narrower than an octave can hold no octave-relative
+        // landing: 67 mod 12 never lands inside [44, 54], so the note
+        // plays as resolved.
+        assert_eq!(inversion_fold(67, 44, 54, &sub), 67);
+        // No allowed inversion point between the bound and the note: the
+        // zone expands and the note plays as resolved.
+        let gated = SegSubChord {
+            inversion_pts: 0,
+            ..DEFAULT_SUBCHORD.clone()
+        };
+        assert_eq!(inversion_fold(68, 44, 56, &gated), 68);
     }
 
     #[test]
@@ -7212,6 +7307,8 @@ mod tests {
             beats: 4,
             grids_per_beat: 2,
             playmode: 0x0e,
+            invert_upper: 127,
+            invert_lower: 0,
             notes: vec![note(1), note(2), note(u32::MAX)],
             curves: Vec::new(),
         };
@@ -7247,6 +7344,8 @@ mod tests {
                 beats: 4,
                 grids_per_beat: 2,
                 playmode: 0x0e,
+                invert_upper: 127,
+                invert_lower: 0,
                 notes: vec![StyNote {
                     grid_start: 2,
                     variation: u32::MAX,
