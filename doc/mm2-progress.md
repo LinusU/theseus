@@ -386,3 +386,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` (prior run; doc-only). Next: SF CHECKPOINT (police force
   + AI finishers in SF) or a new blocker class — all three other modes
   now verified in both cities.
+- 2026-09-14 SF CHECKPOINT race verified: What: the last cell of the
+  4-mode x 2-city matrix — CHECKPOINT -> LOCATION->SF picked an SF
+  checkpoint race (RACE NAME "TOP OF THE MORNING" during selection),
+  police force created, 7 AI opponents. In-race: CHECKPOINT start
+  gantry, `PLACE 7/7`, `CHECK 0/7 -> 3/7`, `OPPONENT 3 FINISHED 5TH`
+  rendered mid-race (AI finish path works in SF), SF brick/pastel
+  blocks, green hillsides, minimap; the player slid to a hillside.
+  No panic, no missing.txt. Repro: `THESEUS_INJECT_CLICK="62,133;
+  490,220;480,240;535,447;530,440"` + `0x28,0x0d` on /tmp/mm2g ->
+  `GAMETYPE: race0`, `Loading level 'sf'`. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)` (prior run; doc-only).
+  Next: retry CREATE NEW DRIVER name-entry — entry 860 predates the
+  2026-09-12 DrawTextA fix, so the in-place name editor may now render;
+  remaining scripted items are thin.
