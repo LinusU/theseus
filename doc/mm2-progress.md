@@ -512,3 +512,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, whitespace)` (prior run; doc-only).
   Next: WEATHER still unverified — needs a confirmed chevron/dropdown
   target or a clearer day scene; scripted coverage otherwise complete.
+- 2026-09-14 WEATHER dropdown + FOGGY in-race verified: What: the prior
+  "spins in place" model was wrong — all four RACES fields are combo
+  dropdowns; a value-text click opens the list on button-down and the
+  button-up commits the item under the cursor. Under CRUISE the WEATHER
+  list shows CLEAR/CLOUDY/FOGGY/RAINING; under BLITZ the field is dead
+  (race-defined weather — four candidate clicks produced no change).
+  Picking FOGGY committed `WEATHER FOGGY` and the SF roam renders the
+  fog state: uniform grey-white sky, muted distance (vs blue sky in
+  the CLEAR control run). Repro: `THESEUS_INJECT_CLICK="62,73@26000;
+  480,299@34000;435,352@42000;535,447@50000;530,440@58000"` +
+  `0x28@15000,0x0d@17500` on /tmp/mm2g -> `GAMETYPE: roam`, FOGGY
+  label + fog frames. Change: `doc/mm2.md` (dropdown model),
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: NET NAME text entry,
+  corner-button hitbox pinning, transient magenta frame.

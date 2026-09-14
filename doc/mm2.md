@@ -122,12 +122,16 @@ chosen for `THESEUS_FRAME_DUMP`, which slows loading; without frame dumping
 the race loop is reached closer to 30s, so `0x26@30000` is a safer throttle
 hold. Without injection the game idles on the main menu.
 
-On the RACES setup screen the dropdown fields are combo controls, but
-only LOCATION and RACE NAME open an item list when the value text is
-clicked (roughly x=400-610 of the field row); TIME OF DAY and WEATHER
-value-text clicks produce no list — those fields spin in place via the
-small up/down chevron at the field's right edge (~x=518 for the
-narrower fields, ~x=625 for the wider RACE NAME). LOCATION is the city
+On the RACES setup screen all four selector fields are combo
+dropdowns: clicking the value text (roughly x=400-610 of the field
+row) opens the item list under the field, and the click's button-up
+commits whichever item sits under the cursor. The narrow fields
+(TIME OF DAY: MORNING/NOON/EVENING/NIGHT, WEATHER:
+CLEAR/CLOUDY/FOGGY/RAINING) also draw small chevron widgets at
+~x=540 and a circle at ~x=515. WEATHER only responds in CRUISE —
+under the race modes it stays on the race-defined value and its
+clicks are dead; FOGGY is verified in-race (uniform grey fog sky,
+muted distance). LOCATION is the city
 selector: for CRUISE it picks London or San Francisco directly, and for
 the race modes it switches the RACE NAME list between the two cities'
 races. A San Francisco cruise is therefore scriptable as
