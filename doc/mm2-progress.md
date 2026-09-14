@@ -425,3 +425,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: the only piece of #4 left is a human-driven live run (still
   needs AX for that input to reach the window); scripted coverage of
   every scripted-reachable screen is done.
+- 2026-09-14 NIGHT + FOGGY roam renders correctly: What: the last
+  unexercised render axis — TIME OF DAY and WEATHER — is now covered:
+  on the RACES screen the dropdown up/down chevrons sit at x~541 (not
+  x=565); 3 down-clicks on TIME OF DAY (541,267) cycled NOON->NIGHT and
+  2 on WEATHER (541,299) cycled CLEAR->FOGGY (setup frames confirm both
+  labels). In-race dumps of the London CRUISE roam show correct night
+  shading — dark sky, lit apartment windows, dimmed facades, intact
+  textures, working minimap — with no new warnings and no missing.txt.
+  Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=/tmp/mm2nw2/s.ppm
+  THESEUS_FRAME_DUMP_EVERY=120 THESEUS_INJECT_CLICK="515,331;62,80;
+  541,267;541,267;541,267;541,299;541,299;520,447;530,440"` on /tmp/mm2g.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: CIRCUIT race idle
+  to watch AI opponent cars render/drive past.
