@@ -654,6 +654,18 @@ struct DocTrack {
     style_file: Option<String>,
 }
 
+/// One `art1` connection block (DLS Level 1 articulation): source,
+/// control, destination, and a 16.16-fixed-point scale whose unit depends
+/// on the destination (TCENT timecents, PCENT pitch cents, GCENT
+/// centibels, PERCENT hundredths of a percent).
+#[derive(Clone)]
+struct DlsConn {
+    src: u16,
+    ctl: u16,
+    dst: u16,
+    scale: i32,
+}
+
 /// One `LIST rgn ` entry inside a DLS instrument: where a note lands and
 /// which pooled wave plays it.
 #[derive(Clone)]
@@ -675,6 +687,8 @@ struct DlsRegion {
     wave_loop: Option<(u32, u32)>,
     /// `wlnk` `ulTableIndex` — the `ptbl` cue index for the wave.
     wave_index: u32,
+    /// `LIST lart` connection blocks scoped to this region.
+    art: Vec<DlsConn>,
 }
 
 /// One `LIST ins ` entry of a `RIFF DLS ` document: the bank/program the
@@ -686,6 +700,8 @@ struct DlsInstrument {
     program: u32,
     /// `LIST lrgn` regions.
     regions: Vec<DlsRegion>,
+    /// `LIST lart` connection blocks applying to every region.
+    art: Vec<DlsConn>,
     /// `INFO`/`INAM` display name.
     name: String,
 }
@@ -1496,6 +1512,7 @@ fn parse_ins(data: &[u8], start: usize, end: usize) -> DlsInstrument {
         bank: 0,
         program: 0,
         regions: Vec::new(),
+        art: Vec::new(),
         name: String::new(),
     };
     for (off, size) in each_chunk(data, start, end) {
@@ -1513,6 +1530,9 @@ fn parse_ins(data: &[u8], start: usize, end: usize) -> DlsInstrument {
                             .push(parse_rgn(data, rbody + 4, rbody + rsize as usize));
                     }
                 }
+            }
+            b"LIST" if &data[body..body + 4] == b"lart" || &data[body..body + 4] == b"lar1" => {
+                parse_art(data, body + 4, body + size as usize, &mut inst.art);
             }
             b"LIST" if &data[body..body + 4] == b"INFO" => {
                 for (noff, nsize) in each_chunk(data, body + 4, body + size as usize) {
@@ -1547,6 +1567,7 @@ fn parse_rgn(data: &[u8], start: usize, end: usize) -> DlsRegion {
         attenuation: 0,
         wave_loop: None,
         wave_index: 0,
+        art: Vec::new(),
     };
     for (off, size) in each_chunk(data, start, end) {
         let body = off + 8;
@@ -1574,10 +1595,39 @@ fn parse_rgn(data: &[u8], start: usize, end: usize) -> DlsRegion {
             b"wlnk" if size >= 12 => {
                 rgn.wave_index = u32::from_le_bytes(data[body + 8..body + 12].try_into().unwrap());
             }
+            b"LIST" if &data[body..body + 4] == b"lart" || &data[body..body + 4] == b"lar1" => {
+                parse_art(data, body + 4, body + size as usize, &mut rgn.art);
+            }
             _ => {}
         }
     }
     rgn
+}
+
+/// `LIST lart`/`lar1` children are `art1` chunks — a CONNECTIONLIST
+/// `{cbSize, cConnections}` header followed by 12-byte CONNECTION records
+/// `{usSource, usControl, usDestination, usTransform, lScale}`.
+fn parse_art(data: &[u8], start: usize, end: usize, out: &mut Vec<DlsConn>) {
+    for (off, size) in each_chunk(data, start, end) {
+        let body = off + 8;
+        if &data[off..off + 4] != b"art1" || size < 8 {
+            continue;
+        }
+        let cend = (body + size as usize).min(data.len()).min(end);
+        let n = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap()) as usize;
+        for i in 0..n.min(512) {
+            let r = body + 8 + i * 12;
+            if r + 12 > cend {
+                break;
+            }
+            out.push(DlsConn {
+                src: u16::from_le_bytes(data[r..r + 2].try_into().unwrap()),
+                ctl: u16::from_le_bytes(data[r + 2..r + 4].try_into().unwrap()),
+                dst: u16::from_le_bytes(data[r + 4..r + 6].try_into().unwrap()),
+                scale: i32::from_le_bytes(data[r + 8..r + 12].try_into().unwrap()),
+            });
+        }
+    }
 }
 
 /// Walk a `LIST trkl` body: each `RIFF DMTK` child is a track whose `trkh`
@@ -2508,6 +2558,8 @@ struct CurveEvent {
 struct Chan {
     /// 14-bit pitch bend; 8192 = center.
     bend: u16,
+    /// CC1 modulation wheel (0..127).
+    cc1: u8,
     /// CC7 channel volume.
     vol: u8,
     /// CC10 pan (0 left .. 127 right; 64 = center).
@@ -2518,6 +2570,7 @@ impl Default for Chan {
     fn default() -> Self {
         Chan {
             bend: 8192,
+            cc1: 0,
             vol: 127,
             pan: 64,
         }
@@ -2532,7 +2585,203 @@ impl Chan {
     }
 }
 
-/// A sounding note: a DLS wave resampled into the mix.
+/// Voice-shaping parameters a region's (and its instrument's) `art1`
+/// connection blocks resolve to. DLS Level 1 semantics: a `SRC_NONE`
+/// connection sets the destination parameter outright; a modulator source
+/// contributes `source_out * scale`, scaled again by the control's 0..1
+/// value. All scales arrive 16.16-fixed-point in a per-destination unit:
+/// TCENT timecents, PCENT pitch cents, GCENT centibels, PERCENT 0.01%.
+struct Art {
+    /// `CONN_DST_PAN` absolute position, -1 (left) .. 1 (right).
+    pan: Option<f32>,
+    /// `CONN_DST_ATTENUATION` absolute gain trim in dB.
+    gain_db: f32,
+    /// EG1 volume envelope: attack/decay/release seconds, sustain 0..=1.
+    attack: f32,
+    decay: f32,
+    sustain: f32,
+    release: f32,
+    /// KEYONVELOCITY→attack scale, timecents per unit of velocity 0..1.
+    vel_attack_tc: f32,
+    /// LFO shape: frequency Hz and start delay seconds (absent unless a
+    /// connection set them; spec defaults 5 Hz / 10 ms apply at use).
+    lfo_freq: Option<f32>,
+    lfo_delay: Option<f32>,
+    /// LFO→pitch depth in cents: the uncontrolled part plus the part
+    /// scaled by the channel's CC1 wheel.
+    lfo_pitch: f32,
+    lfo_pitch_cc1: f32,
+    /// LFO→gain depth as a linear fraction, same split.
+    lfo_gain: f32,
+    lfo_gain_cc1: f32,
+    /// EG2 modulation envelope and its pitch depth in cents.
+    eg2_attack: f32,
+    eg2_decay: f32,
+    eg2_sustain: f32,
+    eg2_release: f32,
+    eg2_pitch: f32,
+    /// KEYNUMBER→EG2-decay scale, timecents per unit of key 0..1.
+    key_eg2_decay_tc: f32,
+}
+
+impl Default for Art {
+    fn default() -> Self {
+        Art {
+            pan: None,
+            gain_db: 0.0,
+            attack: 0.0,
+            decay: 0.0,
+            sustain: 1.0,
+            release: 0.0,
+            vel_attack_tc: 0.0,
+            lfo_freq: None,
+            lfo_delay: None,
+            lfo_pitch: 0.0,
+            lfo_pitch_cc1: 0.0,
+            lfo_gain: 0.0,
+            lfo_gain_cc1: 0.0,
+            eg2_attack: 0.0,
+            eg2_decay: 0.0,
+            eg2_sustain: 1.0,
+            eg2_release: 0.0,
+            eg2_pitch: 0.0,
+            key_eg2_decay_tc: 0.0,
+        }
+    }
+}
+
+/// A 16.16-fixed-point timecent value in seconds, bounded so a malformed
+/// connection cannot schedule an hour-long attack.
+fn tcent(scale: i32) -> f32 {
+    (2f64.powf(scale as f64 / (65536.0 * 1200.0)) as f32).clamp(0.0, 120.0)
+}
+
+/// Merge an instrument's and a region's connection lists — region
+/// connections are applied after the instrument's, so absolute
+/// destinations override and modulator contributions accumulate.
+fn articulation(inst: &DlsInstrument, region: &DlsRegion) -> Art {
+    let mut art = Art::default();
+    for c in inst.art.iter().chain(region.art.iter()) {
+        let s = c.scale as f32 / 65536.0;
+        match (c.src, c.dst) {
+            // CONN_SRC_NONE absolute destinations.
+            (0, 0x0004) => art.pan = Some((s / 10000.0).clamp(-1.0, 1.0)),
+            (0, 0x0001) => art.gain_db += s / 100.0,
+            (0, 0x0206) => art.attack = tcent(c.scale),
+            (0, 0x0207) => art.decay = tcent(c.scale),
+            (0, 0x0209) => art.release = tcent(c.scale),
+            (0, 0x020a) => art.sustain = (s / 10000.0).clamp(0.0, 1.0),
+            (0, 0x0104) => art.lfo_freq = Some(2f32.powf(s / 1200.0).clamp(0.01, 20.0)),
+            (0, 0x0105) => art.lfo_delay = Some(tcent(c.scale)),
+            (0, 0x030a) => art.eg2_attack = tcent(c.scale),
+            (0, 0x030b) => art.eg2_decay = tcent(c.scale),
+            (0, 0x030d) => art.eg2_release = tcent(c.scale),
+            (0, 0x030e) => art.eg2_sustain = (s / 10000.0).clamp(0.0, 1.0),
+            // CONN_SRC_LFO modulation depths; CONN_SRC_CC1 control gates
+            // the amount by the modulation wheel.
+            (0x0001, 0x0003) if c.ctl == 0x0081 => art.lfo_pitch_cc1 += s,
+            (0x0001, 0x0003) => art.lfo_pitch += s,
+            (0x0001, 0x0001) if c.ctl == 0x0081 => {
+                art.lfo_gain_cc1 += (10f32.powf(s.abs() / 2000.0) - 1.0).copysign(s)
+            }
+            (0x0001, 0x0001) => art.lfo_gain += (10f32.powf(s.abs() / 2000.0) - 1.0).copysign(s),
+            // CONN_SRC_EG2 pitch envelope depth (cents).
+            (0x0005, 0x0003) => art.eg2_pitch += s,
+            // Velocity/key tracking of envelope times, in timecents.
+            (0x0002, 0x0206) => art.vel_attack_tc = s,
+            (0x0003, 0x030b) => art.key_eg2_decay_tc = s,
+            _ => {}
+        }
+    }
+    art
+}
+
+/// A DLS-style envelope generator: linear ramps through attack, decay,
+/// sustain, and release stages.
+#[derive(Clone, Copy)]
+struct Eg {
+    /// Current output level, 0..=1.
+    level: f32,
+    /// Stage: 0 attack, 1 decay, 2 sustain, 3 release, 4 closed.
+    stage: u8,
+    /// Per-frame level increments for attack and decay; the release
+    /// increment derives from the level held at note-off.
+    attack_inc: f32,
+    decay_inc: f32,
+    /// Release time in seconds and its resolved per-frame increment.
+    release_s: f32,
+    release_inc: f32,
+    /// Sustain level the decay targets.
+    sustain: f32,
+}
+
+impl Eg {
+    fn new(attack_s: f32, decay_s: f32, sustain: f32, release_s: f32) -> Eg {
+        Eg {
+            level: 0.0,
+            stage: 0,
+            attack_inc: if attack_s > 0.0 {
+                1.0 / (attack_s * SYNTH_RATE as f32)
+            } else {
+                f32::INFINITY
+            },
+            decay_inc: if decay_s > 0.0 {
+                (1.0 - sustain).max(0.0) / (decay_s * SYNTH_RATE as f32)
+            } else {
+                f32::INFINITY
+            },
+            release_s,
+            release_inc: f32::INFINITY,
+            sustain: sustain.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Note-off: enter the release stage from the current level. A zero
+    /// release time closes on the next step, matching a hard cut.
+    fn release(&mut self) {
+        if self.stage < 3 {
+            self.stage = 3;
+            self.release_inc = if self.release_s > 0.0 {
+                self.level / (self.release_s * SYNTH_RATE as f32)
+            } else {
+                f32::INFINITY
+            };
+        }
+    }
+
+    /// Advance one output frame; returns false once the envelope closed.
+    fn step(&mut self) -> bool {
+        match self.stage {
+            0 => {
+                self.level += self.attack_inc;
+                if self.level >= 1.0 {
+                    self.level = 1.0;
+                    self.stage = 1;
+                }
+            }
+            1 => {
+                self.level -= self.decay_inc;
+                if self.level <= self.sustain {
+                    self.level = self.sustain;
+                    self.stage = 2;
+                }
+            }
+            2 => {}
+            _ => {
+                self.level -= self.release_inc;
+                if self.level <= 0.0 {
+                    self.level = 0.0;
+                    self.stage = 4;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A sounding note: a DLS wave resampled into the mix, shaped by the
+/// region's articulation (volume envelope, modulation LFO, pitch EG).
 struct Voice {
     /// Collection doc key holding the wave pool.
     doc: u32,
@@ -2541,18 +2790,43 @@ struct Voice {
     /// Fractional source position and per-output-frame step.
     pos: f64,
     step: f64,
-    /// `step` with the channel bend removed — bends re-derive from it.
+    /// `step` with channel bend and modulation removed — both re-derive
+    /// from it.
     base_step: f64,
-    /// Output frames remaining.
-    left: u64,
-    /// Velocity gain (before channel volume).
+    /// Channel bend multiplier the last bend/curve applied.
+    bend: f64,
+    /// Output frames until note-off releases the envelopes.
+    hold: u64,
+    /// Set once the envelope closed or the wave data ran out.
+    done: bool,
+    /// Velocity gain (before channel volume and envelope).
     vel_gain: f32,
     /// Channel volume gain currently applied.
     vol_gain: f32,
+    /// Resting pan 0..1 the region's authored offset picks; CC10 curves
+    /// re-derive `pan` from it.
+    pan_center: f32,
     /// Pan position 0.0 left .. 1.0 right.
     pan: f32,
     /// `prfc` channel the note plays on — curves on it steer the voice.
     pchannel: u32,
+    /// EG1 volume envelope.
+    eg1: Eg,
+    /// EG2 pitch envelope plus its depth in cents at level 1.
+    eg2: Option<Eg>,
+    eg2_pitch: f32,
+    /// LFO: radians per output frame, current phase, delay frames left.
+    lfo_inc: f32,
+    lfo_phase: f32,
+    lfo_delay: u64,
+    /// LFO depths: pitch cents and linear gain fraction, each split into
+    /// a free part and a CC1-wheel-scaled part.
+    lfo_pitch: f32,
+    lfo_pitch_cc1: f32,
+    lfo_gain: f32,
+    lfo_gain_cc1: f32,
+    /// CC1 value the depths were last resolved against.
+    cc1: u8,
 }
 
 /// A playing segment's synth state.
@@ -2690,30 +2964,71 @@ fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
         return;
     };
     let w = &doc.waves[wave];
-    let frames = w.data_len as u64 / (w.bits.max(8) / 8) as u64 / w.channels.max(1) as u64;
     // DLS tuning: unity note + fine tune (cents) → playback rate.
     let cents = (event.pitch as f64 - region.unity_note as f64) * 100.0 + region.fine_tune as f64;
     let base_step = w.rate as f64 * 2f64.powf(cents / 1200.0) / SYNTH_RATE as f64;
     let chan = *seg.chan.get(&event.pchannel).unwrap_or(&Chan::default());
-    let step = base_step * chan.bend_mult();
-    // Sound the shorter of the note's duration and the wave's length.
-    let wave_frames = (frames as f64 / step) as u64;
-    let left = event.dur.min(wave_frames);
-    if left == 0 || seg.voices.len() >= 64 {
+    let bend = chan.bend_mult();
+    if event.dur == 0 || seg.voices.len() >= 64 {
         return;
     }
+    let art = articulation(inst, region);
+    // Velocity→attack and key→EG2-decay scale their times in the log
+    // domain: time *= 2^(tc * input / 1200).
+    let attack = if art.vel_attack_tc != 0.0 {
+        art.attack * 2f32.powf(art.vel_attack_tc * (event.vel as f32 / 127.0) / 1200.0)
+    } else {
+        art.attack
+    };
+    let eg2 = (art.eg2_pitch != 0.0).then(|| {
+        let decay = if art.key_eg2_decay_tc != 0.0 {
+            art.eg2_decay * 2f32.powf(art.key_eg2_decay_tc * (event.pitch as f32 / 127.0) / 1200.0)
+        } else {
+            art.eg2_decay
+        };
+        Eg::new(art.eg2_attack, decay, art.eg2_sustain, art.eg2_release)
+    });
+    let lfo_on = art.lfo_pitch != 0.0
+        || art.lfo_pitch_cc1 != 0.0
+        || art.lfo_gain != 0.0
+        || art.lfo_gain_cc1 != 0.0;
+    let pan_center = 0.5 + art.pan.unwrap_or(0.0) * 0.5;
     seg.voices.push(Voice {
         doc: coll_doc,
         wave,
         pos: 0.0,
-        step,
+        step: base_step * bend,
         base_step,
-        left,
-        // wsmp attenuation is 1/65536 dB — negative values quiet the wave.
-        vel_gain: event.vel as f32 / 127.0 * 0.35 * 10f32.powf(w.atten as f32 / (65536.0 * 20.0)),
+        bend,
+        // The envelope release rings out past note-off; a wave's own end
+        // still stops the voice through `wave_sample`.
+        hold: event.dur,
+        done: false,
+        // wsmp attenuation is 1/65536 dB — negative values quiet the wave;
+        // the region's absolute gain trim composes on top.
+        vel_gain: event.vel as f32 / 127.0
+            * 0.35
+            * 10f32.powf(w.atten as f32 / (65536.0 * 20.0))
+            * 10f32.powf(art.gain_db / 20.0),
         vol_gain: chan.vol as f32 / 127.0,
-        pan: chan.pan as f32 / 127.0,
+        pan_center,
+        pan: (pan_center + chan.pan as f32 / 127.0 - 0.5).clamp(0.0, 1.0),
         pchannel: event.pchannel,
+        eg1: Eg::new(attack, art.decay, art.sustain, art.release),
+        eg2,
+        eg2_pitch: art.eg2_pitch,
+        lfo_inc: if lfo_on {
+            art.lfo_freq.unwrap_or(5.0) * std::f32::consts::TAU / SYNTH_RATE as f32
+        } else {
+            0.0
+        },
+        lfo_phase: 0.0,
+        lfo_delay: (art.lfo_delay.unwrap_or(0.010) * SYNTH_RATE as f32) as u64,
+        lfo_pitch: art.lfo_pitch,
+        lfo_pitch_cc1: art.lfo_pitch_cc1,
+        lfo_gain: art.lfo_gain,
+        lfo_gain_cc1: art.lfo_gain_cc1,
+        cc1: chan.cc1,
     });
 }
 
@@ -2726,6 +3041,7 @@ fn apply_curve(seg: &mut Playing, ev: &CurveEvent) {
         3 => chan.bend = ev.value.clamp(0, 16383) as u16,
         // DMUS_CURVET_CCCURVE: a MIDI controller set.
         4 => match ev.cc {
+            1 => chan.cc1 = ev.value.clamp(0, 127) as u8,
             7 => chan.vol = ev.value.clamp(0, 127) as u8,
             10 => chan.pan = ev.value.clamp(0, 127) as u8,
             _ => return,
@@ -2734,9 +3050,11 @@ fn apply_curve(seg: &mut Playing, ev: &CurveEvent) {
     }
     let chan = *chan;
     for v in seg.voices.iter_mut().filter(|v| v.pchannel == ev.pchannel) {
-        v.step = v.base_step * chan.bend_mult();
+        v.bend = chan.bend_mult();
+        v.step = v.base_step * v.bend;
         v.vol_gain = chan.vol as f32 / 127.0;
-        v.pan = chan.pan as f32 / 127.0;
+        v.pan = (v.pan_center + chan.pan as f32 / 127.0 - 0.5).clamp(0.0, 1.0);
+        v.cc1 = chan.cc1;
     }
 }
 
@@ -3351,28 +3669,66 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
         }
         for voice in seg.voices.iter_mut() {
             let Some(doc) = docs.get(&voice.doc) else {
-                voice.left = 0;
+                voice.done = true;
                 continue;
             };
             for slot in mixed.iter_mut() {
-                if voice.left == 0 {
+                if voice.done {
                     break;
                 }
+                // The hold countdown is the note's scheduled duration;
+                // note-off releases both envelopes, which then ring out.
+                if voice.hold == 0 {
+                    voice.eg1.release();
+                    if let Some(eg2) = &mut voice.eg2 {
+                        eg2.release();
+                    }
+                } else {
+                    voice.hold -= 1;
+                }
+                if !voice.eg1.step() {
+                    voice.done = true;
+                    break;
+                }
+                if let Some(eg2) = &mut voice.eg2 {
+                    eg2.step();
+                }
                 let Some(s) = wave_sample(doc, voice) else {
-                    voice.left = 0;
+                    voice.done = true;
                     break;
                 };
-                let s = s * voice.vel_gain * voice.vol_gain;
+                let mut gain = voice.vel_gain * voice.vol_gain * voice.eg1.level;
+                // Modulation: EG2 pitch and the LFO (after its start
+                // delay) bend pitch; the LFO can also swing gain. The CC1
+                // wheel scales the cc1-gated depths.
+                let mut cents = voice.eg2.map_or(0.0, |e| e.level * voice.eg2_pitch) as f64;
+                if voice.lfo_inc != 0.0 {
+                    if voice.lfo_delay > 0 {
+                        voice.lfo_delay -= 1;
+                    } else {
+                        let lfo = voice.lfo_phase.sin();
+                        voice.lfo_phase += voice.lfo_inc;
+                        if voice.lfo_phase >= std::f32::consts::TAU {
+                            voice.lfo_phase -= std::f32::consts::TAU;
+                        }
+                        let cc1 = voice.cc1 as f32 / 127.0;
+                        cents += (lfo * (voice.lfo_pitch + voice.lfo_pitch_cc1 * cc1)) as f64;
+                        gain *= 1.0 + lfo * (voice.lfo_gain + voice.lfo_gain_cc1 * cc1);
+                    }
+                }
+                if cents != 0.0 {
+                    voice.step = voice.base_step * voice.bend * 2f64.powf(cents / 1200.0);
+                }
+                let s = s * gain;
                 // Voices mix in i16 sample units like the DirectSound
                 // buffers this chunk already carries; the pan split keeps
                 // dual-mono loudness at center.
                 slot.0 += s * (1.0 - voice.pan) * 2.0 * 32768.0;
                 slot.1 += s * voice.pan * 2.0 * 32768.0;
                 voice.pos += voice.step;
-                voice.left -= 1;
             }
         }
-        seg.voices.retain(|v| v.left > 0);
+        seg.voices.retain(|v| !v.done);
     }
     playing.retain(|s| s.loop_frames != 0 || s.next < s.events.len() || !s.voices.is_empty());
 }
@@ -6292,10 +6648,27 @@ mod tests {
         wlnk.extend_from_slice(&0u16.to_le_bytes()); // usPhase
         wlnk.extend_from_slice(&0u32.to_le_bytes()); // ulChannel
         wlnk.extend_from_slice(&0u32.to_le_bytes()); // ulTableIndex
+        // lart: one art1 CONNECTIONLIST {8, 3} — NONE->EG1 release 0.5 s,
+        // NONE->EG1 sustain 50%, NONE->pan -10%.
+        let mut art1 = Vec::new();
+        art1.extend_from_slice(&8u32.to_le_bytes());
+        art1.extend_from_slice(&3u32.to_le_bytes());
+        for (src, dst, scale) in [
+            (0u16, 0x0209u16, -78643200i32), // -1200 tc -> 0.5 s release
+            (0, 0x020a, 327680000),          // 5000 x 0.01% -> 50% sustain
+            (0, 0x0004, -65536000),          // -1000 x 0.01% -> -10% pan
+        ] {
+            art1.extend_from_slice(&src.to_le_bytes());
+            art1.extend_from_slice(&0u16.to_le_bytes()); // usControl
+            art1.extend_from_slice(&dst.to_le_bytes());
+            art1.extend_from_slice(&0u16.to_le_bytes()); // usTransform
+            art1.extend_from_slice(&scale.to_le_bytes());
+        }
         let rgn_body = [
             &chunk(b"rgnh", &rgnh)[..],
             &chunk(b"wsmp", &wsmp)[..],
             &chunk(b"wlnk", &wlnk)[..],
+            &list(b"lart", &chunk(b"art1", &art1))[..],
         ]
         .concat();
         // insh = {cRegions=1, ulBank=1, ulInstrument=0x18}: MM2 patch 0x118.
@@ -6352,6 +6725,9 @@ mod tests {
         assert_eq!(doc.instruments[0].regions.len(), 1);
         assert_eq!(doc.instruments[0].regions[0].key_hi, 0x7f);
         assert_eq!(doc.instruments[0].regions[0].unity_note, 60);
+        assert_eq!(doc.instruments[0].regions[0].art.len(), 3);
+        assert_eq!(doc.instruments[0].regions[0].art[0].dst, 0x0209);
+        assert_eq!(doc.instruments[0].regions[0].art[0].scale, -78643200);
         assert_eq!(doc.waves.len(), 1);
         assert_eq!(doc.waves[0].rate, 22050);
         assert_eq!(doc.waves[0].data_len, 4);
@@ -6412,6 +6788,53 @@ mod tests {
             &[coll, 1, OUT, 0x3a00, 32],
         );
         assert_eq!(ctx.cpu.regs.eax, S_FALSE);
+    }
+
+    #[test]
+    fn articulation_resolves_connection_units() {
+        // The fixture region's art1 block: 0.5 s release, 50% sustain,
+        // -10% pan — each 16.16 unit converts to its natural value.
+        let doc = parse_doc(&dls_fixture());
+        let inst = &doc.instruments[0];
+        let art = articulation(inst, &inst.regions[0]);
+        assert!((art.release - 0.5).abs() < 0.001, "release {}", art.release);
+        assert!((art.sustain - 0.5).abs() < 0.001, "sustain {}", art.sustain);
+        assert!((art.pan.unwrap() + 0.1).abs() < 0.001, "pan {:?}", art.pan);
+        // No LFO or EG2 connections shipped in the fixture.
+        assert_eq!(art.lfo_freq, None);
+        assert_eq!(art.eg2_pitch, 0.0);
+    }
+
+    #[test]
+    fn envelope_decays_to_sustain_then_releases() {
+        // 10 ms attack, 100 ms decay to 50%, 50 ms release.
+        let mut eg = Eg::new(0.010, 0.100, 0.5, 0.050);
+        // Attack climbs to the peak over ~441 frames.
+        let mut n = 0;
+        while eg.stage == 0 {
+            assert!(eg.step());
+            n += 1;
+            assert!(n < 1000, "attack should end");
+        }
+        assert_eq!(eg.level, 1.0);
+        // Decay ramps 1.0 -> 0.5 over ~4410 frames.
+        while eg.stage == 1 {
+            assert!(eg.step());
+        }
+        assert_eq!(eg.level, 0.5);
+        // Sustain holds until note-off.
+        assert!(eg.step());
+        assert_eq!(eg.level, 0.5);
+        eg.release();
+        n = 0;
+        while eg.step() {
+            n += 1;
+            assert!(n < 5000, "release should close");
+        }
+        // 50 ms at 44.1 kHz is ~2205 frames from level 0.5.
+        assert!((2000..2400).contains(&n), "release frames {n}");
+        assert_eq!(eg.level, 0.0);
+        assert!(!eg.step());
     }
 
     /// Build a minimal `RIFF DMST`: `styh` tempo + one `LIST part` with a
@@ -6865,11 +7288,25 @@ mod tests {
                 pos: 0.0,
                 step: 0.5,
                 base_step: 0.5,
-                left: 100,
+                bend: 1.0,
+                hold: 100,
+                done: false,
                 vel_gain: 0.3,
                 vol_gain: 1.0,
+                pan_center: 0.5,
                 pan: 0.5,
                 pchannel: 0,
+                eg1: Eg::new(0.0, 0.0, 1.0, 0.0),
+                eg2: None,
+                eg2_pitch: 0.0,
+                lfo_inc: 0.0,
+                lfo_phase: 0.0,
+                lfo_delay: 0,
+                lfo_pitch: 0.0,
+                lfo_pitch_cc1: 0.0,
+                lfo_gain: 0.0,
+                lfo_gain_cc1: 0.0,
+                cc1: 0,
             }],
             chan: BTreeMap::new(),
         };

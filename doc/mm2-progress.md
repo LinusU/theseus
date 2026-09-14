@@ -1076,3 +1076,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: remaining dmusic
   stubs are all unreachable or return-only; DirectMusic surface is
   done for MM2.
+- 2026-09-14 DLS `art1` articulation drives voice envelopes: What: the
+  268 shipped `LIST lart`/`art1` connection blocks (instrument+region
+  level) were dropped, so every note hard-cut at its scheduled end with
+  no attack/decay/sustain/release and no authored pan/LFO/EG2 pitch
+  modulation. `parse_art` reads CONNECTIONLIST records; `articulation`
+  merges instrument+region conns into `Art` (16.16 units: TCENT->s,
+  PERCENT 0.01%->fraction, GCENT centibels->dB, PCENT cents; CC1-gated
+  LFO depths split out); `Eg` is a linear ADSR each voice runs, `hold`
+  = note frames until note-off releases both envelopes, and the mix
+  loop applies env gain, region pan + CC10, LFO pitch/gain (after its
+  start delay) and EG2 pitch. Defaults reproduce the old hard cut.
+  Repro: `cargo test -p winapi dmusic` + 60s headless with
+  `THESEUS_DSOUND_WAV` -> PauseBreakDown plays, WAV RMS ~7838, clip
+  0.027%. Change: `win32/winapi/src/dmusic.rs` (+2 tests:
+  articulation_resolves_connection_units,
+  envelope_decays_to_sustain_then_releases; dls_fixture carries an lart).
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` — 243 winapi tests. Next: embellishment END patterns at
+  segment transitions (14 shipped); live-display verification still
+  blocked on environment.
