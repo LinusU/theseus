@@ -1,3 +1,11 @@
 [target.aarch64-apple-darwin]
 # expose symbols to lldb
 rustflags = ["-C", "link-args=-rdynamic"]
+
+[env]
+# Many winapi tests share process-global emulator state (the process heap,
+# COM object and document registries, per-module globals) and reset it per
+# test, so parallel test runs fail nondeterministically. Default to serial
+# test execution, matching .devin/check.sh; a plain `cargo test` stays
+# reliable and `cargo test -- --test-threads=N` still overrides it.
+RUST_TEST_THREADS = "1"

@@ -71,10 +71,11 @@ Suspects worth a look when the backlog is otherwise blocked:
   completes and pedanim models ship, but SHOW PEDESTRIANS + max density
   produced zero walkers in ~60s roams in both cities (2026-09-14 entry).
   Needs a confirmed busy sidewalk or a guest-memory spawn-count probe.
-- `cargo test -p winapi` is flaky in parallel — shared RefCell/global
-  state (process heap, PLAYING, COM object blocks) makes ~4-12 tests
-  fail nondeterministically; `--test-threads=1` passes all 247. A
-  serialization/isolation fix is a candidate shared-code milestone.
+- DONE 2026-09-14: `cargo test -p winapi` was flaky in parallel —
+  shared RefCell/global state (process heap, PLAYING, COM object
+  blocks) made ~4-12 tests fail nondeterministically.
+  `.cargo/config.toml` now defaults `RUST_TEST_THREADS=1`, matching
+  `check.sh`'s existing serialization; `--test-threads=N` overrides.
 
 ## Rules for a milestone
 
@@ -440,3 +441,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress-archive.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: AX-trusted session for live input; pedestrian
   spawn-count probe; winapi parallel-test isolation.
+- 2026-09-14 winapi parallel-test flakiness serialized: What: a plain
+  `cargo test -p winapi` failed 7 tests nondeterministically (ddraw x2,
+  dinput x2, dmusic x3) because tests reset the shared process heap and
+  address-keyed COM/doc registries mid-run; check.sh already ran tests
+  with RUST_TEST_THREADS=1, so `.cargo/config.toml` now sets that env
+  default for every cargo invocation (`--test-threads=N` still
+  overrides). Repro: `cargo test -p winapi` -> `240 passed; 7 failed`;
+  after the change 4 consecutive runs -> `247 passed; 0 failed` (~1.7s
+  serial vs 0.3s parallel). Change: `.cargo/config.toml`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: pedestrian
+  spawn-count probe or a fresh blocker hunt.
