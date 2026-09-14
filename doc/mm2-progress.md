@@ -937,3 +937,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: treat the corrupt
   `player2.cfg` as stale data (hand-edit or since-fixed build), not
   a live write bug; remaining #4 work needs the live probe.
+- 2026-09-14 empty city = authentic low-draw-distance profile data:
+  What: `player1.cfg` (Linus — an original Sep-8 install file, never
+  rewritten) stores farclip `0x417a0000` = 15.625 at record `+0x18`;
+  loading that profile and starting a London CHECKPOINT race renders
+  the same beige void + nearby ground as the earlier "corrupt
+  profile" run. `player2.cfg` (test) holds 7.8125 — same family.
+  The options record round-trips `0x6B0970` raw through `x525f90`/
+  `x526000`, so these are genuinely tiny draw distances persisted by
+  whatever wrote them (old build/version/config); Theseus faithfully
+  renders them as retail would. The current build never writes a
+  sub-100 value: only 400 (defaults) and 1000 (load/apply) were seen
+  under `THESEUS_WATCH_MEM=0x6b0970`. Repro: `THESEUS_HEADLESS=1`
+  run on `/tmp/mm2g3` (player2 deleted, game fell back to Linus) ->
+  "Linus profile loaded", checkpoint race -> empty world. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` — same commit as the previous entry's doc change.
+  Next: user-side fix is bumping the VISIBILITY slider or deleting
+  the stale player1/player2 profiles; nothing to fix in code.
