@@ -1247,3 +1247,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` (prior run). Next: MULTIPLAYER lobby survey and OPTIONS
   screens; the dialog was left unconfirmed so no profile file was
   written under game/.
+- 2026-09-14 MULTIPLAYER lobby surveyed: What: clicking MULTIPLAYER at
+  ~(500,385) opens the MULTIPLAYER SESSIONS screen fully rendered —
+  service-provider list (MSN GAMING ZONE/IPX/TCP-IP/SERIAL CABLE/MODEM)
+  with SERIAL CABLE selected, editable NET NAME field ("NONAME"),
+  HOST/JOIN buttons, empty session list, BACK. The provider list is the
+  game's own hardcoded set; our `dplayx` object models a machine with no
+  usable service provider (`Initialize(guid)` -> DPERR_NOSERVICEPROVIDER,
+  `Open` -> DPERR_NOCONNECTION), so clicking HOST degrades gracefully and
+  stays on the screen — the log shows only `Setting up network play in
+  interface.c` + `DPLAY: DirectPlay object pointer released`. Repro:
+  headless run + clicks `500,385;102,125;530,130`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run). Next: OPTIONS screens survey; real DirectPlay session
+  hosting (loopback service provider) is a large subsystem, out of
+  scope for the single-player port — noted as the remaining dplayx gap.
