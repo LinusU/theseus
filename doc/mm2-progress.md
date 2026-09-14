@@ -1221,3 +1221,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   headless smoke reached GameLoop, no missing.txt. Next: scripted-path
   surveys (in-race ESC pause, OPTIONS, CREATE NEW DRIVER text entry,
   MULTIPLAYER lobby); live-input items still need a display.
+- 2026-09-14 in-race ESC pause menu verified: What: the last unprobed
+  scripted path — ESC mid-race opens the pause panel (RESTART RACE /
+  OPTIONS / QUIT TO RACE MENU / EXIT TO WINDOWS / RESUME DRIVING, all
+  rendered in the bitmap font over the frozen scene), Enter on the
+  focused RESUME DRIVING resumes, and Up x2 + Enter selects QUIT TO
+  RACE MENU which returns to the crash-course story screen. Repro:
+  `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP_EVERY=300` cruise roam +
+  `0x1b@40000,0x26@43000,0x26@43500,0x0d@44200` -> pause frame at ~43s,
+  menu frame at ~72s, `Lobby interface created`, heap back to 3.1M.
+  Earlier quick-race run: ESC pause up at ~48s, Enter resumed into the
+  race's final seconds (TIME'S UP). Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` (prior run). Next: CREATE NEW DRIVER text entry
+  (WM_CHAR path) and MULTIPLAYER lobby survey.
