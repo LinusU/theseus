@@ -360,3 +360,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: an SF race mode
   (BLITZ/CHECKPOINT via LOCATION->SF then RACE NAME) to exercise SF
   race AI/checkpoints.
+- 2026-09-14 SF Blitz race verified: What: under BLITZ the same
+  LOCATION->SF selection switches RACE NAME to an SF race ("IGNORANCE
+  IS BLITZ") and plots the checkpoint route on the SF map; in-race the
+  blitz HUD works — countdown/up timer (00:10:99 -> 00:57:02), `CHECK:`
+  counter, green->yellow nearest-checkpoint arrow — over SF pastel
+  rowhouse content and the SF minimap; no panic, no missing.txt, only
+  the `sf:` room-count instance of the documented noise. Repro:
+  `THESEUS_INJECT_CLICK="62,102;490,220;480,240;535,447;530,440"` +
+  `0x28,0x0d` + throttle hold on /tmp/mm2g -> `GAMETYPE: blitz0`,
+  `Loading level 'sf'`. Change: `doc/mm2-progress.md`. Check: `check.sh:
+  OK (fmt 0 files, whitespace)` (prior run; doc-only). Next: SF CIRCUIT
+  (AI opponents + laps in SF) — the named outstanding circuit probe.
