@@ -1128,3 +1128,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)` — 244 tests. Next: nothing
   actionable in dmusic — remaining items are environment-blocked
   (live keys) or missing content.
+- 2026-09-14 intermittent race-entry crash + richer crash dump: What: a
+  scripted crash-course run halted at `Just before GameLoop` when
+  `call [esi+30h]` (x5a27cd, a deferred-call entry thunk) jumped to heap
+  addr `0xc89508`; the entry at 0x11fcd28 was stale ([+0xC]=8, not an
+  owner ptr) — a pub/sub list in the game held a recycled block. Repro:
+  the doc/mm2.md headless race line -> ~1 in 6 runs (others race fine).
+  Change: `Context::dump` now also prints 16 words at esi/edi so a fatal
+  `indirect` shows the object's vtable/handler fields
+  (`runtime/src/machine.rs`). Check: `check.sh: OK (fmt 1 files,
+  clippy+test runtime, build mm2, whitespace)`. Next: rerun until the
+  crash recurs and read the object window — distinguishes guest
+  use-after-free vs a host-freed block still linked.

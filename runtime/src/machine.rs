@@ -164,11 +164,32 @@ impl Context {
         self.dump_memory16(seg, sp, 8);
     }
 
+    /// Dump the 32-bit words at `addr` when it points into mapped memory.
+    /// Indirect-call failures usually implicate an object held in a `this`
+    /// register, whose first word is often a vtable identifying the type.
+    /// 16 words covers the small records that carry embedded function
+    /// pointers a few fields in.
+    fn dump_pointed32(&self, name: &str, addr: u32) {
+        if addr < 0x1000
+            || addr
+                .checked_add(16 * 4)
+                .is_none_or(|end| end > self.memory.bytes.len() as u32)
+        {
+            return;
+        }
+        let words: Vec<u32> = (0..16)
+            .map(|i| self.memory.read::<u32>(addr + i * 4))
+            .collect();
+        println!("{name}={addr:08x} -> {words:08x?}");
+    }
+
     pub fn dump(&self) {
         self.cpu.dump();
         if self.cpu.real_mode {
             self.dump_stack16();
         } else {
+            self.dump_pointed32("esi", self.cpu.regs.esi);
+            self.dump_pointed32("edi", self.cpu.regs.edi);
             self.dump_stack32();
         }
     }
