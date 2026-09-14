@@ -122,6 +122,17 @@ chosen for `THESEUS_FRAME_DUMP`, which slows loading; without frame dumping
 the race loop is reached closer to 30s, so `0x26@30000` is a safer throttle
 hold. Without injection the game idles on the main menu.
 
+On the RACES setup screen the dropdown fields (LOCATION, TIME OF DAY,
+WEATHER, RACE NAME) are combo controls with two hit zones: clicking the
+value text (roughly x=400-610 of the field row) opens the item list, and
+clicking a row selects it, while the small up/down widget at the field's
+far right edge (x≈614-640) only spins the value in place. LOCATION is the
+city selector: for CRUISE it picks London or San Francisco directly, and
+for the race modes it switches the RACE NAME list between the two cities'
+races. A San Francisco cruise is therefore scriptable as
+`THESEUS_INJECT_CLICK="62,73;490,220;480,240;535,447;530,440"` (CRUISE
+radio, LOCATION value text, SAN FRANCISCO row, SELECT VEHICLE, GO DRIVE).
+
 The SDL window is resizable: the guest keeps its logical client size while
 present letterboxes the frame into the window (or fullscreen) preserving
 aspect, and mouse coordinates map back to guest space. `THESEUS_FULLSCREEN=1`

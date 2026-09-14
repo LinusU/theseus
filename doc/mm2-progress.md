@@ -343,3 +343,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   Change: `out/mm2/probe-windows.swift`. Check: `check.sh: OK (fmt 0
   files, build mm2, whitespace)`. Next: final smoke; scripted surface
   closed, live input still needs AX.
+- 2026-09-14 San Francisco reached + verified in-race: What: the
+  long-standing unprobed city is now scripted — the RACES dropdowns are
+  two-zone combos: the value text (x≈400-610) opens the item list, the
+  far-right widget (x≈614-640) only spins in place, which is why the
+  earlier chevron clicks never opened it. CRUISE -> LOCATION value
+  (490,220) -> SAN FRANCISCO row (480,240) switched the map to SF's grid
+  and `Loading level 'sf'`; ~3min roam showed correct SF content
+  (parking garage, palm-lined waterfront road, ambient traffic, SF
+  minimap, collision resets), no panic, no missing.txt, only the
+  `sf: room count mismatch` instance of the documented room-count noise.
+  Repro: `THESEUS_HEADLESS=1 THESEUS_INJECT_VKEY="0x28,0x0d"
+  THESEUS_INJECT_CLICK="62,73;490,220;480,240;535,447;530,440" +
+  INJECT_HOLD` on /tmp/mm2g -> `GAMETYPE: roam`, `Loading level 'sf'`.
+  Change: `doc/mm2.md` (dropdown mechanics), `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: an SF race mode
+  (BLITZ/CHECKPOINT via LOCATION->SF then RACE NAME) to exercise SF
+  race AI/checkpoints.
