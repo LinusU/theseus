@@ -961,6 +961,26 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 `segh` play/loop window implemented: What: `Playing` ran
+  one timeline — `elapsed` advanced only at pattern wraps, `mtPlayStart`,
+  `mtLoopStart`, `mtLoopEnd`, and `mtLength` were ignored. ~20 of the 62
+  shipped segments carry a nonzero `mtLoopStart` (intro, then loop the
+  body) or `mtPlayStart` (skip a pickup), and groove commands span the
+  whole segment — without the loop range, groove levels marched forward
+  once and never cycled, and `seq` notes in the loop body fired only on
+  the first pass. Now the segment cursor (`elapsed`) advances per chunk
+  from `mtPlayStart`, rewinds to `mtLoopStart` on crossing `mtLoopEnd`
+  while `dwRepeats` passes remain, runs the tail to `mtLength`, then
+  stops. Chord resolution also fixed to use the note's segment tick
+  (lap base + pattern position) instead of its pattern tick — invisible
+  today (one chord at tick 0 library-wide) but correct for the format.
+  Files: `win32/winapi/src/dmusic.rs` (`Doc`/`Playing` fields,
+  `SegTiming`, `rebuild_lap` extracted for the two wrap paths),
+  `segment_loop_range_rewinds_the_cursor` test. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`
+  — 241 tests; menu smoke shows `loop=0-245760` parsed, music playing.
+  Next: embellishment END patterns (14 shipped) never play at segment
+  transitions; live-display verification still blocked on environment.
 - 2026-09-14 `rhtm` audit: provably unused for MM2. What: the `rhtm`
   chunk in `LIST pttn` is the pattern's chord-change mask — one DWORD of
   beat flags per measure (`dwRhythmPattern`: bit set = a chord change is

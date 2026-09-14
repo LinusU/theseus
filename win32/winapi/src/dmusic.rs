@@ -999,6 +999,12 @@ struct Doc {
     length: u32,
     /// `segh` `dwRepeats` for `DMSG` documents, else 0.
     repeats: u32,
+    /// `segh` `mtPlayStart` (music ticks) — where the segment begins.
+    play_start: u32,
+    /// `segh` `mtLoopStart`/`mtLoopEnd` (music ticks) — the looping
+    /// range; `loop_end` 0 means loop the whole segment.
+    loop_start: u32,
+    loop_end: u32,
     /// `styh` `dblTempo` for `DMST` documents, else 0.
     tempo: f64,
     /// `tetr` tempo items `(mtTime, bpm)` of a `DMSG` document, sorted —
@@ -1355,6 +1361,9 @@ fn parse_dmsg(doc: &mut Doc, data: &[u8]) {
         if &data[off..off + 4] == b"segh" && size >= 24 && body + 24 <= data.len() {
             doc.repeats = u32::from_le_bytes(data[body..body + 4].try_into().unwrap());
             doc.length = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap());
+            doc.play_start = u32::from_le_bytes(data[body + 8..body + 12].try_into().unwrap());
+            doc.loop_start = u32::from_le_bytes(data[body + 12..body + 16].try_into().unwrap());
+            doc.loop_end = u32::from_le_bytes(data[body + 16..body + 20].try_into().unwrap());
         }
         if &data[off..off + 4] == b"LIST" && &data[body..body + 4] == b"trkl" {
             parse_track_list(doc, data, body + 4, body + size);
@@ -2557,17 +2566,27 @@ struct Playing {
     tempo: f64,
     /// `GetMotif` index for motif segments.
     motif: Option<u32>,
-    /// Total output frames played — the groove timeline is indexed by
-    /// segment ticks derived from it.
+    /// Segment-time cursor in output frames — the position on the
+    /// segment's music timeline (starts at `segh` `mtPlayStart`, wraps
+    /// within the `mtLoopStart`..`mtLoopEnd` range).
     elapsed: u64,
-    /// Cursor in output frames within the current pattern lap.
+    /// Cursor in output frames within the current pattern lap
+    /// (`elapsed mod loop_frames` — the pattern grid is absolute).
     pos: u64,
     /// Pattern length in output frames; 0 = the pattern plays once.
     loop_frames: u64,
+    /// `segh` `mtLoopStart`/`mtLoopEnd` in output frames; `loop_end` 0
+    /// means no loop bound (loop the whole pattern indefinitely).
+    loop_start: u64,
+    loop_end: u64,
+    /// `segh` `mtLength` in output frames; 0 = unbounded.
+    seg_end: u64,
     /// `segh`/`SetRepeats` repeat count (0xffffffff = infinite).
     repeats: u32,
     /// How many times the pattern has wrapped.
     laps: u32,
+    /// How many times the loop range has wrapped — what `repeats` counts.
+    passes: u32,
     /// Events sorted by `frame`.
     events: Vec<Event>,
     /// Next event to trigger.
@@ -2763,6 +2782,7 @@ fn pattern_events(
     tempo: f64,
     seg: u32,
     lap: u32,
+    tick_base: i32,
 ) -> Vec<Event> {
     let mut events = Vec::new();
     for (pi, pref) in pattern.parts.iter().enumerate() {
@@ -2792,7 +2812,9 @@ fn pattern_events(
             } else {
                 n.playmode
             };
-            let sub = active_subchord(chords, tick as i32, pref.level);
+            // Chords resolve at the note's segment tick: the lap's base
+            // tick plus the note's pattern position.
+            let sub = active_subchord(chords, tick_base + tick as i32, pref.level);
             let Some(pitch) = music_value_pitch(n.music_value, mode, &sub) else {
                 continue;
             };
@@ -2969,9 +2991,26 @@ fn pattern_loop_frames(pattern: &StyPattern, tempo: f64) -> u64 {
     (loop_grids / pattern.grids_per_beat.max(1) as f64 / (tempo / 60.0) * SYNTH_RATE as f64) as u64
 }
 
+/// The `segh` playback window in music ticks: `mtPlayStart`,
+/// `mtLoopStart`, `mtLoopEnd`, `mtLength`. A zero `loop_end` loops the
+/// whole segment; a zero `length` plays unboundedly (motifs).
+type SegTiming = (u32, u32, u32, u32);
+
+/// `tick` music ticks to output frames at `tempo` bpm.
+fn tick_frames(tick: i64, tempo: f64) -> u64 {
+    (tick.max(0) as f64 / 768.0 / (tempo / 60.0) * SYNTH_RATE as f64) as u64
+}
+
+/// `frame` output frames back to music ticks at `tempo` bpm.
+fn frame_ticks(frame: u64, tempo: f64) -> i32 {
+    (frame as f64 / SYNTH_RATE as f64 * (tempo / 60.0) * 768.0) as i32
+}
+
 /// Build the synth state for a segment playing `sty`'s best pattern at
 /// `tempo` bpm on `port`. `chords` is the segment's chord track (empty
 /// when it has none — notes then resolve against the default chord).
+/// `timing` is the `segh` playback window; the segment cursor starts at
+/// `mtPlayStart` and loops `mtLoopStart..mtLoopEnd`.
 fn build_playing(
     seg: u32,
     port: u32,
@@ -2984,19 +3023,29 @@ fn build_playing(
     groove: (i32, i32),
     motif: Option<u32>,
     repeats: u32,
+    timing: SegTiming,
 ) -> Option<Playing> {
+    let (play_start, loop_start, loop_end, length) = timing;
     let pattern = pick_pattern(sty, motif, groove.0, groove.1, seg)?;
-    let mut events = pattern_events(sty, pattern, chords, tempo, seg, 0);
-    let mut curves = pattern_curves(sty, pattern, tempo, seg, 0);
     let loop_frames = pattern_loop_frames(pattern, tempo);
-    // Sequence-track notes are absolute segment ticks — lap 0 covers
-    // [0, lap_ticks), or everything when the pattern plays once.
-    let lap_ticks = if loop_frames == 0 {
-        i32::MAX
+    let pat_ticks = if loop_frames == 0 {
+        i64::MAX / 2
     } else {
-        (loop_frames as f64 / SYNTH_RATE as f64 * (tempo / 60.0) * 768.0) as i32
+        frame_ticks(loop_frames, tempo) as i64
     };
-    events.extend(seq_events(seq, 0, lap_ticks, tempo));
+    // The pattern grid is absolute: the lap containing mtPlayStart
+    // starts at the pattern boundary at or below it.
+    let base0 = play_start as i64 - (play_start as i64).rem_euclid(pat_ticks);
+    let mut events = pattern_events(sty, pattern, chords, tempo, seg, 0, base0 as i32);
+    let mut curves = pattern_curves(sty, pattern, tempo, seg, 0);
+    // Sequence-track notes are absolute segment ticks — the first pass
+    // covers [play_start, end of the containing lap).
+    events.extend(seq_events(
+        seq,
+        play_start as i32,
+        (base0 + pat_ticks - play_start as i64).min(i32::MAX as i64) as i32,
+        tempo,
+    ));
     events.sort_by_key(|e| e.frame);
     curves.sort_by_key(|e| e.frame);
     if events.is_empty() {
@@ -3009,6 +3058,18 @@ fn build_playing(
         curves.len(),
         loop_frames
     );
+    // Normalize the loop window: mtLoopEnd 0 or past mtLength means the
+    // loop covers the whole segment; mtLength 0 leaves it unbounded.
+    let mut loop_end = loop_end;
+    if loop_end == 0 || (length != 0 && loop_end > length) {
+        loop_end = length;
+    }
+    let elapsed = tick_frames(play_start as i64, tempo);
+    let pos = if loop_frames != 0 {
+        elapsed % loop_frames
+    } else {
+        elapsed
+    };
     Some(Playing {
         seg,
         sty: sty_key,
@@ -3016,15 +3077,19 @@ fn build_playing(
         port,
         tempo,
         motif,
-        pos: 0,
-        elapsed: 0,
+        elapsed,
+        pos,
         loop_frames,
+        loop_start: tick_frames(loop_start as i64, tempo),
+        loop_end: tick_frames(loop_end as i64, tempo),
+        seg_end: tick_frames(length as i64, tempo),
         repeats,
         laps: 0,
+        passes: 0,
+        next: events.partition_point(|e| e.frame < pos),
         events,
-        next: 0,
+        next_curve: curves.partition_point(|c| c.frame < pos),
         curves,
-        next_curve: 0,
         voices: Vec::new(),
         chan: BTreeMap::new(),
     })
@@ -3050,19 +3115,21 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
         OwnDoc(u32),
         File(String),
     }
-    let (sty_src, tempo, repeats) = {
+    let (sty_src, tempo, repeats, timing) = {
         let docs = docs();
         let Some(doc) = docs.get(&seg_key) else {
             log::debug!("dmusic PlaySegment seg={seg:#x} doc={seg_key:#x} unloaded");
             return;
         };
         log::debug!(
-            "dmusic PlaySegment seg={seg:#x} doc={seg_key:#x} tracks={} instruments={} parts={} patterns={} tempo={}",
+            "dmusic PlaySegment seg={seg:#x} doc={seg_key:#x} tracks={} instruments={} parts={} patterns={} tempo={} loop={}-{}",
             doc.tracks.len(),
             doc.instruments.len(),
             doc.parts.len(),
             doc.patterns.len(),
-            doc.tempo
+            doc.tempo,
+            doc.loop_start,
+            doc.loop_end
         );
         let repeats = SEG_REPEATS
             .lock()
@@ -3070,12 +3137,18 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
             .get(&seg)
             .copied()
             .unwrap_or(doc.repeats);
+        let timing = (doc.play_start, doc.loop_start, doc.loop_end, doc.length);
         if !doc.patterns.is_empty() {
             // A motif segment's doc is the style itself.
-            (StyleSrc::OwnDoc(seg_key), doc.tempo.max(1.0), repeats)
+            (
+                StyleSrc::OwnDoc(seg_key),
+                doc.tempo.max(1.0),
+                repeats,
+                timing,
+            )
         } else {
             match doc.tracks.iter().find_map(|t| t.style_file.clone()) {
-                Some(f) => (StyleSrc::File(f), doc.tempo.max(1.0), repeats),
+                Some(f) => (StyleSrc::File(f), doc.tempo.max(1.0), repeats, timing),
                 None => return,
             }
         }
@@ -3124,6 +3197,7 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
         sty.and_then(|sty| {
             build_playing(
                 seg_key, port, tempo, sty_key, sty, chord_doc, chords, seq, groove, motif, repeats,
+                timing,
             )
         })
     };
@@ -3132,6 +3206,57 @@ fn start_playing(ctx: &mut Context, perf: u32, seg: u32) {
     let mut segs = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
     segs.retain(|p| p.seg != seg_key);
     segs.push(playing);
+}
+
+/// Rebuild the event list for the lap starting at the current segment
+/// tick: new part variations, the groove level the command track
+/// reached, the tempo the tempo track stepped to, and the seq notes
+/// landing in the lap's tick window. Called at pattern wraps and at
+/// `mtLoopEnd` wraps (which can land mid-lap).
+fn rebuild_lap(seg: &mut Playing, docs: &BTreeMap<u32, Doc>) {
+    let Some(sty) = docs.get(&seg.sty) else {
+        return;
+    };
+    let chords = docs
+        .get(&seg.chord_doc)
+        .map(|d| d.chords.as_slice())
+        .unwrap_or(&[]);
+    // The tick the current lap started at — the segment cursor minus
+    // the in-lap position.
+    let tick = frame_ticks(seg.elapsed.saturating_sub(seg.pos), seg.tempo);
+    let (groove, range, tempo) = docs
+        .get(&seg.seg)
+        .map(|d| {
+            let (g, r) = groove_at(d, tick);
+            (g, r, tempo_at(d, tick))
+        })
+        .unwrap_or((0, 0, seg.tempo));
+    // A tempo ramp (multiple tetr items) steps the lap's tempo.
+    if tempo > 0.0 {
+        seg.tempo = tempo;
+    }
+    if let Some(pattern) = pick_pattern(sty, seg.motif, groove, range, seg.seg) {
+        let mut ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps, tick);
+        let mut cv = pattern_curves(sty, pattern, seg.tempo, seg.seg, seg.laps);
+        let new_loop = pattern_loop_frames(pattern, seg.tempo);
+        // Sequence-track notes landing in this lap's tick window join
+        // its event list.
+        let lap_ticks = if new_loop == 0 {
+            i32::MAX
+        } else {
+            frame_ticks(new_loop, seg.tempo)
+        };
+        if let Some(sdoc) = docs.get(&seg.seg) {
+            ev.extend(seq_events(&sdoc.seq, tick, lap_ticks, seg.tempo));
+        }
+        ev.sort_by_key(|e| e.frame);
+        cv.sort_by_key(|e| e.frame);
+        if !ev.is_empty() {
+            seg.events = ev;
+            seg.curves = cv;
+            seg.loop_frames = new_loop;
+        }
+    }
 }
 
 /// Mix all playing segments into the dsound chunk — called from
@@ -3179,62 +3304,43 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
             }
         }
         seg.pos = end;
+        seg.elapsed += len;
+        // The `segh` loop range: the cursor crossing mtLoopEnd jumps back
+        // to mtLoopStart while a repeat remains — which can land
+        // mid-lap, so the pattern position and event cursors re-snap.
+        if seg.loop_end != 0 && seg.elapsed >= seg.loop_end && seg.passes < seg.repeats {
+            seg.passes += 1;
+            seg.elapsed = seg.loop_start + (seg.elapsed - seg.loop_end);
+            seg.pos = if seg.loop_frames != 0 {
+                seg.elapsed % seg.loop_frames
+            } else {
+                seg.elapsed
+            };
+            seg.next = seg.events.partition_point(|e| e.frame < seg.pos);
+            seg.next_curve = seg.curves.partition_point(|c| c.frame < seg.pos);
+            seg.laps += 1;
+            rebuild_lap(seg, &docs);
+        }
+        // Past the loop range with repeats exhausted, the cursor runs
+        // out the segment tail to mtLength and stops scheduling.
+        if seg.seg_end != 0 && seg.elapsed >= seg.seg_end && seg.passes >= seg.repeats {
+            seg.loop_frames = 0;
+            seg.events.clear();
+            seg.curves.clear();
+        }
         while seg.loop_frames != 0 && seg.pos >= seg.loop_frames {
             seg.pos -= seg.loop_frames;
             seg.next = 0;
             seg.next_curve = 0;
             seg.laps += 1;
-            if seg.laps > seg.repeats {
-                // Past the repeat count: schedule nothing more; voices already
+            if seg.loop_end == 0 && seg.laps > seg.repeats {
+                // No loop window (unbounded/motif): repeats count
+                // pattern laps. Schedule nothing more; voices already
                 // spawned ring out until `left` exhausts them.
                 seg.loop_frames = 0;
                 break;
             }
-            // A new lap picks new part variations — and the groove level
-            // the command track reached can switch the whole pattern.
-            // Rebuild the event list at the new level.
-            seg.elapsed += seg.loop_frames;
-            if let Some(sty) = docs.get(&seg.sty) {
-                let chords = docs
-                    .get(&seg.chord_doc)
-                    .map(|d| d.chords.as_slice())
-                    .unwrap_or(&[]);
-                let tick =
-                    (seg.elapsed as f64 / SYNTH_RATE as f64 * (seg.tempo / 60.0) * 768.0) as i32;
-                let (groove, range, tempo) = docs
-                    .get(&seg.seg)
-                    .map(|d| {
-                        let (g, r) = groove_at(d, tick);
-                        (g, r, tempo_at(d, tick))
-                    })
-                    .unwrap_or((0, 0, seg.tempo));
-                // A tempo ramp (multiple tetr items) steps the lap's tempo.
-                if tempo > 0.0 {
-                    seg.tempo = tempo;
-                }
-                if let Some(pattern) = pick_pattern(sty, seg.motif, groove, range, seg.seg) {
-                    let mut ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
-                    let mut cv = pattern_curves(sty, pattern, seg.tempo, seg.seg, seg.laps);
-                    let new_loop = pattern_loop_frames(pattern, seg.tempo);
-                    // Sequence-track notes landing in this lap's tick
-                    // window join its event list.
-                    let lap_ticks = if new_loop == 0 {
-                        i32::MAX
-                    } else {
-                        (new_loop as f64 / SYNTH_RATE as f64 * (seg.tempo / 60.0) * 768.0) as i32
-                    };
-                    if let Some(sdoc) = docs.get(&seg.seg) {
-                        ev.extend(seq_events(&sdoc.seq, tick, lap_ticks, seg.tempo));
-                    }
-                    ev.sort_by_key(|e| e.frame);
-                    cv.sort_by_key(|e| e.frame);
-                    if !ev.is_empty() {
-                        seg.events = ev;
-                        seg.curves = cv;
-                        seg.loop_frames = new_loop;
-                    }
-                }
-            }
+            rebuild_lap(seg, &docs);
         }
         for voice in seg.voices.iter_mut() {
             let Some(doc) = docs.get(&voice.doc) else {
@@ -6419,6 +6525,7 @@ mod tests {
             (0, 0),
             None,
             u32::MAX,
+            (0, 0, 0, 0),
         )
         .expect("a pattern with events");
         assert!(!seg.events.is_empty());
@@ -6628,7 +6735,7 @@ mod tests {
                 variation_mode: 0,
             }],
         };
-        let ev = pattern_events(&sty, &pattern, &[], 120.0, 0, 0);
+        let ev = pattern_events(&sty, &pattern, &[], 120.0, 0, 0, 0);
         assert_eq!(ev.len(), 1);
         // 960 ticks = 1.25 beats at 120 bpm = 0.625 s = 27562 frames.
         assert_eq!(ev[0].frame, 27562);
@@ -6733,8 +6840,12 @@ mod tests {
             elapsed: 0,
             pos: 0,
             loop_frames: 0,
+            loop_start: 0,
+            loop_end: 0,
+            seg_end: 0,
             repeats: 0,
             laps: 0,
+            passes: 0,
             events: Vec::new(),
             next: 0,
             curves: Vec::new(),
@@ -6787,6 +6898,58 @@ mod tests {
             },
         );
         assert_eq!(seg.voices[0].pan, 0.0);
+    }
+
+    #[test]
+    fn segment_loop_range_rewinds_the_cursor() {
+        // segh mtLoopStart/mtLoopEnd bound the looping range: the
+        // cursor crossing loop_end jumps back to loop_start while a
+        // repeat remains, and mtPlayStart offsets the start.
+        let part_id = GUID::new(0x1234, 0x5678, 0x9abc, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let sty = parse_doc(&dmst_fixture(&part_id));
+        // 120 bpm: a tick is 44100/1536 s. Play at 768, loop
+        // [12288, 24576), end at 24576.
+        let seg = build_playing(
+            0x55,
+            0,
+            120.0,
+            0x77,
+            &sty,
+            0x55,
+            &[],
+            &[],
+            (0, 0),
+            None,
+            u32::MAX,
+            (768, 12288, 24576, 24576),
+        )
+        .expect("a pattern with events");
+        // 768 ticks = 1 beat = 0.5 s = 22050 frames in; the fixture
+        // pattern is one 4-beat measure = 88200 frames, so pos = 22050.
+        assert_eq!(seg.elapsed, 22050);
+        assert_eq!(seg.pos, 22050);
+        assert_eq!(seg.loop_start, 352800);
+        assert_eq!(seg.loop_end, 705600);
+        // Park the cursor just before loop_end and run one chunk.
+        let mut seg = seg;
+        seg.elapsed = 705600 - 100;
+        seg.pos = seg.elapsed % seg.loop_frames;
+        let mut playing = PLAYING.lock().unwrap();
+        playing.clear();
+        playing.push(seg);
+        drop(playing);
+        let mut mixed = [(0f32, 0f32); 512];
+        mix_frames(&mut mixed);
+        {
+            let segs = PLAYING.lock().unwrap();
+            let seg = &segs[0];
+            assert_eq!(seg.passes, 1);
+            // The cursor rewound to loop_start + the ~512-frame
+            // overshoot.
+            let elapsed = seg.elapsed;
+            assert!((352800..353500).contains(&elapsed), "elapsed {elapsed}");
+        }
+        PLAYING.lock().unwrap().clear();
     }
 
     /// Wrap `DMTK` track bodies into a `RIFF DMSG > LIST trkl` document.
