@@ -631,3 +631,12 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files,
   whitespace)`. Next: driver-switch chevrons; a busier area or SF
   plaza could settle pedestrians.
+- 2026-09-14 SELECT DRIVER chevrons cycle profiles: What: the
+  driver combo's right-edge chevron (~395,148) switches profiles
+  with a live stat reload — clicks cycled DRIVERX -> LINUS (LAST
+  RACE TOP OF THE MORNING) -> TEST (LAST RACE LONDON'S CALLING),
+  each drawing its own stats in the info panel. Repro:
+  `THESEUS_INJECT_CLICK="395,148@20000;395,148@26000"` on /tmp/mm2g.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: scripted
+  surface closed; remaining budget goes to a final soak/sweep.
