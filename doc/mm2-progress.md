@@ -405,3 +405,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: find a
   scripted-survey blocker; live input stays blocked until the session
   runs with Accessibility permission.
+- 2026-09-14 live in-race display capture verified: What: the remaining
+  #4 item — a real on-screen in-race capture — is now done under scripted
+  driving: windowed run on the cloned install `/tmp/mm2g` (player2 slot
+  holds the default farclip=1000 DriverX cfg), `screencapture -l<winid>`
+  grabs the window's composited pixels even while the macOS screen-
+  recording prompt occludes it. Eight frames over ~50s of a London roam
+  all show correct presented output: textured sky/clouds, glass and
+  stone buildings, embankment wall, sidewalk, parked traffic, parking
+  meters, car shadow, damage decals on the cab. An earlier windowed run
+  on the real `game/` (test profile, farclip 7.8125) presented the
+  documented beige void + minimap pixel-identical to the headless frame
+  dump — so presentation == backbuffer on the live display, and the void
+  is the profile's draw distance, not a defect. Repro: windowed
+  `THESEUS_INJECT_CLICK="515,331;62,80;520,447;530,440"` +
+  `THESEUS_INJECT_HOLD="0x26@35000+90000;0x25@...;0x27@..."` on
+  `/tmp/mm2g` + `screencapture -x -l4322`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
+  Next: the only piece of #4 left is a human-driven live run (still
+  needs AX for that input to reach the window); scripted coverage of
+  every scripted-reachable screen is done.
