@@ -961,6 +961,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 DirectMusic `crve` channel automation: What: `crve` chunks
+  in style `LIST part`s (3,720 records across the shipped styles — pitch
+  bend, CC7 volume, CC10 pan, mostly instant steps) were dropped. They
+  now parse as `DMUS_IO_STYLECURVE` (28-byte DX7 form), schedule per lap
+  through `pattern_curves` filtered by the part's selected variation,
+  and fire in frame order alongside notes — each set updates the
+  pchannel state and resteers sounding voices (bend = ±2 semitones over
+  the 14-bit range, vol scales gain, pan splits L/R with center kept at
+  the old dual-mono loudness). Ramp (st!=en) curves emit their endpoint
+  as a second event; `DMUS_CURVE_RESET` emits `nResetValue` at
+  `duration+reset`. Repro: field dump of `mm2aud.ar`'s `*.sty` members +
+  new test `style_curves_parse_and_drive_channel_state` (parse →
+  schedule → voice resteer). Change: `win32/winapi/src/dmusic.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` — 240 winapi tests; headless smoke: PauseBreakDown
+  `curves=0` (its parts carry no curves this lap — path exercised, music
+  unchanged). Next: `rhtm` pattern-rhythm chunks — the only other
+  unparsed shipped chunk; assess whether any segment path consumes it.
 - 2026-09-14 style-note tick units: What: `DMUS_IO_STYLENOTE`
   `nTimeOffset`/`mtDuration` are MUSIC_TIME ticks (768/quarter), but the
   scheduler added the offset to `grid_start` in grid units and divided

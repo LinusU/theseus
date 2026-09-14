@@ -729,6 +729,34 @@ struct StyNote {
     playmode: u8,
 }
 
+/// One `crve` record of a style `LIST part` — the DX7-era
+/// `DMUS_IO_STYLECURVE` (28 bytes, no `wParamType`/`wMergeIndex`).
+struct StyCurve {
+    /// `mtGridStart` — grid position inside the part's measure grid.
+    grid_start: i32,
+    /// `dwVariation` — bitmask of which variations this curve plays on.
+    variation: u32,
+    /// `mtDuration` in music ticks (ramp length; 1 = step).
+    duration: i32,
+    /// `mtResetDuration` in music ticks after the curve ends.
+    reset_duration: i32,
+    /// `nTimeOffset` — tick offset applied to `mtGridStart`.
+    time_offset: i16,
+    /// `nStartValue`/`nEndValue`/`nResetValue` — 14-bit values.
+    start: i16,
+    end: i16,
+    reset: i16,
+    /// `bEventType` — `DMUS_CURVET_*`: 3 pitch bend, 4 MIDI CC.
+    etype: u8,
+    /// `bCurveShape` — ramp shape; unused (ramps are rare).
+    #[allow(dead_code)]
+    shape: u8,
+    /// `bCCData` — controller number for `DMUS_CURVET_CCCURVE`.
+    cc: u8,
+    /// `bFlags` — `DMUS_CURVE_RESET` (bit 0) sends `nResetValue`.
+    flags: u8,
+}
+
 /// A `LIST part` of a `RIFF DMST` document: `prth` id + `note` list.
 struct StyPart {
     /// `prth` `guidPartID` — patterns reference parts by this id.
@@ -743,6 +771,8 @@ struct StyPart {
     playmode: u8,
     /// `note` records.
     notes: Vec<StyNote>,
+    /// `crve` records — per-channel automation (bend/CC) the part runs.
+    curves: Vec<StyCurve>,
 }
 
 /// A `prfc` inside a pattern's `LIST pref`.
@@ -1173,6 +1203,7 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
         grids_per_beat: 2,
         playmode: 0,
         notes: Vec::new(),
+        curves: Vec::new(),
     };
     for (off, size) in each_chunk(data, start, end) {
         let body = off + 8;
@@ -1206,6 +1237,32 @@ fn parse_part(data: &[u8], start: usize, end: usize) -> StyPart {
                             music_value: u16::from_le_bytes(b[14..16].try_into().unwrap()),
                             velocity: b[16],
                             playmode: b[21],
+                        })
+                    })
+                    .collect();
+            }
+            b"crve" if size >= 4 => {
+                let rec = u32::from_le_bytes(data[body..body + 4].try_into().unwrap()) as usize;
+                if rec < 28 {
+                    continue;
+                }
+                let count = (size as usize - 4) / rec;
+                part.curves = (0..count.min(4096))
+                    .filter_map(|i| {
+                        let b = data.get(body + 4 + i * rec..body + 4 + i * rec + rec)?;
+                        Some(StyCurve {
+                            grid_start: i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                            variation: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                            duration: i32::from_le_bytes(b[8..12].try_into().unwrap()),
+                            reset_duration: i32::from_le_bytes(b[12..16].try_into().unwrap()),
+                            time_offset: i16::from_le_bytes(b[16..18].try_into().unwrap()),
+                            start: i16::from_le_bytes(b[18..20].try_into().unwrap()),
+                            end: i16::from_le_bytes(b[20..22].try_into().unwrap()),
+                            reset: i16::from_le_bytes(b[22..24].try_into().unwrap()),
+                            etype: b[24],
+                            shape: b[25],
+                            cc: b[26],
+                            flags: b[27],
                         })
                     })
                     .collect();
@@ -2415,6 +2472,51 @@ struct Event {
     pchannel: u32,
 }
 
+/// A scheduled channel-automation event — a `crve` curve's value change
+/// on one pchannel at one output frame.
+#[derive(Clone)]
+struct CurveEvent {
+    /// Frame the change applies at.
+    frame: u64,
+    /// `prfc` channel it targets.
+    pchannel: u32,
+    /// `DMUS_CURVET_*`: 3 pitch bend, 4 MIDI CC.
+    etype: u8,
+    /// CC number for `DMUS_CURVET_CCCURVE`.
+    cc: u8,
+    /// The value being set (14-bit for bends, 7-bit for CCs).
+    value: i16,
+}
+
+/// Per-pchannel automation state — the last values curves set.
+#[derive(Clone, Copy)]
+struct Chan {
+    /// 14-bit pitch bend; 8192 = center.
+    bend: u16,
+    /// CC7 channel volume.
+    vol: u8,
+    /// CC10 pan (0 left .. 127 right; 64 = center).
+    pan: u8,
+}
+
+impl Default for Chan {
+    fn default() -> Self {
+        Chan {
+            bend: 8192,
+            vol: 127,
+            pan: 64,
+        }
+    }
+}
+
+impl Chan {
+    /// Playback-rate multiplier for the bend (±2 semitones over the
+    /// 14-bit bend range).
+    fn bend_mult(&self) -> f64 {
+        2f64.powf((self.bend as f64 - 8192.0) / 8192.0 / 6.0)
+    }
+}
+
 /// A sounding note: a DLS wave resampled into the mix.
 struct Voice {
     /// Collection doc key holding the wave pool.
@@ -2424,10 +2526,18 @@ struct Voice {
     /// Fractional source position and per-output-frame step.
     pos: f64,
     step: f64,
+    /// `step` with the channel bend removed — bends re-derive from it.
+    base_step: f64,
     /// Output frames remaining.
     left: u64,
-    /// Velocity gain.
-    gain: f32,
+    /// Velocity gain (before channel volume).
+    vel_gain: f32,
+    /// Channel volume gain currently applied.
+    vol_gain: f32,
+    /// Pan position 0.0 left .. 1.0 right.
+    pan: f32,
+    /// `prfc` channel the note plays on — curves on it steer the voice.
+    pchannel: u32,
 }
 
 /// A playing segment's synth state.
@@ -2462,8 +2572,14 @@ struct Playing {
     events: Vec<Event>,
     /// Next event to trigger.
     next: usize,
+    /// Channel-automation events sorted by `frame`.
+    curves: Vec<CurveEvent>,
+    /// Next curve to apply.
+    next_curve: usize,
     /// Live voices.
     voices: Vec<Voice>,
+    /// Per-pchannel automation state — persists across laps.
+    chan: BTreeMap<u32, Chan>,
 }
 
 /// Segments the sequencer is currently rendering.
@@ -2552,7 +2668,9 @@ fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
     let frames = w.data_len as u64 / (w.bits.max(8) / 8) as u64 / w.channels.max(1) as u64;
     // DLS tuning: unity note + fine tune (cents) → playback rate.
     let cents = (event.pitch as f64 - region.unity_note as f64) * 100.0 + region.fine_tune as f64;
-    let step = w.rate as f64 * 2f64.powf(cents / 1200.0) / SYNTH_RATE as f64;
+    let base_step = w.rate as f64 * 2f64.powf(cents / 1200.0) / SYNTH_RATE as f64;
+    let chan = *seg.chan.get(&event.pchannel).unwrap_or(&Chan::default());
+    let step = base_step * chan.bend_mult();
     // Sound the shorter of the note's duration and the wave's length.
     let wave_frames = (frames as f64 / step) as u64;
     let left = event.dur.min(wave_frames);
@@ -2564,9 +2682,36 @@ fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
         wave,
         pos: 0.0,
         step,
+        base_step,
         left,
-        gain: event.vel as f32 / 127.0 * 0.35,
+        vel_gain: event.vel as f32 / 127.0 * 0.35,
+        vol_gain: chan.vol as f32 / 127.0,
+        pan: chan.pan as f32 / 127.0,
+        pchannel: event.pchannel,
     });
+}
+
+/// Apply one channel-automation event: record the channel state and
+/// retune/rebalance every voice currently sounding on it.
+fn apply_curve(seg: &mut Playing, ev: &CurveEvent) {
+    let chan = seg.chan.entry(ev.pchannel).or_default();
+    match ev.etype {
+        // DMUS_CURVET_PBCURVE: 14-bit bend, 8192 = center.
+        3 => chan.bend = ev.value.clamp(0, 16383) as u16,
+        // DMUS_CURVET_CCCURVE: a MIDI controller set.
+        4 => match ev.cc {
+            7 => chan.vol = ev.value.clamp(0, 127) as u8,
+            10 => chan.pan = ev.value.clamp(0, 127) as u8,
+            _ => return,
+        },
+        _ => return,
+    }
+    let chan = *chan;
+    for v in seg.voices.iter_mut().filter(|v| v.pchannel == ev.pchannel) {
+        v.step = v.base_step * chan.bend_mult();
+        v.vol_gain = chan.vol as f32 / 127.0;
+        v.pan = chan.pan as f32 / 127.0;
+    }
 }
 
 /// The variation a part plays on `lap`: `DMUS_VARIATIONT_SEQUENTIAL`
@@ -2674,6 +2819,61 @@ fn pattern_events(
     }
     events.sort_by_key(|e| e.frame);
     events
+}
+
+/// A pattern's channel-automation events for one lap: each part's `crve`
+/// curves whose `dwVariation` covers the part's selected variation, as
+/// value-set events on the part's pchannel. Step curves emit one event;
+/// ramps emit their start then their end; a `DMUS_CURVE_RESET` curve also
+/// emits `nResetValue` `mtResetDuration` ticks after it ends.
+fn pattern_curves(
+    sty: &Doc,
+    pattern: &StyPattern,
+    tempo: f64,
+    seg: u32,
+    lap: u32,
+) -> Vec<CurveEvent> {
+    let mut curves = Vec::new();
+    let tick_frame = |t: i64| (t.max(0) as f64 / 768.0 / (tempo / 60.0) * SYNTH_RATE as f64) as u64;
+    for (pi, pref) in pattern.parts.iter().enumerate() {
+        let Some(part) = sty.parts.iter().find(|p| p.id == pref.part_id) else {
+            continue;
+        };
+        if part.curves.is_empty() {
+            continue;
+        }
+        let key = if pref.lock & 0x7f != 0 {
+            (pref.lock & 0x7f) as u32
+        } else {
+            pi as u32 ^ seg
+        };
+        let vmask = variation_mask(part, pref.variation_mode, key, lap);
+        let ticks_per_grid = 768 / part.grids_per_beat.max(1) as i64;
+        for c in &part.curves {
+            if c.variation & vmask == 0 {
+                continue;
+            }
+            let start = c.grid_start as i64 * ticks_per_grid + c.time_offset as i64;
+            let mut push = |frame: i64, value: i16| {
+                curves.push(CurveEvent {
+                    frame: tick_frame(frame),
+                    pchannel: pref.pchannel,
+                    etype: c.etype,
+                    cc: c.cc,
+                    value,
+                });
+            };
+            push(start, c.start);
+            if c.end != c.start {
+                push(start + c.duration as i64, c.end);
+            }
+            if c.flags & 1 != 0 && c.reset_duration > 0 {
+                push(start + c.duration as i64 + c.reset_duration as i64, c.reset);
+            }
+        }
+    }
+    curves.sort_by_key(|e| e.frame);
+    curves
 }
 
 /// The tempo in force at `tick`: the last `tetr` item at or before it,
@@ -2787,6 +2987,7 @@ fn build_playing(
 ) -> Option<Playing> {
     let pattern = pick_pattern(sty, motif, groove.0, groove.1, seg)?;
     let mut events = pattern_events(sty, pattern, chords, tempo, seg, 0);
+    let mut curves = pattern_curves(sty, pattern, tempo, seg, 0);
     let loop_frames = pattern_loop_frames(pattern, tempo);
     // Sequence-track notes are absolute segment ticks — lap 0 covers
     // [0, lap_ticks), or everything when the pattern plays once.
@@ -2797,13 +2998,15 @@ fn build_playing(
     };
     events.extend(seq_events(seq, 0, lap_ticks, tempo));
     events.sort_by_key(|e| e.frame);
+    curves.sort_by_key(|e| e.frame);
     if events.is_empty() {
         return None;
     }
     log::debug!(
-        "dmusic playing seg={seg:#x} pattern={:?} events={} loop={}f tempo={tempo}",
+        "dmusic playing seg={seg:#x} pattern={:?} events={} curves={} loop={}f tempo={tempo}",
         pattern.name,
         events.len(),
+        curves.len(),
         loop_frames
     );
     Some(Playing {
@@ -2820,7 +3023,10 @@ fn build_playing(
         laps: 0,
         events,
         next: 0,
+        curves,
+        next_curve: 0,
         voices: Vec::new(),
+        chan: BTreeMap::new(),
     })
 }
 
@@ -2939,15 +3145,44 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
     let len = mixed.len() as u64;
     for seg in playing.iter_mut() {
         let end = seg.pos + len;
-        while seg.next < seg.events.len() && seg.events[seg.next].frame < end {
-            let event = seg.events[seg.next].clone();
-            spawn_voice(seg, &event, &docs);
-            seg.next += 1;
+        // Notes and channel curves fire in frame order — a voice spawned
+        // mid-chunk picks up the channel state as of its own start frame.
+        loop {
+            let note = seg.events.get(seg.next).map(|e| e.frame);
+            let curve = seg.curves.get(seg.next_curve).map(|c| c.frame);
+            match (note, curve) {
+                (Some(n), Some(c)) if c <= n => {
+                    if c >= end {
+                        break;
+                    }
+                    let ev = seg.curves[seg.next_curve].clone();
+                    seg.next_curve += 1;
+                    apply_curve(seg, &ev);
+                }
+                (Some(n), _) => {
+                    if n >= end {
+                        break;
+                    }
+                    let event = seg.events[seg.next].clone();
+                    seg.next += 1;
+                    spawn_voice(seg, &event, &docs);
+                }
+                (None, Some(c)) => {
+                    if c >= end {
+                        break;
+                    }
+                    let ev = seg.curves[seg.next_curve].clone();
+                    seg.next_curve += 1;
+                    apply_curve(seg, &ev);
+                }
+                (None, None) => break,
+            }
         }
         seg.pos = end;
         while seg.loop_frames != 0 && seg.pos >= seg.loop_frames {
             seg.pos -= seg.loop_frames;
             seg.next = 0;
+            seg.next_curve = 0;
             seg.laps += 1;
             if seg.laps > seg.repeats {
                 // Past the repeat count: schedule nothing more; voices already
@@ -2979,6 +3214,7 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                 }
                 if let Some(pattern) = pick_pattern(sty, seg.motif, groove, range, seg.seg) {
                     let mut ev = pattern_events(sty, pattern, chords, seg.tempo, seg.seg, seg.laps);
+                    let mut cv = pattern_curves(sty, pattern, seg.tempo, seg.seg, seg.laps);
                     let new_loop = pattern_loop_frames(pattern, seg.tempo);
                     // Sequence-track notes landing in this lap's tick
                     // window join its event list.
@@ -2991,8 +3227,10 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                         ev.extend(seq_events(&sdoc.seq, tick, lap_ticks, seg.tempo));
                     }
                     ev.sort_by_key(|e| e.frame);
+                    cv.sort_by_key(|e| e.frame);
                     if !ev.is_empty() {
                         seg.events = ev;
+                        seg.curves = cv;
                         seg.loop_frames = new_loop;
                     }
                 }
@@ -3011,9 +3249,10 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                     voice.left = 0;
                     break;
                 };
-                let s = s * voice.gain;
-                slot.0 += s;
-                slot.1 += s;
+                let s = s * voice.vel_gain * voice.vol_gain;
+                // Linear pan scaled so center keeps dual-mono loudness.
+                slot.0 += s * (1.0 - voice.pan) * 2.0;
+                slot.1 += s * voice.pan * 2.0;
                 voice.pos += voice.step;
                 voice.left -= 1;
             }
@@ -6325,6 +6564,7 @@ mod tests {
             grids_per_beat: 2,
             playmode: 0x0e,
             notes: vec![note(1), note(2), note(u32::MAX)],
+            curves: Vec::new(),
         };
         // Sequential: lap 0 -> variation 1, lap 1 -> variation 2, then wraps.
         assert_eq!(variation_mask(&part, 0, 0, 0), 1);
@@ -6367,6 +6607,7 @@ mod tests {
                     velocity: 100,
                     playmode: 0x0e,
                 }],
+                curves: Vec::new(),
             }],
             ..Doc::default()
         };
@@ -6393,6 +6634,159 @@ mod tests {
         assert_eq!(ev[0].frame, 27562);
         // 192 ticks = 0.25 beats at 120 bpm = 0.125 s = 5512 frames.
         assert_eq!(ev[0].dur, 5512);
+    }
+
+    #[test]
+    fn style_curves_parse_and_drive_channel_state() {
+        // `crve` records are DX7-era DMUS_IO_STYLECURVE items (28 bytes):
+        // grid position, variation mask, durations in ticks, start/end/
+        // reset values, and a type/CC pair. A step emits one event; a
+        // ramp emits start+end; DMUS_CURVE_RESET emits the reset value.
+        let mut prth = vec![4u8, 4, 2, 0];
+        prth.resize(0x9a, 0);
+        prth[150] = 0x0e;
+        let mut crve = 28u32.to_le_bytes().to_vec();
+        let mut rec = |gs: i32,
+                       var: u32,
+                       dur: i32,
+                       rst: i32,
+                       st: i16,
+                       en: i16,
+                       rv: i16,
+                       ty: u8,
+                       cc: u8,
+                       fl: u8| {
+            crve.extend_from_slice(&gs.to_le_bytes()); // mtGridStart
+            crve.extend_from_slice(&var.to_le_bytes()); // dwVariation
+            crve.extend_from_slice(&dur.to_le_bytes()); // mtDuration
+            crve.extend_from_slice(&rst.to_le_bytes()); // mtResetDuration
+            crve.extend_from_slice(&0i16.to_le_bytes()); // nTimeOffset
+            crve.extend_from_slice(&st.to_le_bytes()); // nStartValue
+            crve.extend_from_slice(&en.to_le_bytes()); // nEndValue
+            crve.extend_from_slice(&rv.to_le_bytes()); // nResetValue
+            crve.extend_from_slice(&[ty, 1, cc, fl]); // type/shape/cc/flags
+        };
+        rec(0, 1, 1, 0, 120, 120, 0, 4, 7, 0); // step: vol=120
+        rec(8, 1, 192, 0, 0, 127, 0, 4, 10, 0); // ramp: pan 0->127
+        rec(4, 2, 1, 96, 7000, 7000, 8192, 3, 0, 1); // bend + reset (var 2)
+        // parse_part sees the chunk list following the `part` list tag.
+        let mut data = vec![0u8; 8];
+        let mut push = |tag: &[u8; 4], body: &[u8]| {
+            data.extend_from_slice(tag);
+            data.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            data.extend_from_slice(body);
+        };
+        // A variation-1 note in the part makes variation 1 the lap-0 pick.
+        let mut note = 22u32.to_le_bytes().to_vec();
+        note.extend_from_slice(&0i32.to_le_bytes());
+        note.extend_from_slice(&1u32.to_le_bytes());
+        note.extend_from_slice(&0x80i32.to_le_bytes());
+        note.extend_from_slice(&0i16.to_le_bytes());
+        note.extend_from_slice(&0x3000u16.to_le_bytes());
+        note.extend_from_slice(&[0x77, 0, 0, 0, 0, 0x0e]);
+        push(b"prth", &prth);
+        push(b"note", &note);
+        push(b"crve", &crve);
+        let part = parse_part(&data, 8, data.len());
+        assert_eq!(part.curves.len(), 3);
+        assert_eq!(part.curves[2].reset, 8192);
+        assert_eq!(part.curves[2].flags, 1);
+
+        let pattern = StyPattern {
+            name: "p".into(),
+            measures: 1,
+            embellishment: 0,
+            groove_bottom: 0,
+            groove_top: 255,
+            measure_grids: 8,
+            grids_per_beat: 2,
+            motif: false,
+            parts: vec![StyPartRef {
+                part_id: part.id,
+                pchannel: 0,
+                lock: 0,
+                level: 0,
+                variation_mode: 0,
+            }],
+        };
+        let sty = Doc {
+            parts: vec![part],
+            ..Doc::default()
+        };
+        // Lap 0 picks variation 1: the var-2 bend stays silent.
+        let cv = pattern_curves(&sty, &pattern, 120.0, 0, 0);
+        assert_eq!(cv.len(), 3); // vol step + pan ramp start/end
+        assert_eq!(cv[0].value, 120);
+        assert_eq!(cv[1].value, 0);
+        assert_eq!(cv[2].value, 127);
+        // 192-tick ramp at 120 bpm = 0.125 s = 5512 frames.
+        assert_eq!(cv[2].frame - cv[1].frame, 5512);
+
+        // apply_curve stores the state and resteers sounding voices.
+        let mut seg = Playing {
+            seg: 0,
+            sty: 0,
+            chord_doc: 0,
+            port: 0,
+            tempo: 120.0,
+            motif: None,
+            elapsed: 0,
+            pos: 0,
+            loop_frames: 0,
+            repeats: 0,
+            laps: 0,
+            events: Vec::new(),
+            next: 0,
+            curves: Vec::new(),
+            next_curve: 0,
+            voices: vec![Voice {
+                doc: 0,
+                wave: 0,
+                pos: 0.0,
+                step: 0.5,
+                base_step: 0.5,
+                left: 100,
+                vel_gain: 0.3,
+                vol_gain: 1.0,
+                pan: 0.5,
+                pchannel: 0,
+            }],
+            chan: BTreeMap::new(),
+        };
+        apply_curve(
+            &mut seg,
+            &CurveEvent {
+                frame: 0,
+                pchannel: 0,
+                etype: 4,
+                cc: 7,
+                value: 64,
+            },
+        );
+        assert!((seg.voices[0].vol_gain - 64.0 / 127.0).abs() < 1e-6);
+        apply_curve(
+            &mut seg,
+            &CurveEvent {
+                frame: 0,
+                pchannel: 0,
+                etype: 3,
+                cc: 0,
+                value: 16383,
+            },
+        );
+        assert!(seg.voices[0].step > 0.5, "bend up raises the step");
+        // A full-left pan silences the right channel.
+        apply_curve(
+            &mut seg,
+            &CurveEvent {
+                frame: 0,
+                pchannel: 0,
+                etype: 4,
+                cc: 10,
+                value: 0,
+            },
+        );
+        assert_eq!(seg.voices[0].pan, 0.0);
     }
 
     /// Wrap `DMTK` track bodies into a `RIFF DMSG > LIST trkl` document.
