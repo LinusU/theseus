@@ -540,3 +540,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: in-race
   corner-button hitbox source, transient magenta frame.
+- 2026-09-14 in-race corner buttons + ESC toggle verified working:
+  What: the "corner-button input asymmetry" observation was missed
+  clicks, not a defect — with mtime-anchored frame timing, RESUME
+  DRIVING (410,408) resumed the race ~1s after the click, the audio
+  panel's CANCEL (205,409) closed the panel back to the OPTIONS
+  submenu, (430,409) hit PREVIOUS MENU returning to the pause menu,
+  and ESC toggles the pause panel (open at 62s, closed at 70s,
+  reopened at 78s). Hitboxes match the drawn boxes; no missing
+  button art is requested (only the 3 known nodeGetBitmap names,
+  none pause-related). Repro: SF cruise + `0x1b@62000` + clicks
+  `320,160@70000;320,141@78000;205,409@86000;430,409@94000` and a
+  separate `0x1b@70000,0x1b@78000` toggle run on /tmp/mm2g. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: transient magenta
+  frame at menu->loading transition; then the scripted surface is
+  truly closed.
