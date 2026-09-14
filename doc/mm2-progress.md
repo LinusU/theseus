@@ -1096,3 +1096,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — 243 winapi tests. Next: embellishment END patterns at
   segment transitions (14 shipped); live-display verification still
   blocked on environment.
+- 2026-09-14 Embellishment END patterns audited — unreachable content:
+  What: a 150s headless race run (`winapi::dmusic=debug`) shows the game
+  transitions songs with plain `PlaySegment` flags `0x1000` (BEAT) for
+  primaries and `0x1080` (BEAT|SECONDARY) for the motif one-shot — no
+  `Composer::AutoTransition`/`ComposeTransition`, no `PlaySegmentEx`,
+  and all 256 `cmnd` records across 54 shipped segments are
+  `bCommand=0` (groove) so no segment requests an embellishment either.
+  The 14 `embellishment=8` (END) patterns have no driver in MM2; the
+  DX7 `PlaySegment` surface has no autotransition flag. GetMotif
+  "BigAir" correctly matches no shipped motif (motifs are '17',
+  'Track-1', 'CarHorn', '18') and the empty segment plays silence as
+  authored. Repro: `/tmp/mm2-race2.log` dmusic trace. Change: PlaySegment
+  debug line logs `dwFlags`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: beat
+  alignment of queued segments (BEAT starts immediately today — cosmetic
+  timing only); live-display verification still blocked on environment.

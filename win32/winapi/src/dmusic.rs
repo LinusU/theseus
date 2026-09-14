@@ -1949,6 +1949,7 @@ pub mod performance {
         let return_addr = ctx.memory.read::<u32>(esp);
         let this = ctx.memory.read::<u32>(esp.wrapping_add(4));
         let segment = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        let flags = ctx.memory.read::<u32>(esp.wrapping_add(12));
         let pp_segment_state = ctx.memory.read::<u32>(esp.wrapping_add(24));
         let mut ret = S_OK;
         if pp_segment_state != 0 {
@@ -1968,7 +1969,9 @@ pub mod performance {
         if ret == S_OK && segment != 0 {
             super::start_playing(ctx, this, segment);
         }
-        log::debug!("dmusic PlaySegment seg={segment:#x} (ret={return_addr:#x}) = {ret:#x}");
+        log::debug!(
+            "dmusic PlaySegment seg={segment:#x} flags={flags:#x} (ret={return_addr:#x}) = {ret:#x}"
+        );
         ctx.cpu.regs.eax = ret;
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(7 * 4);
         ctx.indirect(return_addr)
