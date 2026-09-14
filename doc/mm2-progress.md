@@ -955,3 +955,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 DirectMusic notification stubs proved dead code: What:
+  traced the game's notification path — the music manager creates an
+  event (`CreateEventA` at `0x51614b`, stored at `mgr+0x2c`), calls
+  `SetNotificationHandle` + `AddNotificationType(&d2ac2899 =
+  GUID_DirectMusicAllTypes)` on the performance, and spawns a thread
+  (`0x517040`) that waits `INFINITE` on the event then calls
+  `x5162b0`, which does `GetNotificationPMsg` -> `FreePMsg` and
+  nothing else: every notification is freed unread. The
+  `SetNotificationHandle`/`AddNotificationType`/`GetNotificationPMsg`
+  stubs are therefore complete for MM2 — signalling the event would
+  only run a drain loop. Repro: `RUST_LOG=warn,winapi::dmusic=debug`
+  cruise run -> `*_stub` calls at ret addrs `0x5161b3`/`0x5161d9`,
+  disassembled `x516166`/`x517040`/`x5162b0`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: remaining dmusic
+  stubs are all unreachable or return-only; DirectMusic surface is
+  done for MM2.
