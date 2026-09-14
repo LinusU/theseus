@@ -19,6 +19,7 @@ for w in list {
     guard let owner = w[kCGWindowOwnerPID as String] as? NSNumber, owner.int32Value == pid else {
         continue
     }
+    let id = w[kCGWindowNumber as String] as? Int ?? 0
     let name = w[kCGWindowName as String] as? String ?? ""
     let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
     let x = b["X"] as? Double ?? 0
@@ -26,6 +27,8 @@ for w in list {
     let wd = b["Width"] as? Double ?? 0
     let h = b["Height"] as? Double ?? 0
     let layer = w[kCGWindowLayer as String] as? Int ?? 0
-    out.append("\"\(name)\" @\(Int(x)),\(Int(y)) \(Int(wd))x\(Int(h)) L\(layer)")
+    // The id feeds `screencapture -l<id>`, which captures the window's own
+    // composited pixels even while another window or dialog covers it.
+    out.append("\"\(name)\" @\(Int(x)),\(Int(y)) \(Int(wd))x\(Int(h)) L\(layer) #\(id)")
 }
 print(out.isEmpty ? "no-window" : out.joined(separator: "; "))

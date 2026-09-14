@@ -332,3 +332,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   EVERY=60 THESEUS_INJECT_CLICK="515,331;62,122;520,447;530,440"` on
   /tmp/mm2g. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
   files, whitespace)` (prior run). Next: scripted surface closed.
+- 2026-09-14 probe-windows reports CGWindowID for screencapture -l:
+  What: the CGWindowList sampler now prints each window's `kCGWindowNumber`
+  (`#<id>` suffix) so a live capture can target the game window directly —
+  `screencapture -x -l<id>` returns the window's composited pixels even
+  while the macOS screen-recording prompt or another window occludes it,
+  which is how the live in-race captures above were taken. Repro:
+  `xcrun swiftc -O out/mm2/probe-windows.swift` compiles; earlier run
+  produced `id=4322 "Midtown Madness 2" @400,193 640x512 L0`.
+  Change: `out/mm2/probe-windows.swift`. Check: `check.sh: OK (fmt 0
+  files, build mm2, whitespace)`. Next: final smoke; scripted surface
+  closed, live input still needs AX.
