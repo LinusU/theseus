@@ -1235,3 +1235,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)` (prior run). Next: CREATE NEW DRIVER text entry
   (WM_CHAR path) and MULTIPLAYER lobby survey.
+- 2026-09-14 CREATE NEW DRIVER text entry verified: What: the boot lands
+  on the combined SELECT DRIVER + main menu (TEST profile, AMATEUR,
+  LAST RACE CRUISE, LAST VEHICLE FORD MUSTANG FASTBACK — all rendering);
+  clicking CREATE NEW DRIVER at (95,185) opens the ENTER NEW DRIVER NAME
+  dialog, and injected letter keys D/E/V/I/N arrive as WM_CHAR and render
+  as "DEVIN" in the field; AMATEUR/PROFESSIONAL radios and CANCEL/DONE
+  draw correctly. Repro: `THESEUS_HEADLESS=1` frame dumps +
+  `THESEUS_INJECT_CLICK="95,185"@9s` + `0x44,0x45,0x56,0x49,0x4e@14-16s`.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` (prior run). Next: MULTIPLAYER lobby survey and OPTIONS
+  screens; the dialog was left unconfirmed so no profile file was
+  written under game/.
