@@ -499,3 +499,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` (prior run; doc-only). Next: remaining passes could pin
   the corner-button hitbox source or cover WEATHER (fog/rain states) —
   scripted coverage is otherwise complete.
+- 2026-09-14 combo-control model refined + WEATHER probe inconclusive:
+  What: probing WEATHER showed the field is NOT like LOCATION — its
+  value-text click produces no list; only LOCATION and RACE NAME open
+  dropdowns, while TIME OF DAY/WEATHER spin in place via the chevron
+  (~518 on the narrow fields vs ~625 on RACE NAME). `doc/mm2.md`
+  updated to say which fields open lists. The earlier SUNSET in-race
+  result stands as a TOD-chevron change, but a WEATHER chevron probe
+  (3 clicks at 518,292) produced no obvious fog/rain under dusk
+  lighting — inconclusive whether it cycled; per-run TOD resets to
+  MORNING for killed runs. Change: `doc/mm2.md`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)` (prior run; doc-only).
+  Next: WEATHER still unverified — needs a confirmed chevron/dropdown
+  target or a clearer day scene; scripted coverage otherwise complete.
