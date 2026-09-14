@@ -961,6 +961,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 DLS `wsmp` attenuation applied: What: 26 of ~750 shipped
+  waves carry `lAttenuation` (in 1/65536 dB — down to -60dB), which was
+  ignored so quiet samples played at full gain. Folded into `vel_gain`
+  (`10^(atten/65536/20)`) at spawn so curve-driven CC7 volume still
+  composes on top. Repro: archive scan of `mm2aud.ar`'s 14 `DLS `
+  collections. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`
+  — 241 tests. Next: `art1` articulation (268 shipped envelope blocks)
+  is the remaining ignored synthesis data — notes currently play without
+  ADSR so they cut hard at their end.
 - 2026-09-14 DirectMusic voices were mixed in the wrong scale —
   **silent since the mixer landed**. What: `mix_frames` added voice
   samples as normalized floats (±1 after `i16/32768`), while the

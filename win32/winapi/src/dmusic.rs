@@ -702,6 +702,8 @@ struct DlsWave {
     bits: u16,
     /// `wsmp` loop `(start, length)` in samples, when present.
     wave_loop: Option<(u32, u32)>,
+    /// `wsmp` `lAttenuation` — 1/65536 dB; negative values attenuate.
+    atten: i32,
     /// Byte range of the PCM payload (`data` chunk) within `Doc::data`.
     data_off: usize,
     data_len: usize,
@@ -1441,6 +1443,7 @@ fn parse_dls(doc: &mut Doc, data: &[u8]) {
             rate: 0,
             bits: 0,
             wave_loop: None,
+            atten: 0,
             data_off: 0,
             data_len: 0,
         };
@@ -1454,6 +1457,7 @@ fn parse_dls(doc: &mut Doc, data: &[u8]) {
                     wave.bits = u16::from_le_bytes(data[body + 14..body + 16].try_into().unwrap());
                 }
                 b"wsmp" if size >= 0x24 => {
+                    wave.atten = i32::from_le_bytes(data[body + 8..body + 12].try_into().unwrap());
                     // WSMPL (20 bytes) then LOOP: cbSize, ulLoopType,
                     // ulLoopStart, ulLoopLength.
                     let loop_start =
@@ -2705,7 +2709,8 @@ fn spawn_voice(seg: &mut Playing, event: &Event, docs: &BTreeMap<u32, Doc>) {
         step,
         base_step,
         left,
-        vel_gain: event.vel as f32 / 127.0 * 0.35,
+        // wsmp attenuation is 1/65536 dB — negative values quiet the wave.
+        vel_gain: event.vel as f32 / 127.0 * 0.35 * 10f32.powf(w.atten as f32 / (65536.0 * 20.0)),
         vol_gain: chan.vol as f32 / 127.0,
         pan: chan.pan as f32 / 127.0,
         pchannel: event.pchannel,
