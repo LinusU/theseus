@@ -586,3 +586,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: driver-switch chevrons; scripted surface
   nearly closed.
+- 2026-09-14 RAINING weather verified in-race: What: a third
+  distinct weather state — the WEATHER dropdown committed RAINING
+  (item at ~y=380 of the open list; y=370 lands on FOGGY) and the
+  London roam renders a dark storm sky, distinct from CLEAR's blue
+  and FOGGY's uniform grey-white. The cab spent the run wedged on
+  the embankment wall so rain particles weren't observable, but the
+  committed state + distinct sky closes the weather axis. Repro:
+  `62,73@26000;480,299@34000;435,380@42000;535,447@50000;
+  530,440@58000` + `0x28@15000,0x0d@17500` on /tmp/mm2g ->
+  `GAMETYPE: roam`, `Loading level 'london'`, WEATHER=RAINING.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: in-race
+  aux keys (Q full-screen map / E zoom / F rotate / H HUD) +
+  CLOUDY, the last unverified weather.
