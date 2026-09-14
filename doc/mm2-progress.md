@@ -469,3 +469,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   0x48@85000"` roam. Change: `doc/mm2-progress.md`. Check: `check.sh:
   OK (fmt 0 files, whitespace)`. Next: retry camera keys on a car that
   stays upright, or find a new blocker class.
+- 2026-09-14 in-race input is pure DirectInput; camera keys inert in
+  roam: What: traced a roam under `THESEUS_TRACE=user32/input,dinput` —
+  the game polls `GetDeviceState` (1898x) and `GetDeviceData` (954x),
+  never `GetAsyncKeyState`/`GetKeyState`, and sets DIPROP_BUFFERSIZE
+  (rguidProp=1) on its input devices, so injected keys reach it via the
+  DI scancode state + event buffer (ESC/arrows/TAB all demonstrably
+  act). Repeated C (CHANGE CAMERA) and V (THRILL CAM) taps — the real
+  bindings read off the CUSTOMIZE CONTROLS screen — produced no visible
+  change in a parked CRUISE roam across ~40s of frames; delivery is
+  verified, so this is game-side (roam has one cam or cam change is
+  mode-gated), not an emulator gap. Repro: headless roam on /tmp/mm2g +
+  `THESEUS_INJECT_VKEY="0x43@42000,...,0x0f@57000,0x56@62000,0x56@67000"`.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` (prior run). Next: remap-dialog row capture is a second
+  still-unverified path; otherwise the scripted surface is closed.
