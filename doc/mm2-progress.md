@@ -1342,3 +1342,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
   (prior run). Next: key delivery still needs a session with
   Accessibility permission; everything else in the pass list is done.
+- 2026-09-14 probe window sampling works without Accessibility: What:
+  `probe-input.sh`'s window enumeration used System Events, which returns
+  `no-accessibility-permission` when AX is absent; added
+  `out/mm2/probe-windows.swift` — a CGWindowList sampler (no AX needed)
+  compiled once at probe start and used as the fallback — so the probe
+  now reports the real window: `"Midtown Madness 2" @400,193 640x512 L0`.
+  Repro: `out/mm2/probe-input.sh 20` -> window line populated under the
+  same session that previously showed `no-accessibility-permission`.
+  Change: `out/mm2/probe-input.sh`, `out/mm2/probe-windows.swift`.
+  Check: `check.sh: OK (fmt 0 files, build mm2, whitespace)`. Next: key
+  delivery still needs AX; the probe now reports window geometry
+  regardless.

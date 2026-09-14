@@ -28,6 +28,17 @@ log="$(mktemp -t mm2-probe).log"
 printf 'game log: %s\n' "$log"
 printf 'running for %ds: click the game window, then press arrow keys / Enter / Esc\n' "$seconds"
 
+# Window enumeration fallback for hosts without Accessibility permission:
+# CGWindowList needs none, so build the helper once up front when swiftc is
+# available (empty when it is not, e.g. CLT-only hosts still get the AX path).
+winprobe=""
+if command -v xcrun >/dev/null 2>&1 && xcrun swiftc -version >/dev/null 2>&1; then
+    winprobe="$(mktemp -t mm2-winprobe)"
+    rm -f "$winprobe"
+    xcrun swiftc -O out/mm2/probe-windows.swift -o "$winprobe" 2>/dev/null \
+        || winprobe=""
+fi
+
 env "$@" RUST_LOG='warn,winapi=info' THESEUS_TRACE=wm \
     THESEUS_MISSING_ADDRS=out/mm2/missing.txt \
     ./target/fast/mm2 game > "$log" 2>&1 &
@@ -47,7 +58,14 @@ sample() {
     werr=$?
     if (( werr != 0 )); then
         case "$windows" in
-            *"assistive access"*|*"-1728"*) windows="no-accessibility-permission" ;;
+            *"assistive access"*|*"-1728"*)
+                if [[ -n "$winprobe" ]]; then
+                    # CGWindowList needs no Accessibility permission.
+                    windows="$("$winprobe" "$pid" 2>/dev/null)"
+                    windows="${windows:-no-window}(CGWindowList, no AX)"
+                else
+                    windows="no-accessibility-permission"
+                fi ;;
             *"Can't get process"*) windows="no-window" ;;
             *) windows="error:$windows" ;;
         esac
