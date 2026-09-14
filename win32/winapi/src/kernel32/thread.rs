@@ -492,6 +492,44 @@ mod tests {
     }
 
     #[test]
+    fn interlocked_ops_wrap_and_share_across_threads() {
+        use crate::Ptr;
+
+        // Wrapping semantics the guest relies on: a refcount at i32::MAX
+        // that a racing AddRef bumps past, and the decrement that frees at 0.
+        let mut ctx = context();
+        ctx.memory.write::<i32>(0x1000, i32::MAX);
+        assert_eq!(InterlockedIncrement(&mut ctx, Ptr::new(0x1000)), i32::MIN);
+        assert_eq!(InterlockedDecrement(&mut ctx, Ptr::new(0x1000)), i32::MAX);
+
+        // Two guest threads racing the same refcount cell must not lose an
+        // update — a lost decrement makes two releasers both observe zero
+        // and double-free the object. unsafe_clone aliases the buffer the
+        // way real guest threads share memory.
+        let mut peers: Vec<Context> = (0..4)
+            .map(|_| Context {
+                cpu: CPU::default(),
+                thread_handle: 0,
+                thread_id: 0,
+                memory: ctx.memory.unsafe_clone(),
+                blocks: &[],
+                cache: BlockCache::default(),
+                recent: [Context::return_from_x86; 4],
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for mut peer in peers.drain(..) {
+                s.spawn(move || {
+                    for _ in 0..1000 {
+                        InterlockedIncrement(&mut peer, Ptr::new(0x1000));
+                    }
+                });
+            }
+        });
+        assert_eq!(ctx.memory.read::<i32>(0x1000), i32::MAX.wrapping_add(4000));
+    }
+
+    #[test]
     fn init_thread_sets_tib_stack_bounds() {
         ensure_test_state();
         // The thread setup needs room for the TEB plus the 64 KiB stack.

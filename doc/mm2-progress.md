@@ -1173,3 +1173,11 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build mm2,
   whitespace)`. Next: re-run to see whether the atomic refcount removes
   the crash; if it recurs, the wider dump shows the node's +0xC8 list.
+- 2026-09-14 Interlocked atomicity test: What: added a test proving
+  InterlockedIncrement/Decrement are atomic across guest threads —
+  4 threads x 1000 increments on one cell land exactly, plus i32
+  wrapping (MAX->MIN) — the property that prevents a refcount
+  double-free when two threads release the last reference.
+  Change: `win32/winapi/src/kernel32/thread.rs`. Check: `check.sh: OK
+  (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`.
+  Next: race-entry crash repro continues; ~15 clean runs post-fix.
