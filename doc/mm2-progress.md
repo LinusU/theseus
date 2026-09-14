@@ -1194,3 +1194,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build mm2,
   whitespace)`. Next: open items are live-input/graphics verification
   (needs a display) and the results-screen navigation control.
+- 2026-09-14 post-race navigation verified: What: the EVENT/CRASH-COURSE
+  RESULTS screen renders (bitmap font) and its right-column buttons work —
+  clicking "BACK TO SCHOOL" at ~(490,195) navigates back to the
+  crash-course setup menu (`Lobby interface created`, heap 12.3M->3.1M).
+  The earlier soak's non-navigating clicks at y~455 simply missed the
+  buttons, which sit at y~95-240. Repro: scripted race to results then
+  click (490,195) -> setup menu. Change: none (docs). Check: `check.sh:
+  OK (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`
+  (prior run). Next: open items are live-input/graphics verification
+  (needs a display).
