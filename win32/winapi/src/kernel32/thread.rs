@@ -24,6 +24,10 @@ struct CriticalSectionState {
 static CRITICAL_SECTIONS: LazyLock<Mutex<HashMap<u32, Arc<CriticalSection>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Guest stack size for the initial and created threads: the 1 MiB reserve
+/// the SDK linker writes as the default SizeOfStackReserve.
+const DEFAULT_STACK_SIZE: u32 = 1 << 20;
+
 fn critical_section(addr: u32) -> Arc<CriticalSection> {
     let mut sections = CRITICAL_SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     sections
@@ -153,7 +157,11 @@ impl kernel32::State {
         teb.Tib._Self = teb_addr;
         ctx.cpu.regs.fs_base = teb_addr;
 
-        let stack_size = 64 << 10;
+        // Windows commits the initial thread to the PE's SizeOfStackReserve,
+        // whose SDK default is 1 MiB. A 64 KiB stack underflows on guests
+        // that allocate large frames via __chkstk (MM2's mesh parsers take
+        // ~176 KiB in one shot), wrapping esp into unmapped space.
+        let stack_size = DEFAULT_STACK_SIZE;
         let Some(stack_addr) = self.mappings.try_alloc(
             format!("thread {} stack", ctx.thread_id),
             stack_size,
@@ -425,7 +433,8 @@ pub fn SetThreadPriority(
 #[cfg(test)]
 mod tests {
     use super::{
-        InterlockedDecrement, InterlockedIncrement, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
+        DEFAULT_STACK_SIZE, InterlockedDecrement, InterlockedIncrement, TlsAlloc, TlsFree,
+        TlsGetValue, TlsSetValue,
     };
     use crate::kernel32::ensure_test_state;
     use runtime::{BlockCache, CPU, Context, Memory};
@@ -532,9 +541,9 @@ mod tests {
     #[test]
     fn init_thread_sets_tib_stack_bounds() {
         ensure_test_state();
-        // The thread setup needs room for the TEB plus the 64 KiB stack.
+        // The thread setup needs room for the TEB plus the stack.
         let mut ctx = Context {
-            memory: Memory::leak_new(0x20_000),
+            memory: Memory::leak_new(0x20_0000),
             ..context()
         };
         assert!(crate::kernel32::lock().init_thread(&mut ctx, 0));
@@ -545,6 +554,6 @@ mod tests {
         };
         assert_eq!(tib_self, ctx.cpu.regs.fs_base);
         assert_eq!(stack_base, ctx.cpu.regs.esp);
-        assert_eq!(stack_limit + (64 << 10), stack_base);
+        assert_eq!(stack_limit + DEFAULT_STACK_SIZE, stack_base);
     }
 }

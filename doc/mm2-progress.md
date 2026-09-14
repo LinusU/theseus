@@ -67,10 +67,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 - DONE 2026-09-08: `IDirectDraw7::Release` and
   `SetCooperativeLevel(null)` — the object is refcounted and a null hwnd
   unbinds the window.
-- Pedestrians never observed: `AIMAP.Init: Create the pedestrians.`
-  completes and pedanim models ship, but SHOW PEDESTRIANS + max density
-  produced zero walkers in ~60s roams in both cities (2026-09-14 entry).
-  Needs a confirmed busy sidewalk or a guest-memory spawn-count probe.
+- Pedestrians: ROOT CAUSE found 2026-09-15. `AIMAP.Init` zeroes the ped
+  count on three gates; two fire: session flag `0x6B0654`=1 and renderer
+  byte `0x6820B4`=1. Both derive from the selected device record's
+  `+0x54`=0 — the record in `game/gfxconf.dat` was persisted
+  un-enriched (`+0x50`=1, `+0x54`=`+0x50-1`=0) by an earlier run before
+  the D3D EnumDevices path worked. The fresh enum now upgrades its
+  scratch record to `+0x50`=3 (HWTNL accepted), but the game keeps the
+  persisted index-0 record (score tie), so the stale state self-
+  perpetuates. Fix for the local install: delete/regenerate
+  `game/gfxconf.dat` (re-detects device 0 enriched); not a Theseus
+  code change. Forcing both gates off spawns `0x19` peds — but the
+  mesh parser then crashed: its `__chkstk` allocates a 176 KiB frame
+  and the guest stack was only 64 KiB, wrapping esp to ~4 GiB
+  (jmp-to-null). Fixed: `init_thread` now gives every thread the
+  1 MiB default SizeOfStackReserve.
 - DONE 2026-09-14: `cargo test -p winapi` was flaky in parallel —
   shared RefCell/global state (process heap, PLAYING, COM object
   blocks) made ~4-12 tests fail nondeterministically.
@@ -453,3 +464,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: pedestrian
   spawn-count probe or a fresh blocker hunt.
+- 2026-09-15 pedestrians root-caused + 1 MiB guest stack: What: the
+  AIMAP ped gate zeroed the count on `0x6B0654`=1 and `0x6820B4`=1,
+  both derived from the selected device record's `+0x54`=0 —
+  `game/gfxconf.dat` persists a record saved un-enriched (`+0x50`=1)
+  before D3D EnumDevices worked; the fresh enum now accepts HWTNL
+  (`+0x50`=3) but only into a scratch slot, so the stale index-0
+  record stays selected. Regenerating `gfxconf.dat` (user-side game
+  file) clears the gates legitimately. With both gates forced off,
+  25 peds spawned — then the mesh parser crashed: `__chkstk`
+  allocated a 176 KiB frame and the guest stack was 64 KiB, so esp
+  wrapped to ~4 GiB and a null indirect call halted the machine.
+  `init_thread` now allocates the 1 MiB default stack reserve for
+  every thread (matches MM2's PE SizeOfStackReserve=0x100000). Repro:
+  temporary generated-code gate probe + roam clicks on /tmp/mm2g ->
+  `final count=0x19`, parser vtables initialized
+  (`[esi]=0x5b1bc0` x2), `AIMAP.Init: Done!`, no jmp-to-null; probes
+  removed after verification. Change:
+  `win32/winapi/src/kernel32/thread.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK`. Next: verify walkers render in-race on a
+  healthy gfxconf (or a fresh blocker).
