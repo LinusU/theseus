@@ -616,21 +616,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: driver-switch chevrons or a fresh blocker
   hunt; scripted surface effectively closed.
-- 2026-09-14 pedestrians: enabled + max density, zero observed:
-  What: SHOW PEDESTRIANS was OFF on the DriverX profile (GRAPHICS
-  OPTIONS checkbox, now confirmed toggleable with its help text);
-  enabling it + 8 `>` clicks filled the PEDESTRIAN DENSITY bar, yet
-  a ~60s London roam (streets, embankment, a pedestrian plaza,
-  spawn frames) shows zero walkers — `AIMAP.Init: Create the
-  pedestrians.` completes, pedanim_*.pkg models ship in mm2core.ar,
-  and no load/spawn warnings or missing.txt appear. Unresolved:
-  spawn-zone dependence (this area may have no ped routes) vs a
-  subtle ped update/render gap. Repro: OPTIONS `483,20;530,450;
-  60,128;530,445;345,447` + CRUISE + `623,332`x8 + GO DRIVE +
-  roam holds on /tmp/mm2g. Change: `doc/mm2-progress.md`. Check:
+- 2026-09-14 pedestrians: enabled + max density, zero observed in
+  both cities: What: SHOW PEDESTRIANS was OFF on the DriverX
+  profile (GRAPHICS OPTIONS checkbox, now confirmed toggleable
+  with its help text); enabling it + 8 `>` clicks filled the
+  PEDESTRIAN DENSITY bar, yet ~60s London roam (streets,
+  embankment, a pedestrian plaza, spawn frames) AND a ~60s SF
+  Embarcadero stationary watch show zero walkers. `AIMAP.Init:
+  Create the pedestrians.` completes, pedanim_*.pkg models ship in
+  mm2core.ar, no warnings or missing.txt. A kernel32/file trace
+  can't discriminate (ped models load via archive member reads,
+  not file opens). Unresolved: spawn-zone gating vs a subtle ped
+  update/render gap — needs a confirmed busy sidewalk or a guest-
+  memory spawn count probe. Repro: OPTIONS `483,20;530,450;60,128;
+  530,445;345,447` + CRUISE + `623,332`x8 (+ LOCATION->SF variant)
+  + GO DRIVE on /tmp/mm2g. Change: `doc/mm2-progress.md`. Check:
   `check.sh: OK (fmt 0 files,
-  whitespace)`. Next: driver-switch chevrons; a busier area or SF
-  plaza could settle pedestrians.
+  whitespace)`. Next: driver-switch chevrons; final soak/sweep.
 - 2026-09-14 SELECT DRIVER chevrons cycle profiles: What: the
   driver combo's right-edge chevron (~395,148) switches profiles
   with a live stat reload — clicks cycled DRIVERX -> LINUS (LAST
