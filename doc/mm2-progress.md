@@ -429,3 +429,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   (fmt 0 files, whitespace)` (prior run; doc-only). Next: NET NAME
   entry or a fresh blocker hunt — the whole menu/race lifecycle is now
   scripted end-to-end in both cities.
+- 2026-09-14 police chase verified live: What: a COP DENSITY-maxed SF
+  roam (the slider's `>` arrow at 623,398 x6 fills the bar) produced a
+  real pursuit — a black-and-white SFPD cruiser (vpcop model: white
+  doors, red/blue light bar, headlight glare) rams the player's Beetle
+  onto the Embarcadero grass mid-drive. Chase AI, police vehicle, and
+  the pursuit collision path all render/work; Ferry Building clock
+  tower, palms, working traffic signals, and ambient traffic complete
+  the waterfront scene. No panic, no missing.txt (vpcop LOD warnings
+  are the documented authentic _H-only set). Repro: `THESEUS_INJECT_
+  CLICK="62,73;490,220;480,240;623,398 x6;535,447;530,440"` + holds on
+  /tmp/mm2g -> `GAMETYPE: roam`, `Create the police and the police
+  force`, cop ram in frame 3960. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)` (prior run; doc-only). Next:
+  NET NAME entry or a fresh blocker class — the cop system is now
+  verified in-race.
