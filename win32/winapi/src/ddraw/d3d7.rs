@@ -1109,8 +1109,9 @@ pub mod IDirect3DDevice7 {
             (device.render_target, skip)
         };
         log::debug!(
-            "Clear: dev={this:#x} rt={surface_addr:#x} flags={dwFlags:#x} count={dwCount} rects={lpRects:#x} color={dwColor:#x} z={:#x}",
-            dvZ
+            "Clear: dev={this:#x} rt={surface_addr:#x} flags={dwFlags:#x} count={dwCount} rects={lpRects:#x} color={dwColor:#x} z={:#x} skip={}",
+            dvZ,
+            skip_target
         );
         let surf = {
             let surfs = state().surf.borrow();

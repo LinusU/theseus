@@ -97,7 +97,18 @@ impl kernel32::State {
             panic!("process data allocation {process_data_addr:#x}..{end:#x} out of bounds");
         };
 
-        let command_line = "Midtown2.exe nolockcheck\0";
+        // Extra guest arguments can be passed through the host command line
+        // (after the game directory): `mm2 game -nomusic` reaches the guest as
+        // `Midtown2.exe nolockcheck -nomusic`.
+        let extra = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+        let command_line = format!(
+            "Midtown2.exe nolockcheck{extra}\0",
+            extra = if extra.is_empty() {
+                extra
+            } else {
+                format!(" {extra}")
+            }
+        );
 
         let len = align_to_4(command_line.len());
         let (command_line_16, buf) = buf.split_at_mut(len * 2);

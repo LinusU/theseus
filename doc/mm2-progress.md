@@ -28,9 +28,12 @@ User-requested priority backlog, in order. Open items outrank every audit:
    (a large grey rectangle once the car leaves the course) is a correctly
    alpha-blended translucent modal veil — probe: untextured TRIANGLEFAN,
    RHW verts (128,48)-(512,432), diffuse 0x80101f5d, SRCALPHA/INVSRCALPHA —
-   whose panel contents are the known missing `nodeGetBitmap` assets; the
-   bare horizon is the missing-LOD gap. Remaining: a live capture on a
-   display while a human drives, to catch anything scripted input misses.
+   whose panel contents are the known missing `nodeGetBitmap` assets.
+   Correction 2026-09-14: the "empty city" some runs showed was not LOD
+   content — it was a degenerate draw-distance value persisted in the
+   test profile (see the 2026-09-14 entry); the renderer draws the full
+   city under a default profile. Remaining: a live capture on a display
+   while a human drives, to catch anything scripted input misses.
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
@@ -847,3 +850,37 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: progressive in-race
   texture corruption — recheck now that main-geometry LODs are known
   present; dump bound textures on a corrupted frame.
+- 2026-09-14 empty in-race world is a persisted profile setting, not a
+  renderer defect: What: in-race frames drew only the car, a near ground
+  strip, fog and HUD — ~30 draws/frame — while the city (rooms/instances
+  loaded: `london: 506488 bytes in internal instance heap`) submitted
+  nothing. Swapping the active profile to the retail defaults
+  (`player0.cfg`/`player0.sav` copied into the `player2` slots of a `cp
+  -r game` dir) restores the full city on the identical binary: ~800
+  draws/frame, buildings, Big Ben, street lamps, the CHECKPOINT banner,
+  ambient traffic. `player2.cfg` differs from default by exactly 3 bytes
+  plus the stored "Primary Sound Driver" name; read at the right
+  alignment the options block holds two differing f32s — a draw-distance
+  field of **7.8125 vs the default 1000.0** and a secondary scalar 1.25
+  vs 1.0. Patching them back restores the world on the same profile:
+  ~7.8 units of draw distance is why only geometry within ~8 m rendered
+  (a close building edge did draw). Only the `player2.cfg`+`player2.sav`
+  pair reproduces it; either file paired with a default renders fine,
+  so the value applies only when the save marks the profile customized.
+  The GRAPHICS screen shows `RENDERER: SOFTWARE ONLY (NO 3D VIDEO...)` on
+  both profiles — the stored render-mode label, not the enum result
+  (EnumDevices does list T&L HAL + HAL + RGB with full caps). Repro: `THESEUS_FRAME_DUMP=/tmp/x.ppm
+  THESEUS_INJECT_CLICK="515,331;615,231;62,100;515,449;530,440"
+  THESEUS_INJECT_HOLD=0x26@35000 ./target/fast/mm2 <gamedir> nomusic`,
+  London Blitz — empty fog field on the real profile vs a full street on
+  default. Change: `win32/winapi/src/kernel32/process.rs` forwards extra
+  host args into the guest command line (`mm2 game -nomusic` -> the
+  game's `Midtown2.exe nolockcheck -nomusic`, which gates per-state
+  music and let older builds reach a race);
+  `win32/winapi/src/ddraw/d3d7.rs` logs the `Clear` skip flag;
+  `win32/winapi/src/ddraw/ddraw.rs` logs the src-blit index —
+  diagnostics used to rule out the mid-scene clear and the
+  composite/blit path. Check: `check.sh: OK (fmt 3 files, clippy+test
+  winapi, build mm2, whitespace)` — 238 winapi tests. Next: name the cfg
+  field (likely the draw-distance/visibility option); the user-side fix
+  is GRAPHICS->DEFAULTS or a fresh profile. Then texture corruption.
