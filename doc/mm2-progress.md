@@ -110,7 +110,11 @@ Suspects worth a look when the backlog is otherwise blocked:
   "System Events" to key code 125'`, real clicks via `out/mm2/probe-click.swift`
   (see its header), resize via `set size of window 1 to {1024, 768}` in the
   same System Events `tell process "mm2"` form. Read the mapped guest
-  coordinates back from the `wm` trace's `WM_LBUTTONDOWN` lParam.
+  coordinates back from the `wm` trace's `WM_LBUTTONDOWN` lParam. With no AX
+  trust every synthesis path is dead: `osascript` errors "not allowed", and
+  `CGEvent` posts (`cghidEventTap` and `postToPid`, clicks and keys) are
+  silently dropped (verified 2026-09-14: `frontmost=mm2` throughout, the
+  activation sequence delivered, zero input messages).
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
@@ -388,3 +392,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   mm2, whitespace)`. Next: in-race graphics still need a live
   human-drive capture on a display; physical key delivery still needs a
   session with Accessibility permission.
+- 2026-09-14 CGEvent input synthesis confirmed AX-gated: What: tested
+  whether real input can be delivered without Accessibility permission —
+  `CGEvent` posts to `cghidEventTap` (click at window centre, keycodes
+  125/126/36) and `postToPid` direct to the game pid were both silently
+  dropped, matching the `osascript` result; live key/click verification
+  still requires an AX-trusted session (AXIsProcessTrusted=false).
+  Repro: `out/mm2/probe-input.sh 40` (plus 30) + `/tmp/probe-key` /
+  `/tmp/probe-click` / `/tmp/probe-key2` posts -> `frontmost=mm2` x10,
+  full activation sequence, `NO KEY MESSAGES`, zero mouse messages.
+  Change: `doc/mm2-progress.md` (env notes record the CGEvent dead end).
+  Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: find a
+  scripted-survey blocker; live input stays blocked until the session
+  runs with Accessibility permission.
