@@ -633,6 +633,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   + GO DRIVE on /tmp/mm2g. Change: `doc/mm2-progress.md`. Check:
   `check.sh: OK (fmt 0 files,
   whitespace)`. Next: driver-switch chevrons; final soak/sweep.
+- 2026-09-14 graphics toggles + water out-of-bounds verified: What:
+  TEXTURED SKY OFF renders a flat lavender gradient (no cloud
+  texture — a distinct sky state), VEHICLE REFLECTIONS toggles on
+  (effect unconfirmed on the black cab), and graphics settings
+  persist into fresh runs — SHOW PEDESTRIANS stayed checked, so
+  DONE writes them to the profile cfg (correcting the earlier
+  "stay in memory" note). Bonus first observation: driving into
+  the bay triggers "SLEEP WITH THE FISHES!", the car sinks, and
+  the game auto-resets it on the road — the water-recovery path
+  works end to end (an SFPD cruiser resumed the pursuit after).
+  Repro: OPTIONS `483,20;530,450;60,98;60,68;530,445;345,447` +
+  CRUISE + GO DRIVE + `0x26@100000+20000` on /tmp/mm2g ->
+  `GAMETYPE: roam`, flat-sky + water frames. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: final sweep.
 - 2026-09-14 SELECT DRIVER chevrons cycle profiles: What: the
   driver combo's right-edge chevron (~395,148) switches profiles
   with a live stat reload — clicks cycled DRIVERX -> LINUS (LAST
