@@ -1330,3 +1330,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next:
   scripted surface is exhausted for this pass; remaining items need a
   display or are out-of-scope subsystems.
+- 2026-09-14 live activation verified, key delivery still blocked: What:
+  `out/mm2/probe-input.sh 25` on the real display shows `frontmost=mm2`
+  at all six samples and the full activation sequence reaching the guest
+  (WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS at 4333ms, plus the matching
+  KILLFOCUS edge) — the macOS activation fix holds live on this machine.
+  No WM_KEYDOWN: Accessibility permission is absent this session so real
+  keys cannot be delivered or sampled (window list also reported
+  `no-accessibility-permission`). Repro: `out/mm2/probe-input.sh 25` ->
+  `frontmost=mm2` x6, activation sequence, `NO KEY MESSAGES`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run). Next: key delivery still needs a session with
+  Accessibility permission; everything else in the pass list is done.
