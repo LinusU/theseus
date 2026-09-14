@@ -1290,3 +1290,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next: remaining
   known gaps are a real DirectPlay service provider (out of scope) and
   live-input verification (needs a display).
+- 2026-09-14 pause-menu OPTIONS and RESTART RACE verified: What: all
+  pause-panel items now exercised on the cruise roam — OPTIONS at
+  (320,157) opens the in-race options sub-menu (AUDIO OPTIONS / CONTROL
+  OPTIONS / GRAPHICS OPTIONS / PREVIOUS MENU, cursor hover highlights),
+  and RESTART RACE at (320,113) closes the menu and re-`Reset!!!`s the
+  roam in place (no level reload). Repro: headless cruise roam, ESC@43s,
+  clicks `320,157`/`320,113` at ~48s — frame dumps show the sub-menu and
+  the resumed roam. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 0 files, whitespace)` (prior run). Next: the whole pause menu is
+  verified except EXIT TO WINDOWS (process exit); open work remains
+  live-input verification (needs a display) and DirectPlay session
+  hosting (out of scope).
