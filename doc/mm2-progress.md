@@ -510,3 +510,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   shows MAP ZOOM=K. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
   (fmt 0 files, build mm2, whitespace)` (prior run). Next: nothing
   scripted left; remaining items need AX trust or a new defect report.
+- 2026-09-14 CHECKPOINT race — AI opponents finish the course: What: a
+  headless London CHECKPOINT (radio 62,122 -> `GAMETYPE: race0`, police
+  force created) left idle shows AI opponents driving the course and
+  completing it — a blue car under the Wellington Arch banner, then
+  `OPPONENT 3 FINISHED 3RD` rendered mid-race at 00:37; the idle player
+  stays PLACE 5/5 CHECK 0/6 at 01:41 (the race does not end for a DNF
+  player, matching the earlier blitz finding). The AI waypoint/
+  checkpoint/finish path and its HUD text are verified end-to-end.
+  Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=/tmp/mm2cops/s.ppm
+  EVERY=60 THESEUS_INJECT_CLICK="515,331;62,122;520,447;530,440"` on
+  /tmp/mm2g. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)` (prior run). Next: scripted surface closed.
