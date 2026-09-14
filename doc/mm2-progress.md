@@ -527,3 +527,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: NET NAME text entry,
   corner-button hitbox pinning, transient magenta frame.
+- 2026-09-14 NET NAME text entry verified: What: the MULTIPLAYER
+  SESSIONS edit field takes injected text — clicking the NET NAME
+  field (475,85) focuses it, and injected letters Z/Z/T/O/P render
+  as "ZZTOP", replacing the NONAME default (the field selects its
+  content on focus). The earlier archive probe typed keys but never
+  confirmed the render; this closes the last unverified text-input
+  path (menus click + remap-dialog key + driver-name + net-name +
+  in-race DI all now covered). Repro: `0x28@15000,0x28@15600,
+  0x0d@16500` + click `475,85@25000` + `0x5a,0x5a,0x54,0x4f,0x50`
+  @28-30s on /tmp/mm2g -> ZZTOP in field. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: in-race
+  corner-button hitbox source, transient magenta frame.
