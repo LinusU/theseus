@@ -482,5 +482,6 @@ Suspects worth a look when the backlog is otherwise blocked:
   (`[esi]=0x5b1bc0` x2), `AIMAP.Init: Done!`, no jmp-to-null; probes
   removed after verification. Change:
   `win32/winapi/src/kernel32/thread.rs`, `doc/mm2-progress.md`.
-  Check: `check.sh: OK`. Next: verify walkers render in-race on a
+  Check: `check.sh: OK (fmt 2 files, clippy+test host winapi,
+  build mm2, whitespace)`. Next: verify walkers render in-race on a
   healthy gfxconf (or a fresh blocker).
