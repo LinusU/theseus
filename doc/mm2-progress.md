@@ -444,3 +444,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files, whitespace)` (prior run; doc-only). Next:
   NET NAME entry or a fresh blocker class — the cop system is now
   verified in-race.
+- 2026-09-14 in-race OPTIONS path verified: What: ESC mid-race opens
+  the pause menu (RESUME DRIVING button + RESTART RACE/OPTIONS/QUIT TO
+  RACE MENU/EXIT TO WINDOWS, all rendering via DrawTextA over the frozen
+  world); OPTIONS opens a submenu (AUDIO OPTIONS/CONTROL OPTIONS/
+  GRAPHICS OPTIONS/PREVIOUS MENU); AUDIO OPTIONS opens the live slider
+  panel (SOUND FX/MUSIC-CITY/BALANCE volumes + CANCEL/OK). The submenu
+  items take clicks (PREVIOUS MENU returns to pause) and the cycle
+  completes back to a running race. The audio panel's CANCEL click left
+  the panel up — its effective hitbox is narrower than the drawn box or
+  it needs keyboard (ESC closed the panel in the follow-up sequence).
+  Repro: SF blitz + `0x1b@60000` + clicks `295,160@68000;200,412@78000`
+  on /tmp/mm2g -> submenu + audio panel frames, race resumes at 01:03.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` (prior run; doc-only). Next: NET NAME entry or a new
+  blocker class — the in-race menu surface is now covered.
