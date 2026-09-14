@@ -3014,6 +3014,7 @@ fn rasterize(
         ))
     });
     let mut probe_hit = false;
+    let mut probe_miss = false;
     // Z-testing is only meaningful when a z-buffer is actually attached and
     // its element width is one the depth path can address.
     let zbuf_addr = if t.zenable != 0
@@ -3345,6 +3346,26 @@ fn rasterize(
 
                 // An alpha-tested-out fragment leaves color and depth alone.
                 if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
+                    if !probe_hit
+                        && !probe_miss
+                        && probe.is_some_and(|(x, y, w, h)| {
+                            (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
+                        })
+                    {
+                        probe_miss = true;
+                        log::warn!(
+                            "rasterize probe miss: alpha-test tex={:#x} px=({},{}) sa={} aref={} afunc={} d=({:#x},{:#x},{:#x})",
+                            t.tex_addr,
+                            px,
+                            py,
+                            sa as u32,
+                            t.alpha_ref,
+                            t.alpha_func,
+                            a.diffuse,
+                            b.diffuse,
+                            c.diffuse,
+                        );
+                    }
                     continue;
                 }
 
@@ -3357,6 +3378,26 @@ fn rasterize(
                     let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
                     let cur = depth_read(&ctx.memory, zaddr, t.zbuf_bpp);
                     if !z_passes(t.zfunc, z, cur & zbuf_mask) {
+                        if !probe_hit
+                            && !probe_miss
+                            && probe.is_some_and(|(x, y, w, h)| {
+                                (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
+                            })
+                        {
+                            probe_miss = true;
+                            log::warn!(
+                                "rasterize probe miss: z-test tex={:#x} px=({},{}) new={:#x} cur={:#x} zfunc={} d=({:#x},{:#x},{:#x})",
+                                t.tex_addr,
+                                px,
+                                py,
+                                z,
+                                cur & zbuf_mask,
+                                t.zfunc,
+                                a.diffuse,
+                                b.diffuse,
+                                c.diffuse,
+                            );
+                        }
                         continue;
                     }
                     if t.zwrite != 0 {

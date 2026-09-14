@@ -1368,3 +1368,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   sites are stack/data decodes) and InterlockedIncrement/Decrement are
   atomic — the shared-memory race class is closed; live-input delivery
   still needs AX (`AXIsProcessTrusted=false` this session).
+- 2026-09-14 minimap "flicker" is guest-side HUD alpha modulation: What:
+  the in-race map's on/off appearance is the game writing vertex diffuse
+  `0x00000000` vs `0xff505050` into every rasterized HUD vertex (the
+  staging buffer at `0x6a10f8`, FVF 0x1c4, diffuse at offset 16); the
+  rasterizer's alpha test (GREATER 0) correctly discards the quad on off
+  frames — a deliberate guest blink, not a renderer defect. Repro:
+  `THESEUS_HEADLESS=1 THESEUS_PROBE=560,410` on the wedged London roam ->
+  `rasterize probe miss: alpha-test ... d=(0x0,0x0,0x0)` while
+  `tex=0x118bc40 wrote 0 px`, vs `wrote 5925 px` on lit frames; the same
+  probe logs 3,816 hits / 0 misses while the car circles freely and
+  1,123/0 while idling at the start line — the blink only fires while
+  the car is wedged and continuously colliding. Change: `d3d7.rs` logs a
+  `rasterize probe miss:` line (alpha-test or z-test reason, plus the
+  vertex diffuses) when a draw covers `THESEUS_PROBE` but discards the
+  pixel. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build
+  mm2, whitespace)`. Next: in-race graphics still need a live
+  human-drive capture on a display; physical key delivery still needs a
+  session with Accessibility permission.
