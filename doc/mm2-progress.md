@@ -1262,3 +1262,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   (prior run). Next: OPTIONS screens survey; real DirectPlay session
   hosting (loopback service provider) is a large subsystem, out of
   scope for the single-player port — noted as the remaining dplayx gap.
+- 2026-09-14 OPTIONS screens re-surveyed on current build: What: OPTIONS
+  (~483,20) opens the root screen (ABOUT MIDTOWN MADNESS 2, AUDIO /
+  CONTROL / GRAPHICS arrows, BACK) and the GRAPHICS page renders fully —
+  TEXTURED SKY/VEHICLE REFLECTIONS/SHOW PEDESTRIANS checkboxes, DISPLAY
+  (PRIMARY DISPLAY DRIVER), RENDERER (SOFTWARE ONLY), RESOLUTION
+  (640x480 16-BIT COLOR) dropdowns, VISIBILITY/LIGHTING QUALITY grids,
+  TEXTURE QUALITY/OBJECT DETAIL/CLOUD SHADOWS sliders, DEFAULTS/CANCEL/
+  DONE. Submenu clicks navigate with a transition delay (blind timing
+  spread them across frames). Repro: headless + clicks
+  `483,20;530,330;330,445;530,390;330,445;530,445` gap 2500. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run). Next: the scripted-path survey list is complete —
+  remaining work is live-input verification (needs a display) or a new
+  blocker class.
