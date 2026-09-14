@@ -961,6 +961,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 DirectMusic voices were mixed in the wrong scale —
+  **silent since the mixer landed**. What: `mix_frames` added voice
+  samples as normalized floats (±1 after `i16/32768`), while the
+  DirectSound buffers sharing the `mixed` chunk are i16-scale and the
+  final conversion clamps to ±32767 then casts — so every voice sample
+  rounded to 0/±1. A `THESEUS_DSOUND_WAV` capture of the menu run showed
+  1.7k nonzero samples at peak 1 — those blips were DirectSound UI
+  sounds, not music; the earlier "music verified" claim only proved
+  DirectSound. Voices now mix in i16 sample units (`s * gains * 32768`)
+  matching the buffers. Repro: `THESEUS_HEADLESS=1
+  THESEUS_DSOUND_WAV=/tmp/x.wav` run → capture goes from peak 1 to RMS
+  ~7000, 98% nonzero, continuous through the menu segment's loop wraps
+  (~137s at 140bpm). Also fixed the `wsmp` loop-start offset
+  (`ulLoopStart` is at body+28, not body+20 which is LOOP.cbSize).
+  Files: `win32/winapi/src/dmusic.rs`, `win32/winapi/src/dsound.rs`
+  (unchanged in the end — the fix is in dmusic). Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`
+  — 241 tests. Next: confirm by ear on a real run; the transient clip
+  fraction is ~0.02% which is fine for summed sources.
 - 2026-09-14 `segh` play/loop window implemented: What: `Playing` ran
   one timeline — `elapsed` advanced only at pattern wraps, `mtPlayStart`,
   `mtLoopStart`, `mtLoopEnd`, and `mtLength` were ignored. ~20 of the 62

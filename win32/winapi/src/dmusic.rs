@@ -1454,8 +1454,10 @@ fn parse_dls(doc: &mut Doc, data: &[u8]) {
                     wave.bits = u16::from_le_bytes(data[body + 14..body + 16].try_into().unwrap());
                 }
                 b"wsmp" if size >= 0x24 => {
+                    // WSMPL (20 bytes) then LOOP: cbSize, ulLoopType,
+                    // ulLoopStart, ulLoopLength.
                     let loop_start =
-                        u32::from_le_bytes(data[body + 20..body + 24].try_into().unwrap());
+                        u32::from_le_bytes(data[body + 28..body + 32].try_into().unwrap());
                     let loop_len =
                         u32::from_le_bytes(data[body + 32..body + 36].try_into().unwrap());
                     wave.wave_loop = Some((loop_start, loop_len));
@@ -3356,9 +3358,11 @@ pub(crate) fn mix_frames(mixed: &mut [(f32, f32)]) {
                     break;
                 };
                 let s = s * voice.vel_gain * voice.vol_gain;
-                // Linear pan scaled so center keeps dual-mono loudness.
-                slot.0 += s * (1.0 - voice.pan) * 2.0;
-                slot.1 += s * voice.pan * 2.0;
+                // Voices mix in i16 sample units like the DirectSound
+                // buffers this chunk already carries; the pan split keeps
+                // dual-mono loudness at center.
+                slot.0 += s * (1.0 - voice.pan) * 2.0 * 32768.0;
+                slot.1 += s * voice.pan * 2.0 * 32768.0;
                 voice.pos += voice.step;
                 voice.left -= 1;
             }
