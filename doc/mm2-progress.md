@@ -372,3 +372,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `Loading level 'sf'`. Change: `doc/mm2-progress.md`. Check: `check.sh:
   OK (fmt 0 files, whitespace)` (prior run; doc-only). Next: SF CIRCUIT
   (AI opponents + laps in SF) — the named outstanding circuit probe.
+- 2026-09-14 SF CIRCUIT race verified: What: under CIRCUIT the setup
+  screen gains LAPS (3) and OPPONENTS (4) fields; LOCATION->SF picked
+  the SF circuit "TAKE IT EASY" and plotted the loop route on the SF
+  map. In-race: `PLACE 5/5`, `CHECK 1/8 -> 2/8`, `LAP 1/3`, position
+  list, start-gantry CHECK POINT banner, chevron barriers, SF rowhouses,
+  and the Embarcadero waterfront (bay + balustrade) all render; AI
+  opponents were created and race the route while the idle player slid
+  to the bay. No panic, no missing.txt. Repro: `THESEUS_INJECT_CLICK=
+  "62,160;490,220;480,240;535,447;530,440"` + `0x28,0x0d` on /tmp/mm2g
+  -> `GAMETYPE: circuit0`, `Loading level 'sf'`, `Create the opponents`.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` (prior run; doc-only). Next: SF CHECKPOINT (police force
+  + AI finishers in SF) or a new blocker class — all three other modes
+  now verified in both cities.
