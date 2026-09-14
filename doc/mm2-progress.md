@@ -918,3 +918,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   remaining source of rainbow texels would be a never-written surface —
   `lock()` scribbles 0x8F; a live-capture survey (#4) still needs a human
   at a display.
+- 2026-09-14 farclip write-path audit — corrupt value not producible:
+  What: `THESEUS_WATCH_MEM=0x6b0970` across boot/menus/options-apply/
+  cruise-race showed only 400.0 (defaults init `x523439`), 1000.0
+  (options-load `x526000`, fires twice incl. race entry) and 1000.0
+  (apply setter `x50a4f0`); a graceful QUIT?->OK exit rewrote
+  `player0.cfg` with farclip=1000.0 correctly. `players.dir` maps
+  slots: player0=DriverX (active), player1=Linus, player2=test —
+  and the game now stores the emulated name `Theseus Audio Device`
+  in cfg. Autodetect maps CPU-MHz tiers to farclip
+  {400,600,800,1000}; the options-apply setter's object field
+  `+0x130` is initialized to 1000.0 unscaled (`part_42:3570`), so
+  the copy-back (`x50a490`) cannot produce a scaled value; 7.8125
+  (0x40fa0000) is not a constant anywhere in the game and sits below
+  the VISIBILITY slider minimum. Repro: watch-env runs + python hex
+  readback of `/tmp/mm2g/players/*.cfg`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: treat the corrupt
+  `player2.cfg` as stale data (hand-edit or since-fixed build), not
+  a live write bug; remaining #4 work needs the live probe.
