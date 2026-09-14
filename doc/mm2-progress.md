@@ -1302,3 +1302,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   verified except EXIT TO WINDOWS (process exit); open work remains
   live-input verification (needs a display) and DirectPlay session
   hosting (out of scope).
+- 2026-09-14 SELECT VEHICLE spinners + long soak verified: What: the
+  select-vehicle screen renders the 3D car preview, stat bars, and
+  description; the VEHICLE down-arrow at (622,302) cycles entries (FORD
+  MUSTANG FASTBACK -> CITY BUS) with the preview model updating and
+  rotating live. Separately, a ~200s cruise-roam soak with held
+  throttle, steering, brake, horn, and a pause toggle produced zero
+  panics, no `missing.txt`, and only known content warnings — including
+  two newly-seen authentic missing audio names (`surfaces/skidflagstone
+  .22k`, `impacts/caroncobble.22k` — absent from mm2aud.ar as shipped;
+  `skidflagstone1`/`surfaces/caroncobble` exist instead). Repro:
+  headless + clicks `515,449;622,302;622,302;622,327;622,360` and a
+  200s soak with mixed `THESEUS_INJECT_HOLD`/`VKEY`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run). Next: scripted-path coverage is complete for this pass;
+  remaining open items need a display (live input/drive) or are
+  out-of-scope subsystems (DirectPlay service provider, MSVFW32 movies).
