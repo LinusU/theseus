@@ -572,3 +572,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: DELETE THIS DRIVER
   dialog; scripted surface otherwise closed.
+- 2026-09-14 DELETE THIS DRIVER end-to-end verified: What: the
+  confirm dialog ("ARE YOU SURE YOU WANT TO DELETE THIS DRIVER?",
+  NO ~240,320 / YES ~400,320) takes both paths — NO aborts back to
+  the menu with RALPH intact; reopen + YES runs the guest delete
+  (`removing .\players\sf\player3.rec`, `london\player3.rec`,
+  `removing ralph profile...`), removes player3.cfg/.sav, drops the
+  players.dir count 4->3, and the menu falls back to DRIVERX. Also
+  spotted: the SELECT DRIVER name is a combo box whose right-edge
+  chevrons (~395,142) are the profile switcher. Repro:
+  `THESEUS_INJECT_CLICK="100,246@20000;240,320@28000;100,246@36000;
+  400,320@44000"` on /tmp/mm2g. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: driver-switch chevrons; scripted surface
+  nearly closed.
