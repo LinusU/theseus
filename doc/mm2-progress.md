@@ -1354,3 +1354,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, build mm2, whitespace)`. Next: key
   delivery still needs AX; the probe now reports window geometry
   regardless.
+- 2026-09-14 in-race EXIT TO WINDOWS verified: What: the last unprobed
+  pause-menu item — ESC mid-race opened the pause panel (RESUME DRIVING
+  focused), Up x1 + Enter picked EXIT TO WINDOWS, and the process exited
+  on its own with code 0 after printing the shutdown report
+  (`gfxPacket::FreeAllVertexBuffers`, `Max files open at once: 5`).
+  Repro: headless London roam (`0x28,0x0d` -> RACES, clicks
+  `103,73;524,447;530,440`, `0x26@35000+8000`) then
+  `0x1b@45000,0x26@46000,0x0d@46500,0x0d@48000` -> exit 0 at ~48s; last
+  frame dump shows the pause panel with all five items. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
+  Next: no lock-prefixed instructions exist in Midtown2.exe (xchg-mem
+  sites are stack/data decodes) and InterlockedIncrement/Decrement are
+  atomic — the shared-memory race class is closed; live-input delivery
+  still needs AX (`AXIsProcessTrusted=false` this session).
