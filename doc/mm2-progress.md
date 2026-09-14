@@ -1318,3 +1318,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   (prior run). Next: scripted-path coverage is complete for this pass;
   remaining open items need a display (live input/drive) or are
   out-of-scope subsystems (DirectPlay service provider, MSVFW32 movies).
+- 2026-09-14 crash-course lesson + lesson-end menu verified: What:
+  LONDON CABBIE lesson runs in-race with a working countdown and a
+  `CHECK: n` checkpoint counter (the car reached the target area on the
+  minimap under held throttle); when the timer expires the game surfaces
+  the crash-course variant pause panel — RESTART LESSON / OPTIONS /
+  BACK TO SCHOOL / EXIT TO WINDOWS — distinct from the race pause
+  labels. Repro: headless clicks `515,272;530,389;535,449` +
+  `0x26@35000+60000` — frames show the lesson live at 15.45s remaining
+  and the lesson menu at 00:00:00. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next:
+  scripted surface is exhausted for this pass; remaining items need a
+  display or are out-of-scope subsystems.
