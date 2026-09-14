@@ -67,6 +67,14 @@ Suspects worth a look when the backlog is otherwise blocked:
 - DONE 2026-09-08: `IDirectDraw7::Release` and
   `SetCooperativeLevel(null)` — the object is refcounted and a null hwnd
   unbinds the window.
+- Pedestrians never observed: `AIMAP.Init: Create the pedestrians.`
+  completes and pedanim models ship, but SHOW PEDESTRIANS + max density
+  produced zero walkers in ~60s roams in both cities (2026-09-14 entry).
+  Needs a confirmed busy sidewalk or a guest-memory spawn-count probe.
+- `cargo test -p winapi` is flaky in parallel — shared RefCell/global
+  state (process heap, PLAYING, COM object blocks) makes ~4-12 tests
+  fail nondeterministically; `--test-threads=1` passes all 247. A
+  serialization/isolation fix is a candidate shared-code milestone.
 
 ## Rules for a milestone
 
@@ -118,248 +126,6 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
-- 2026-09-14 SELECT VEHICLE spinners + long soak verified: What: the
-  select-vehicle screen renders the 3D car preview, stat bars, and
-  description; the VEHICLE down-arrow at (622,302) cycles entries (FORD
-  MUSTANG FASTBACK -> CITY BUS) with the preview model updating and
-  rotating live. Separately, a ~200s cruise-roam soak with held
-  throttle, steering, brake, horn, and a pause toggle produced zero
-  panics, no `missing.txt`, and only known content warnings — including
-  two newly-seen authentic missing audio names (`surfaces/skidflagstone
-  .22k`, `impacts/caroncobble.22k` — absent from mm2aud.ar as shipped;
-  `skidflagstone1`/`surfaces/caroncobble` exist instead). Repro:
-  headless + clicks `515,449;622,302;622,302;622,327;622,360` and a
-  200s soak with mixed `THESEUS_INJECT_HOLD`/`VKEY`. Change:
-  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
-  (prior run). Next: scripted-path coverage is complete for this pass;
-  remaining open items need a display (live input/drive) or are
-  out-of-scope subsystems (DirectPlay service provider, MSVFW32 movies).
-- 2026-09-14 crash-course lesson + lesson-end menu verified: What:
-  LONDON CABBIE lesson runs in-race with a working countdown and a
-  `CHECK: n` checkpoint counter (the car reached the target area on the
-  minimap under held throttle); when the timer expires the game surfaces
-  the crash-course variant pause panel — RESTART LESSON / OPTIONS /
-  BACK TO SCHOOL / EXIT TO WINDOWS — distinct from the race pause
-  labels. Repro: headless clicks `515,272;530,389;535,449` +
-  `0x26@35000+60000` — frames show the lesson live at 15.45s remaining
-  and the lesson menu at 00:00:00. Change: `doc/mm2-progress.md`.
-  Check: `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next:
-  scripted surface is exhausted for this pass; remaining items need a
-  display or are out-of-scope subsystems.
-- 2026-09-14 live activation verified, key delivery still blocked: What:
-  `out/mm2/probe-input.sh 25` on the real display shows `frontmost=mm2`
-  at all six samples and the full activation sequence reaching the guest
-  (WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS at 4333ms, plus the matching
-  KILLFOCUS edge) — the macOS activation fix holds live on this machine.
-  No WM_KEYDOWN: Accessibility permission is absent this session so real
-  keys cannot be delivered or sampled (window list also reported
-  `no-accessibility-permission`). Repro: `out/mm2/probe-input.sh 25` ->
-  `frontmost=mm2` x6, activation sequence, `NO KEY MESSAGES`. Change:
-  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
-  (prior run). Next: key delivery still needs a session with
-  Accessibility permission; everything else in the pass list is done.
-- 2026-09-14 probe window sampling works without Accessibility: What:
-  `probe-input.sh`'s window enumeration used System Events, which returns
-  `no-accessibility-permission` when AX is absent; added
-  `out/mm2/probe-windows.swift` — a CGWindowList sampler (no AX needed)
-  compiled once at probe start and used as the fallback — so the probe
-  now reports the real window: `"Midtown Madness 2" @400,193 640x512 L0`.
-  Repro: `out/mm2/probe-input.sh 20` -> window line populated under the
-  same session that previously showed `no-accessibility-permission`.
-  Change: `out/mm2/probe-input.sh`, `out/mm2/probe-windows.swift`.
-  Check: `check.sh: OK (fmt 0 files, build mm2, whitespace)`. Next: key
-  delivery still needs AX; the probe now reports window geometry
-  regardless.
-- 2026-09-14 in-race EXIT TO WINDOWS verified: What: the last unprobed
-  pause-menu item — ESC mid-race opened the pause panel (RESUME DRIVING
-  focused), Up x1 + Enter picked EXIT TO WINDOWS, and the process exited
-  on its own with code 0 after printing the shutdown report
-  (`gfxPacket::FreeAllVertexBuffers`, `Max files open at once: 5`).
-  Repro: headless London roam (`0x28,0x0d` -> RACES, clicks
-  `103,73;524,447;530,440`, `0x26@35000+8000`) then
-  `0x1b@45000,0x26@46000,0x0d@46500,0x0d@48000` -> exit 0 at ~48s; last
-  frame dump shows the pause panel with all five items. Change:
-  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
-  Next: no lock-prefixed instructions exist in Midtown2.exe (xchg-mem
-  sites are stack/data decodes) and InterlockedIncrement/Decrement are
-  atomic — the shared-memory race class is closed; live-input delivery
-  still needs AX (`AXIsProcessTrusted=false` this session).
-- 2026-09-14 minimap "flicker" is guest-side HUD alpha modulation: What:
-  the in-race map's on/off appearance is the game writing vertex diffuse
-  `0x00000000` vs `0xff505050` into every rasterized HUD vertex (the
-  staging buffer at `0x6a10f8`, FVF 0x1c4, diffuse at offset 16); the
-  rasterizer's alpha test (GREATER 0) correctly discards the quad on off
-  frames — a deliberate guest blink, not a renderer defect. Repro:
-  `THESEUS_HEADLESS=1 THESEUS_PROBE=560,410` on the wedged London roam ->
-  `rasterize probe miss: alpha-test ... d=(0x0,0x0,0x0)` while
-  `tex=0x118bc40 wrote 0 px`, vs `wrote 5925 px` on lit frames; the same
-  probe logs 3,816 hits / 0 misses while the car circles freely and
-  1,123/0 while idling at the start line — the blink only fires while
-  the car is wedged and continuously colliding. Change: `d3d7.rs` logs a
-  `rasterize probe miss:` line (alpha-test or z-test reason, plus the
-  vertex diffuses) when a draw covers `THESEUS_PROBE` but discards the
-  pixel. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build
-  mm2, whitespace)`. Next: in-race graphics still need a live
-  human-drive capture on a display; physical key delivery still needs a
-  session with Accessibility permission.
-- 2026-09-14 CGEvent input synthesis confirmed AX-gated: What: tested
-  whether real input can be delivered without Accessibility permission —
-  `CGEvent` posts to `cghidEventTap` (click at window centre, keycodes
-  125/126/36) and `postToPid` direct to the game pid were both silently
-  dropped, matching the `osascript` result; live key/click verification
-  still requires an AX-trusted session (AXIsProcessTrusted=false).
-  Repro: `out/mm2/probe-input.sh 40` (plus 30) + `/tmp/probe-key` /
-  `/tmp/probe-click` / `/tmp/probe-key2` posts -> `frontmost=mm2` x10,
-  full activation sequence, `NO KEY MESSAGES`, zero mouse messages.
-  Change: `doc/mm2-progress.md` (env notes record the CGEvent dead end).
-  Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: find a
-  scripted-survey blocker; live input stays blocked until the session
-  runs with Accessibility permission.
-- 2026-09-14 live in-race display capture verified: What: the remaining
-  #4 item — a real on-screen in-race capture — is now done under scripted
-  driving: windowed run on the cloned install `/tmp/mm2g` (player2 slot
-  holds the default farclip=1000 DriverX cfg), `screencapture -l<winid>`
-  grabs the window's composited pixels even while the macOS screen-
-  recording prompt occludes it. Eight frames over ~50s of a London roam
-  all show correct presented output: textured sky/clouds, glass and
-  stone buildings, embankment wall, sidewalk, parked traffic, parking
-  meters, car shadow, damage decals on the cab. An earlier windowed run
-  on the real `game/` (test profile, farclip 7.8125) presented the
-  documented beige void + minimap pixel-identical to the headless frame
-  dump — so presentation == backbuffer on the live display, and the void
-  is the profile's draw distance, not a defect. Repro: windowed
-  `THESEUS_INJECT_CLICK="515,331;62,80;520,447;530,440"` +
-  `THESEUS_INJECT_HOLD="0x26@35000+90000;0x25@...;0x27@..."` on
-  `/tmp/mm2g` + `screencapture -x -l4322`. Change:
-  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
-  Next: the only piece of #4 left is a human-driven live run (still
-  needs AX for that input to reach the window); scripted coverage of
-  every scripted-reachable screen is done.
-- 2026-09-14 NIGHT + FOGGY roam renders correctly: What: the last
-  unexercised render axis — TIME OF DAY and WEATHER — is now covered:
-  on the RACES screen the dropdown up/down chevrons sit at x~541 (not
-  x=565); 3 down-clicks on TIME OF DAY (541,267) cycled NOON->NIGHT and
-  2 on WEATHER (541,299) cycled CLEAR->FOGGY (setup frames confirm both
-  labels). In-race dumps of the London CRUISE roam show correct night
-  shading — dark sky, lit apartment windows, dimmed facades, intact
-  textures, working minimap — with no new warnings and no missing.txt.
-  Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=/tmp/mm2nw2/s.ppm
-  THESEUS_FRAME_DUMP_EVERY=120 THESEUS_INJECT_CLICK="515,331;62,80;
-  541,267;541,267;541,267;541,299;541,299;520,447;530,440"` on /tmp/mm2g.
-  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
-  whitespace)`. Next: CIRCUIT race idle
-  to watch AI opponent cars render/drive past.
-- 2026-09-14 London Blitz idle watch — multi-vehicle render verified:
-  What: a headless London Blitz on /tmp/mm2g (radio click landed on
-  BLITZ, `GAMETYPE: blitz0`, position HUD "8/8TH") with the player left
-  idle shows the full dusk street — checkpoint banner + green arrow,
-  timer counting up past 01:56, route-dotted minimap — while other
-  vehicles drive themselves between frames (grey hatchback gone, teal
-  sedan advanced, an orange truck arrived), so the ambient/opponent
-  vehicle update+render path works with no player motion. No panic, no
-  missing.txt. Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=
-  /tmp/mm2circ/s.ppm EVERY=120 THESEUS_INJECT_CLICK="515,331;62,146;
-  520,447;530,440"` on /tmp/mm2g. Change: `doc/mm2-progress.md`. Check:
-  `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next: in-race
-  camera/view keys (V/C/B) under the good profile, now that views are
-  externally visible.
-- 2026-09-14 CUSTOMIZE CONTROLS opens + real key map captured: What: the
-  last unvisited OPTIONS leaf now renders — the key-remap dialog (click
-  at 470,332 on CONTROL OPTIONS; the earlier 465,307 missed the button)
-  lists the true bindings: TAB map toggle, Q full-screen map, E zoom,
-  F rotating map, H HUD toggle, C CHANGE CAMERA, V THRILL CAM, ENTER
-  horn, SPACE handbrake, arrows drive. An in-race roam on /tmp/mm2g with
-  VKEY taps (C x2, V, TAB, H) shows the car rolled onto its roof after a
-  collision and rendering correctly while flipped for ~60s (authentic —
-  no auto-unflip), ambient traffic flowing past, and TAB toggling the
-  minimap. C/V produced no obvious view change while roof-down, so the
-  camera path is still unproven externally. Repro:
-  `THESEUS_INJECT_CLICK="530,20;520,392;470,332"` menu run +
-  `THESEUS_INJECT_VKEY="0x43@45000,0x43@55000,0x56@65000,0x0f@75000,
-  0x48@85000"` roam. Change: `doc/mm2-progress.md`. Check: `check.sh:
-  OK (fmt 0 files, whitespace)`. Next: retry camera keys on a car that
-  stays upright, or find a new blocker class.
-- 2026-09-14 in-race input is pure DirectInput; camera keys inert in
-  roam: What: traced a roam under `THESEUS_TRACE=user32/input,dinput` —
-  the game polls `GetDeviceState` (1898x) and `GetDeviceData` (954x),
-  never `GetAsyncKeyState`/`GetKeyState`, and sets DIPROP_BUFFERSIZE
-  (rguidProp=1) on its input devices, so injected keys reach it via the
-  DI scancode state + event buffer (ESC/arrows/TAB all demonstrably
-  act). Repeated C (CHANGE CAMERA) and V (THRILL CAM) taps — the real
-  bindings read off the CUSTOMIZE CONTROLS screen — produced no visible
-  change in a parked CRUISE roam across ~40s of frames; delivery is
-  verified, so this is game-side (roam has one cam or cam change is
-  mode-gated), not an emulator gap. Repro: headless roam on /tmp/mm2g +
-  `THESEUS_INJECT_VKEY="0x43@42000,...,0x0f@57000,0x56@62000,0x56@67000"`.
-  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
-  whitespace)` (prior run). Next: remap-dialog row capture is a second
-  still-unverified path; otherwise the scripted surface is closed.
-- 2026-09-14 probe-key.swift tool + in-race audio verified live: What:
-  two independent confirmations. (1) Added `out/mm2/probe-key.swift`, a
-  CGEvent key poster to pair with probe-click.swift for any future
-  AX-trusted session — its header now records that untrusted posts are
-  silently dropped, so a silent run means missing permission. (2) A
-  dsound-traced roam on /tmp/mm2g shows in-race audio fully driven:
-  122 buffers, 33 Play, 1536 SetFrequency (engine pitch), 696 SetPan,
-  1725 SetVolume; the mixer WAV is loud through the whole run (RMS
-  7-19k, some clips at i16 bounds — same known headroom note as the
-  menu music). Repro: `THESEUS_TRACE=dsound` + `THESEUS_DSOUND_WAV=
-  /tmp/mm2-engine.wav` roam. Change: `out/mm2/probe-key.swift` (new),
-  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, build mm2,
-  whitespace)`. Next: scripted surface is closed; any further blocker
-  needs a new failure report or AX trust.
-- 2026-09-14 key-remap dialog captures keys end to end: What: CUSTOMIZE
-  CONTROLS' capture path works — clicking the MAP ZOOM row (70,109) arms
-  it and an injected K (0x4b) press replaces the binding text E->K; the
-  CANCEL button then returns to CONTROL OPTIONS discarding the change.
-  Together with the in-race DirectInput delivery this closes the last
-  unverified input path: menus take WM clicks, the remap dialog takes a
-  key press, in-race takes DI. Repro: `THESEUS_INJECT_CLICK="530,20;
-  520,392;470,332;70,109;420,447"` (CLICK_GAP=9000) +
-  `THESEUS_INJECT_VKEY="0x4b@40000,0x4b@42000"` on /tmp/mm2g — frame
-  shows MAP ZOOM=K. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
-  (fmt 0 files, build mm2, whitespace)` (prior run). Next: nothing
-  scripted left; remaining items need AX trust or a new defect report.
-- 2026-09-14 CHECKPOINT race — AI opponents finish the course: What: a
-  headless London CHECKPOINT (radio 62,122 -> `GAMETYPE: race0`, police
-  force created) left idle shows AI opponents driving the course and
-  completing it — a blue car under the Wellington Arch banner, then
-  `OPPONENT 3 FINISHED 3RD` rendered mid-race at 00:37; the idle player
-  stays PLACE 5/5 CHECK 0/6 at 01:41 (the race does not end for a DNF
-  player, matching the earlier blitz finding). The AI waypoint/
-  checkpoint/finish path and its HUD text are verified end-to-end.
-  Repro: `THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=/tmp/mm2cops/s.ppm
-  EVERY=60 THESEUS_INJECT_CLICK="515,331;62,122;520,447;530,440"` on
-  /tmp/mm2g. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
-  files, whitespace)` (prior run). Next: scripted surface closed.
-- 2026-09-14 probe-windows reports CGWindowID for screencapture -l:
-  What: the CGWindowList sampler now prints each window's `kCGWindowNumber`
-  (`#<id>` suffix) so a live capture can target the game window directly —
-  `screencapture -x -l<id>` returns the window's composited pixels even
-  while the macOS screen-recording prompt or another window occludes it,
-  which is how the live in-race captures above were taken. Repro:
-  `xcrun swiftc -O out/mm2/probe-windows.swift` compiles; earlier run
-  produced `id=4322 "Midtown Madness 2" @400,193 640x512 L0`.
-  Change: `out/mm2/probe-windows.swift`. Check: `check.sh: OK (fmt 0
-  files, build mm2, whitespace)`. Next: final smoke; scripted surface
-  closed, live input still needs AX.
-- 2026-09-14 San Francisco reached + verified in-race: What: the
-  long-standing unprobed city is now scripted — the RACES dropdowns are
-  two-zone combos: the value text (x≈400-610) opens the item list, the
-  far-right widget (x≈614-640) only spins in place, which is why the
-  earlier chevron clicks never opened it. CRUISE -> LOCATION value
-  (490,220) -> SAN FRANCISCO row (480,240) switched the map to SF's grid
-  and `Loading level 'sf'`; ~3min roam showed correct SF content
-  (parking garage, palm-lined waterfront road, ambient traffic, SF
-  minimap, collision resets), no panic, no missing.txt, only the
-  `sf: room count mismatch` instance of the documented room-count noise.
-  Repro: `THESEUS_HEADLESS=1 THESEUS_INJECT_VKEY="0x28,0x0d"
-  THESEUS_INJECT_CLICK="62,73;490,220;480,240;535,447;530,440" +
-  INJECT_HOLD` on /tmp/mm2g -> `GAMETYPE: roam`, `Loading level 'sf'`.
-  Change: `doc/mm2.md` (dropdown mechanics), `doc/mm2-progress.md`.
-  Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: an SF race mode
-  (BLITZ/CHECKPOINT via LOCATION->SF then RACE NAME) to exercise SF
-  race AI/checkpoints.
 - 2026-09-14 SF Blitz race verified: What: under BLITZ the same
   LOCATION->SF selection switches RACE NAME to an SF race ("IGNORANCE
   IS BLITZ") and plots the checkpoint route on the SF map; in-race the
@@ -633,6 +399,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   + GO DRIVE on /tmp/mm2g. Change: `doc/mm2-progress.md`. Check:
   `check.sh: OK (fmt 0 files,
   whitespace)`. Next: driver-switch chevrons; final soak/sweep.
+- 2026-09-14 SELECT DRIVER chevrons cycle profiles: What: the
+  driver combo's right-edge chevron (~395,148) switches profiles
+  with a live stat reload — clicks cycled DRIVERX -> LINUS (LAST
+  RACE TOP OF THE MORNING) -> TEST (LAST RACE LONDON'S CALLING),
+  each drawing its own stats in the info panel. Repro:
+  `THESEUS_INJECT_CLICK="395,148@20000;395,148@26000"` on /tmp/mm2g.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: scripted
+  surface closed; remaining budget goes to a final soak/sweep.
 - 2026-09-14 graphics toggles + water out-of-bounds verified: What:
   TEXTURED SKY OFF renders a flat lavender gradient (no cloud
   texture — a distinct sky state), VEHICLE REFLECTIONS toggles on
@@ -648,12 +423,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `GAMETYPE: roam`, flat-sky + water frames. Change:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: final sweep.
-- 2026-09-14 SELECT DRIVER chevrons cycle profiles: What: the
-  driver combo's right-edge chevron (~395,148) switches profiles
-  with a live stat reload — clicks cycled DRIVERX -> LINUS (LAST
-  RACE TOP OF THE MORNING) -> TEST (LAST RACE LONDON'S CALLING),
-  each drawing its own stats in the info panel. Repro:
-  `THESEUS_INJECT_CLICK="395,148@20000;395,148@26000"` on /tmp/mm2g.
-  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
-  whitespace)`. Next: scripted
-  surface closed; remaining budget goes to a final soak/sweep.
+- 2026-09-14 session close-out (12 of 12 passes): What: archived the
+  oldest 17 log entries (log back to 20) and ran the final sweep —
+  workspace clippy clean, `cargo build --profile fast -p mm2` green,
+  25s headless smoke reached GameLoop with `test profile loaded` and
+  no missing.txt; `cargo test -p winapi` fails ~4-12 tests
+  nondeterministically in parallel (RefCell/global-state pollution)
+  but all 247 pass with `--test-threads=1` — pre-existing flakiness,
+  not from this doc-only session (recorded in Suspects). Milestones
+  this session: WEATHER dropdown+FOGGY, NET NAME entry, in-race
+  corner buttons+ESC toggle (earlier asymmetry was missed clicks),
+  magenta transient not reproduced, DELETE THIS DRIVER, RAINING,
+  aux keys Q/E/F/H+CLOUDY, pedestrians negative finding (x2 cities),
+  SELECT DRIVER chevrons, graphics toggles+water recovery, archive
+  sweep. Repro: see entries. Change: `doc/mm2-progress.md`,
+  `doc/mm2-progress-archive.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: AX-trusted session for live input; pedestrian
+  spawn-count probe; winapi parallel-test isolation.
