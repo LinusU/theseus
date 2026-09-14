@@ -453,3 +453,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files, whitespace)` (prior run). Next: in-race
   camera/view keys (V/C/B) under the good profile, now that views are
   externally visible.
+- 2026-09-14 CUSTOMIZE CONTROLS opens + real key map captured: What: the
+  last unvisited OPTIONS leaf now renders — the key-remap dialog (click
+  at 470,332 on CONTROL OPTIONS; the earlier 465,307 missed the button)
+  lists the true bindings: TAB map toggle, Q full-screen map, E zoom,
+  F rotating map, H HUD toggle, C CHANGE CAMERA, V THRILL CAM, ENTER
+  horn, SPACE handbrake, arrows drive. An in-race roam on /tmp/mm2g with
+  VKEY taps (C x2, V, TAB, H) shows the car rolled onto its roof after a
+  collision and rendering correctly while flipped for ~60s (authentic —
+  no auto-unflip), ambient traffic flowing past, and TAB toggling the
+  minimap. C/V produced no obvious view change while roof-down, so the
+  camera path is still unproven externally. Repro:
+  `THESEUS_INJECT_CLICK="530,20;520,392;470,332"` menu run +
+  `THESEUS_INJECT_VKEY="0x43@45000,0x43@55000,0x56@65000,0x0f@75000,
+  0x48@85000"` roam. Change: `doc/mm2-progress.md`. Check: `check.sh:
+  OK (fmt 0 files, whitespace)`. Next: retry camera keys on a car that
+  stays upright, or find a new blocker class.
