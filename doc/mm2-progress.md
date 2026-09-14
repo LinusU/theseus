@@ -400,3 +400,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: retry CREATE NEW DRIVER name-entry — entry 860 predates the
   2026-09-12 DrawTextA fix, so the in-place name editor may now render;
   remaining scripted items are thin.
+- 2026-09-14 CREATE NEW DRIVER end-to-end verified: What: the dialog
+  entry 860 couldn't see now renders post-DrawTextA — "CREATE A NEW
+  DRIVER" with an auto-focused "ENTER NEW DRIVER NAME" box; injected
+  letters (0x52,0x41,0x4c,0x50,0x48) typed "RALPH" in red, DONE created
+  `players/player3.sav`+`player3.cfg` and appended `ralph`->`player3`
+  to `players.dir`, and the main menu switched to driver RALPH with
+  fresh stats (LAST RACE: ---). So entry 860's failure was the missing
+  text rendering, not an input/dialog gap. Repro: `THESEUS_INJECT_CLICK=
+  "110,190;290,172;445,362"` + `THESEUS_INJECT_VKEY` letters on
+  /tmp/mm2g -> new profile files + RALPH selected. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run; doc-only). Next: NET NAME text entry on the MULTIPLAYER
+  screen (same text-field path in a different dialog), or a new blocker
+  class — every scripted menu path is now verified.
