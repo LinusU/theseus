@@ -715,9 +715,9 @@ struct StyNote {
     /// `dwVariation` — bitmask of which of the part's 32 variations
     /// (bit `v-1`) this note belongs to.
     variation: u32,
-    /// `mtDuration` in grids.
+    /// `mtDuration` in music ticks (768 per quarter note).
     duration: i32,
-    /// `nTimeOffset` — grid offset applied at play time.
+    /// `nTimeOffset` — tick offset applied to `mtGridStart` at play time.
     time_offset: i16,
     /// `wMusicValue` — in chord modes a packed `octave:chord pos:scale
     /// pos:accidental` nibble tuple; in fixed modes a raw MIDI note.
@@ -2632,12 +2632,14 @@ fn pattern_events(
             pi as u32 ^ seg
         };
         let vmask = variation_mask(part, pref.variation_mode, key, lap);
-        let gpb = part.grids_per_beat.max(1) as f64;
+        // mtGridStart counts the part's grids, but nTimeOffset and
+        // mtDuration are MUSIC_TIME ticks (768 per quarter note).
+        let ticks_per_grid = 768 / part.grids_per_beat.max(1) as i64;
         for n in &part.notes {
             if n.variation & vmask == 0 {
                 continue;
             }
-            let grid = (n.grid_start + n.time_offset as i32).max(0);
+            let tick = (n.grid_start as i64 * ticks_per_grid + n.time_offset as i64).max(0);
             // The note's play mode overrides the part's unless it is 0
             // (fixed) or NONE (inherit).
             let mode = if n.playmode == 0 || n.playmode == PM_NONE {
@@ -2645,7 +2647,6 @@ fn pattern_events(
             } else {
                 n.playmode
             };
-            let tick = grid as i64 * 768 / part.grids_per_beat.max(1) as i64;
             let sub = active_subchord(chords, tick as i32, pref.level);
             let Some(pitch) = music_value_pitch(n.music_value, mode, &sub) else {
                 continue;
@@ -2660,9 +2661,8 @@ fn pattern_events(
                 p += 12;
             }
             let pitch = p.clamp(0, 127) as u8;
-            let grid = grid as f64;
-            let sec = grid / gpb / (tempo / 60.0);
-            let dur_sec = (n.duration.max(0) as f64) / gpb / (tempo / 60.0);
+            let sec = tick as f64 / 768.0 / (tempo / 60.0);
+            let dur_sec = n.duration.max(0) as f64 / 768.0 / (tempo / 60.0);
             events.push(Event {
                 frame: (sec * SYNTH_RATE as f64) as u64,
                 dur: (dur_sec * SYNTH_RATE as f64) as u64,
@@ -6341,6 +6341,58 @@ mod tests {
             ..part
         };
         assert_eq!(variation_mask(&flat, 0, 0, 0), u32::MAX);
+    }
+
+    #[test]
+    fn style_note_offsets_and_durations_are_music_ticks() {
+        // DMUS_IO_STYLENOTE's nTimeOffset and mtDuration are MUSIC_TIME
+        // ticks (768 per quarter note), not grid units: at 2 grids per
+        // beat a note on grid 2 with a 192-tick offset (the usual
+        // 16th-note position) fires at 2*384+192 = 960 ticks and a
+        // 192-tick duration is a quarter beat — not 192 grids.
+        let part_id = GUID::new(1, 2, 3, [4; 8]);
+        let sty = Doc {
+            parts: vec![StyPart {
+                id: part_id,
+                measures: 1,
+                beats: 4,
+                grids_per_beat: 2,
+                playmode: 0x0e,
+                notes: vec![StyNote {
+                    grid_start: 2,
+                    variation: u32::MAX,
+                    duration: 192,
+                    time_offset: 192,
+                    music_value: 0x3000,
+                    velocity: 100,
+                    playmode: 0x0e,
+                }],
+            }],
+            ..Doc::default()
+        };
+        let pattern = StyPattern {
+            name: "p".into(),
+            measures: 1,
+            embellishment: 0,
+            groove_bottom: 0,
+            groove_top: 255,
+            measure_grids: 8,
+            grids_per_beat: 2,
+            motif: false,
+            parts: vec![StyPartRef {
+                part_id,
+                pchannel: 0,
+                lock: 0,
+                level: 0,
+                variation_mode: 0,
+            }],
+        };
+        let ev = pattern_events(&sty, &pattern, &[], 120.0, 0, 0);
+        assert_eq!(ev.len(), 1);
+        // 960 ticks = 1.25 beats at 120 bpm = 0.625 s = 27562 frames.
+        assert_eq!(ev[0].frame, 27562);
+        // 192 ticks = 0.25 beats at 120 bpm = 0.125 s = 5512 frames.
+        assert_eq!(ev[0].dur, 5512);
     }
 
     /// Wrap `DMTK` track bodies into a `RIFF DMSG > LIST trkl` document.

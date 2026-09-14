@@ -961,6 +961,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)` — same commit as the previous entry's doc change.
   Next: user-side fix is bumping the VISIBILITY slider or deleting
   the stale player1/player2 profiles; nothing to fix in code.
+- 2026-09-14 style-note tick units: What: `DMUS_IO_STYLENOTE`
+  `nTimeOffset`/`mtDuration` are MUSIC_TIME ticks (768/quarter), but the
+  scheduler added the offset to `grid_start` in grid units and divided
+  duration by `grids_per_beat` — at 2 grids/beat the dominant 192-tick
+  offset (a 16th note) fired ~96 beats late and every note rang ~384x
+  its authored length (wave end, not note end). Repro: field dump of
+  `aud/dmusic/london.sty` out of `mm2aud.ar` (offsets 0/192/377, durs
+  ~100-190 = ticks); new test `style_note_offsets_and_durations_are_
+  music_ticks`. Change: `pattern_events` computes
+  `tick = grid*768/gpb + time_offset`, `sec/dur` from ticks
+  (`win32/winapi/src/dmusic.rs`). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` — 239 winapi tests; 75s
+  headless menu smoke equivalent to pre-change (menu PauseBreakDown is
+  sparse either way). Next: `crve`/`curl` style/seq curve items — the
+  3,720 shipped pitchbend/CC pan+volume events are still dropped.
 - 2026-09-14 DirectMusic notification stubs proved dead code: What:
   traced the game's notification path — the music manager creates an
   event (`CreateEventA` at `0x51614b`, stored at `mgr+0x2c`), calls
