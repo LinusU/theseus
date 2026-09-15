@@ -862,3 +862,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   winapi, build mm2, whitespace)`. Next: continue the fresh-blocker
   sweep (replay UI trigger still unlocated; crash-course under the
   transform path uncensused).
+- 2026-09-15 crash course verified under the transform path: What: the
+  mode last ran before the HWTNL/VB/strided/lighting work; a scripted
+  run now drives it end to end — the London Cabbie and Golden Gate
+  Stunt school screens both render their full curricula (LESSON combo
+  LONDON LEAP / FREQUENT FLYER, tip text, BLITZ/CHECKPOINT radios),
+  `GAMETYPE: crash0` loads `sf`, the in-lesson HUD shows the CHECK
+  counter (104 -> 304), green countdown timer and London/SF minimap,
+  the yellow TIME'S UP banner lands at expiry, and the lesson-end menu
+  renders RESTART LESSON / OPTIONS / BACK TO SCHOOL / EXIT TO WINDOWS.
+  Repro: `THESEUS_INJECT_VKEY=0x0d@8000` + `515,446@20000;515,446@24000`
+  + `0x26@45000+60000` + FRAME_DUMP_EVERY=300 on /tmp/mm2g -> `GAMETYPE:
+  crash0`, `Loading level 'sf'`, lesson frames + end menu. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run; doc-only). Next: replay UI trigger still unlocated; fresh
+  blocker hunt continues.
