@@ -160,6 +160,14 @@ guest received; click the window and press keys while it runs. Injected input
 (`THESEUS_INJECT_*`) enters after SDL and cannot show whether macOS delivers
 keys at all.
 
+Keys can be posted without a human via `out/mm2/probe-key.swift` (build with
+`xcrun swiftc -O out/mm2/probe-key.swift -o /tmp/probe-key`, then
+`/tmp/probe-key 125 126 36` for down/up/Return while the game is frontmost).
+It posts real `CGEvent` keypresses, but macOS silently drops them unless the
+hosting process holds Accessibility permission (`AXIsProcessTrusted`) —
+grant the terminal or agent host under System Settings -> Privacy & Security
+-> Accessibility, or press the keys by hand.
+
 Debug environment knobs, all optional:
 
 - `THESEUS_HEADLESS=1` — run without an SDL window.
