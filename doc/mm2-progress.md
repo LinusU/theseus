@@ -37,10 +37,15 @@ User-requested priority backlog, in order. Open items outrank every audit:
    geometry — the rasterizer now runs those verts through the device
    WORLD*VIEW*PROJ+viewport path, so the in-race world also draws on
    the hardware device (texture-stage MODULATE honored, WRAP/MIRROR/
-   CLAMP addressing, Bayer dither). Remaining: in-race artifact
-   investigation (black foreground mass, oversized glow sprites, HUD
-   absent in captured frames — see the 2026-09-15 artifact-hunt
-   entry) plus a live capture on a display while a human drives.
+   CLAMP addressing, Bayer dither). 2026-09-15: artifact hunt resolved —
+   a controlled A/B under stale and healthy gfxconf records produced the
+   identical scene; the "black mass" and oversized glow are authentic
+   translucent particle/flare sprites at a camera wedged on a wall, and
+   the race HUD (CHECK counter, timer, checkpoint arrow) renders under
+   the transform path in blitz. Untransformed draws are now clipped at
+   the near plane like real D3D. Remaining: a live capture on a display
+   while a human drives — activation verified (frontmost=mm2) but
+   physical key delivery still needs AX trust/a human.
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
@@ -600,3 +605,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: confirm race-mode HUD under the transform path
   (blitz countdown/CHECK draws) or accept roam HUD absence as
   authentic; live human-driven capture still needs a display.
+- 2026-09-15 blitz HUD verified + live activation probe: What: a
+  scripted blitz race under the transform path renders the race HUD —
+  `CHECK` counter, green up-timer (00:42 -> 02:06), and the yellow
+  checkpoint arrow — over a correctly textured street scene, closing
+  the "HUD absent" suspect (roam simply submits no HUD draws). Live
+  check with `out/mm2/probe-input.sh 70`: `frontmost=mm2` at every
+  sample, the 640x512 window enumerated via CGWindowList, and the
+  activation sequence delivered on both edges; no key messages —
+  osascript reports -1728 (no AX trust), so physical key delivery
+  remains unverifiable unattended and stays open per the input rules.
+  Housekeeping: ~45 orphaned `mm2` processes from prior sessions were
+  accumulating and slowing runs; killed; menu-to-race is now ~2x
+  faster. Repro: RACES + `62,102` + SELECT VEHICLE + GO DRIVE spam on
+  /tmp/mm2g -> `GAMETYPE: blitz0`. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)` (doc-only). Next:
+  a display + AX-trusted session for live key/click delivery and a
+  human-driven capture — the last open physical-input item.
