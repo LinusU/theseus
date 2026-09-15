@@ -533,3 +533,30 @@ Suspects worth a look when the backlog is otherwise blocked:
   sky region renders black, a blown white blob (likely the car or
   a flare sprite) sits bottom-left, and the HUD/minimap is absent
   in the captured frames.
+- 2026-09-15 transform-path artifact hunt (inconclusive): What:
+  A/B on /tmp/mm2g proved the uniform-blue in-race frame was NOT a
+  texture-stage regression — the pre-modulate binary produced the
+  identical md5 frame; the cause was the HWTNL device submitting
+  untransformed FVFs (0x112 = 234k calls, 0x1e2 = 349k, 0x102 =
+  4.8k in one run). With the transform path the world now draws,
+  but the captured scene is a static waterfront band (buildings,
+  water, promenade — possibly a fixed intro/bumper camera; the SW
+  device run showed a different chase-cam spawn) with a large
+  black foreground mass and a blown white glow sprite. Probe data:
+  `THESEUS_PROBE=60,420,140,50` -> blob pixels come from tex
+  0x132c108 (radial glow sprite, written color=0xffff) and tex
+  0xd4b2d8 (all-black A4R4G4B4 sprite, written color=0x0000, ~29k
+  px per draw, sa=1..57, SRCALPHA/INVSRCALPHA); all tex=0x0
+  untextured draws wrote 0 px; ~52% of all draws wrote 0 px
+  (behind-camera culls and/or degenerate); clear color is dark
+  navy 0xff001e3c. `THESEUS_NO_YFLIP=1` made the frame strictly
+  worse (mostly black), so the viewport y-flip stands. Repro:
+  headless cruise on /tmp/mm2g, dump every 400-500 flips, click
+  ladder `520,445` every 60s from 400-920s (menu load is ~500s
+  under dumps, so short ladders miss). Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)` (prior run; doc-only). Next: pin down the black
+  foreground mass (shadow sprite over-draw vs camera inside
+  geometry vs parked pre-drive camera) — compare HWTNL vs SW
+  device at a controlled spawn, or step past the intro state with
+  a late camera/interaction key; HUD/minimap still unseen in-race.
