@@ -877,3 +877,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
   (prior run; doc-only). Next: replay UI trigger still unlocated; fresh
   blocker hunt continues.
+- 2026-09-15 in-race camera/view keys work in a BLITZ race: What: the
+  earlier roam finding ("C/V delivered but inert — single-cam or
+  mode-gated") resolves positive in a real race. A scripted BLITZ on SF
+  (RACES -> BLITZ radio at 62,104 -> SELECT VEHICLE -> GO DRIVE ->
+  GAMETYPE: blitz0) shows the chase cam, then a V (THRILL CAM) tap
+  switches to a fixed cinematic roadside vantage (checkpoint pylon view,
+  no car), then a C (CHANGE CAMERA) tap cycles back to the chase cam —
+  the view-key path works end to end under the transform pipeline. The
+  race also advances correctly: the CHECK counter increments (005 -> 205)
+  and the green blitz timer counts down (00:30:00 -> 00:14:90). Repro:
+  `THESEUS_INJECT_CLICK="515,331@12000;62,104@20000;530,445@26000;
+  530,440@32000"` + `0x26@55000+90000` + VKEY `0x43@75000,0x43@90000,
+  0x56@105000,0x43@120000` + FRAME_DUMP_EVERY=150 on /tmp/mm2g ->
+  `GAMETYPE: blitz0`, chase/cinematic/chase frames. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run; doc-only). Next: replay UI trigger still unlocated; the
+  scripted surface is otherwise closed.
