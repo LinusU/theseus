@@ -3055,6 +3055,32 @@ fn rasterize(
     lpwIndices: u32,
     dwIndexCount: u32,
 ) {
+    if std::env::var("THESEUS_PED_PROBE").is_ok() {
+        // Identify which generated function submitted each draw by walking
+        // the ebp chain for caller return addresses.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n.is_multiple_of(30000) {
+            let mut ebp = ctx.cpu.regs.ebp;
+            let mut s = String::new();
+            for _ in 0..10 {
+                if ebp < 0x1000
+                    || ebp
+                        .checked_add(8)
+                        .is_none_or(|e| e > ctx.memory.bytes.len() as u32)
+                {
+                    break;
+                }
+                let (caller, ret) = (ctx.memory.read::<u32>(ebp), ctx.memory.read::<u32>(ebp + 4));
+                s.push_str(&format!("{ret:#x} "));
+                if caller <= ebp {
+                    break;
+                }
+                ebp = caller;
+            }
+            log::warn!("DRAWCALLER[{n}] prim={dptPrimitiveType} fvf={dwVertexTypeDesc:#x} ret={s}");
+        }
+    }
     // The race loop submits pre-transformed XYZRHW geometry under the
     // software device and untransformed pre-lit XYZ under HWTNL; both
     // reduce to the same RHW rasterization after the vertex read.

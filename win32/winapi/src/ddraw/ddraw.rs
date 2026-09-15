@@ -581,6 +581,24 @@ impl Surface {
                  pos60 x[{minx:.0}..{maxx:.0}] z[{minz:.0}..{maxz:.0}]"
             );
             log::warn!("  pedpos {plist}");
+            // The anim object is embedded at ped+0xC0; [ped+0xC0] is its
+            // vtable. Dump all slots to find the Render method.
+            let vt = mem.read::<u32>(base + 0xc0);
+            let mut vs = String::new();
+            for k in 0..16u32 {
+                vs.push_str(&format!("{}:{:#x} ", k, mem.read::<u32>(vt + k * 4)));
+            }
+            log::warn!("  animvt vt={vt:#x} {vs}");
+            // ped0 pointer fields -> each target's vtable (find the renderable)
+            let mut ps = String::new();
+            for o in (0u32..0x134).step_by(4) {
+                let p = mem.read::<u32>(base + o);
+                if (0x400000..0x10000000).contains(&p) {
+                    let tvt = mem.read::<u32>(p);
+                    ps.push_str(&format!("+{o:x}->{p:#x}(vt{tvt:#x}) "));
+                }
+            }
+            log::warn!("  ped0 ptrs {ps}");
             // camera world position from the current VIEW transform
             for dev in super::d3d7::d3d_state().devices.borrow().values() {
                 if let Some(v) = dev.transforms.get(&2u32) {

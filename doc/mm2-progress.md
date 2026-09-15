@@ -683,3 +683,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   inconclusive (submitted verts use small local coords that collide with
   the numeric ped band); need the scene/room registration that submits
   each ped's model.
+- 2026-09-15 ped render confirmed dead; path traced to scene submits:
+  What: submitted verts ARE world-space (draw centroids span 0-450 u) so
+  a ped mesh would show world coords at a ped position — none does with
+  a person texture, confirming peds never reach D3D (not merely
+  hard-to-spot). Every draw funnels through ~5 submit fns (`0x4A58xx`,
+  `0x4656xx`, `0x57B17E`) called by scene-render drivers in
+  part_13-16, so the ped gap is upstream — its scene node is never
+  reached by the traversal. The ped `+0xC0` anim player is sim-only (6
+  vmethods, no Render); the renderable is the `+0x9C` anim controller
+  (vtable `0x5B52F0`, 12 methods in part_88). Repro:
+  `THESEUS_PED_PROBE=1` SF roam -> `DRAWCALLER` ebp-chain walk +
+  `animvt`/`ped0 ptrs` dumps. Change: adds `DRAWCALLER` (ebp-chain
+  draw-caller id) to `rasterize` and `animvt`/`ped0 ptrs` dumps to the
+  flip probe, all env-gated; `win32/winapi/src/ddraw/d3d7.rs`,
+  `win32/winapi/src/ddraw/ddraw.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: find where the ped scene node registers to a room's draw list
+  (or the manager's per-frame render iteration) and why it is not
+  visited — likely a gating flag or a broken scene-graph attach.
