@@ -847,3 +847,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   OK (fmt 0 files, whitespace)`. Next: verify no other hand-edits linger
   in generated parts (eprintln sweep now reads 0); continue the
   fresh-blocker sweep.
+- 2026-09-15 ExitThread unwinds only the calling worker: What: the export
+  warned "exiting the whole process" and called `std::process::exit`
+  unconditionally — any `CreateThread` worker calling it would have killed
+  the game (MM2 doesn't import it, so latent). Moved from `kernel32/misc.rs`
+  to `kernel32/thread.rs`; for `thread_id != 1` it now points esp at the
+  TEB's StackBase — exactly the esp the thread's entry `call32_x86`
+  recorded as its return target — so the cpu_loop exits on its normal
+  exact-match, the host proc returns, and the thread object is signaled.
+  The main thread (id 1) keeps `process::exit(dwExitCode)`. Repro: unit
+  test only (no guest caller); `cargo test -p winapi` -> 259 passed.
+  Change: `win32/winapi/src/kernel32/{misc.rs,thread.rs}`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 2 files, clippy+test
+  winapi, build mm2, whitespace)`. Next: continue the fresh-blocker
+  sweep (replay UI trigger still unlocated; crash-course under the
+  transform path uncensused).

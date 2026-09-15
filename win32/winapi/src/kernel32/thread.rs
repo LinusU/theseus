@@ -222,6 +222,21 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
     ctx.thread_id
 }
 
+#[win32_derive::dllexport]
+pub fn ExitThread(ctx: &mut Context, dwExitCode: u32) {
+    // On the initial thread this is the process exit; on a CreateThread
+    // worker it ends only that thread. Pointing esp at the thread's initial
+    // stack top makes the entry call32_x86's cpu_loop hit its return target
+    // exactly, so the host proc returns and signals the thread object.
+    if ctx.thread_id == 1 {
+        std::process::exit(dwExitCode as i32);
+    }
+    match teb(ctx) {
+        Some(teb) => ctx.cpu.regs.esp = teb.Tib.StackBase,
+        None => std::process::exit(dwExitCode as i32),
+    }
+}
+
 const TLS_OUT_OF_INDEXES: u32 = 0xffff_ffff;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -555,5 +570,22 @@ mod tests {
         assert_eq!(tib_self, ctx.cpu.regs.fs_base);
         assert_eq!(stack_base, ctx.cpu.regs.esp);
         assert_eq!(stack_limit + DEFAULT_STACK_SIZE, stack_base);
+    }
+
+    #[test]
+    fn exit_thread_unwinds_a_worker_to_its_stack_base() {
+        use super::ExitThread;
+
+        let mut ctx = Context {
+            thread_id: 7,
+            ..context()
+        };
+        // A worker's TEB records its stack top (init_thread writes the same
+        // address into esp, where the entry call32_x86 records its return
+        // target); a deep frame sits below it.
+        crate::kernel32::teb_mut(&mut ctx).unwrap().Tib.StackBase = 0x3000;
+        ctx.cpu.regs.esp = 0x2000;
+        ExitThread(&mut ctx, 0);
+        assert_eq!(ctx.cpu.regs.esp, 0x3000);
     }
 }
