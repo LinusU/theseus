@@ -89,8 +89,9 @@ Suspects worth a look when the backlog is otherwise blocked:
   `[obj+64h]`, `[ebx+0A8h]`==3, `0x6820B4`) read `count=40` on a
   max-density SF roam, `AIMAP.Init: Done!` completed, and the game
   ran in-race with no crash (the 1 MiB guest-stack fix covers the
-  ped mesh parser's 176 KiB `__chkstk`). Remaining nicety: a frame
-  catching a walker on a sidewalk.
+  ped mesh parser's 176 KiB `__chkstk`). DONE 2026-09-15: walkers
+  visible on the promenade in dumped frames — see the
+  D3DTS_WORLD=1 milestone below.
 - DONE 2026-09-14: `cargo test -p winapi` was flaky in parallel —
   shared RefCell/global state (process heap, PLAYING, COM object
   blocks) made ~4-12 tests fail nondeterministically.
