@@ -688,14 +688,17 @@ fn car_pos(mem: &Memory, car: u32) -> Option<[f32; 3]> {
     if !plausible_ptr(car) {
         return None;
     }
-    let body = mem.read::<u32>(car.wrapping_add(0xb8));
+    // try_read: the scan reads arbitrary object fields as would-be pointers,
+    // so values that merely look aligned (a float like 1.0f -> 0x3F800000)
+    // must not spam the out-of-bounds error log.
+    let body = mem.try_read::<u32>(car.wrapping_add(0xb8))?;
     if !plausible_ptr(body) {
         return None;
     }
     let pos = [
-        mem.read::<f32>(body + 0x90),
-        mem.read::<f32>(body + 0x94),
-        mem.read::<f32>(body + 0x98),
+        mem.try_read::<f32>(body + 0x90)?,
+        mem.try_read::<f32>(body + 0x94)?,
+        mem.try_read::<f32>(body + 0x98)?,
     ];
     // Finite, in world range, and not the degenerate origin — a zeroed body
     // would otherwise pass the shape test.

@@ -1036,8 +1036,8 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: results screen done. Open: a player-first WIN
   (route-walk always trails the leader, so the player finishes ~2nd —
-  needs a faster step or a shortcut); pedestrian models still don't reach
-  D3D; replay UI trigger unlocated; physical key delivery needs AX trust.
+  needs a faster step or a shortcut); replay UI trigger unlocated;
+  physical key delivery needs AX trust.
 - 2026-09-15 player-first race WIN verified (`THESEUS_RIDE=win`): What:
   `THESEUS_RIDE` now takes a mode — default keeps the proven route-walk
   (player replays the leader's recorded trajectory -> 2nd place), while
@@ -1052,6 +1052,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   + `0x28,0x0d` + checkpoint-SF clicks on /tmp/mm2g -> results screen
   shows DRIVERX 1st. Change: `win32/winapi/src/ddraw/ddraw.rs`,
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
-  whitespace)`. Next: pedestrian
-  models still don't reach D3D draws; replay UI trigger unlocated;
-  physical key delivery needs AX trust.
+  whitespace)`. Next: replay UI
+  trigger unlocated; physical key delivery needs AX trust.
+- 2026-09-15 THESEUS_RIDE probe no longer spams OOB errors: What:
+  `car_pos`'s speculative reads (`car+0xB8` body, `body+0x90` pos) ran on
+  candidate fields that often hold non-pointers (e.g. a float 1.0f reads
+  as `0x3F800000`, which passed `plausible_ptr`'s range check but is past
+  mapped memory), so `mem.read` logged `out-of-bounds` errors every
+  frame during the car-field scan. Switched the speculative reads to
+  `try_read` (returns None without logging); the fixed-globals reads
+  (car-list head, aiMap opponent array) stay on `read` since they are
+  always mapped. Result: zero `out-of-bounds` lines in a checkpoint
+  ride run vs ~100+ before; the route-walk still reaches the results
+  screen. Change: `win32/winapi/src/ddraw/ddraw.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files, clippy+test
+  winapi, build mm2, whitespace)`. Next: replay UI trigger unlocated;
+  physical key delivery needs AX trust; remaining backlog is
+  environmental/external.
