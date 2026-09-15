@@ -979,3 +979,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   null handler — likely a results-screen button (REPLAY/NEXTRACE) whose
   action target isn't wired, or a teardown race; then guard or
   implement the handler.
+- 2026-09-15 results screen composites its widgets but they blit blank:
+  What: the white box is the post-race results screen drawn via
+  DirectDraw `IDirectDrawSurface::Blt`, NOT a missing draw. All other
+  UI renders perfectly (RACES menu shows styled image buttons, radio
+  buttons, sliders, dropdowns, SF-map + bg jpg). On the results screen
+  `blit_copy` runs every frame and copies the right widgets at the
+  right rects: a 372x300 panel -> (40,75)-(412,375); RESULT_* buttons
+  134x48/200x48 -> (440,75)-(640,267); standings text rows 222x20 ->
+  (40,396)-(262,436); a 640x480 bg. Yet the panel + buttons + text all
+  land WHITE. So the src `IDirectDrawSurface`s are empty (or decode to
+  white) when composited — the RESULT_* texture/text surfaces are
+  created but never populated, OR their pixel format converts to white.
+  Repro: checkpoint SF + probe -> GAME OVER -> `[blit]` log shows the
+  widgets blitting to `0x6b6430`. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)`. Next: dump a results src
+  surface (THESEUS_SRC_DUMP) to confirm blank vs format-vs-white; then
+  find why the results widgets' surfaces aren't populated (texture
+  upload or surface-lock/update ordering for that screen's
+  `dgBitmap`/`mmSurface` path).
