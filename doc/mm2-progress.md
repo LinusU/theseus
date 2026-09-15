@@ -987,14 +987,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `blit_copy` runs every frame and copies the right widgets at the
   right rects: a 372x300 panel -> (40,75)-(412,375); RESULT_* buttons
   134x48/200x48 -> (440,75)-(640,267); standings text rows 222x20 ->
-  (40,396)-(262,436); a 640x480 bg. Yet the panel + buttons + text all
-  land WHITE. So the src `IDirectDrawSurface`s are empty (or decode to
-  white) when composited — the RESULT_* texture/text surfaces are
-  created but never populated, OR their pixel format converts to white.
-  Repro: checkpoint SF + probe -> GAME OVER -> `[blit]` log shows the
-  widgets blitting to `0x6b6430`. Change: `doc/mm2-progress.md`. Check:
-  `check.sh: OK (fmt 0 files, whitespace)`. Next: dump a results src
-  surface (THESEUS_SRC_DUMP) to confirm blank vs format-vs-white; then
-  find why the results widgets' surfaces aren't populated (texture
-  upload or surface-lock/update ordering for that screen's
-  `dgBitmap`/`mmSurface` path).
+  (40,396)-(262,436); a 640x480 bg. Dumped the src surfaces via
+  THESEUS_SRC_DUMP: they are FULLY populated — the 372x300 surface is
+  the standings table (OPPONENT rows + "LINUS" + times), a 134x48 is
+  "RESTART RAC[E]", a 222x20 is "CHECKPOINT RACE" — all WHITE text on a
+  BLACK bg (RGB565). Each blits with src color key {0,0} (black ->
+  transparent), so only the white text lands. The white box therefore =
+  the white text is drawn over a WHITE background -> invisible. So the
+  defect is NOT the widgets; it's that the results screen's background/
+  panel under the text renders WHITE instead of its intended dark/
+  styled backdrop. Repro: checkpoint SF + probe -> GAME OVER ->
+  `[blit]`/src-dump shows populated widgets blitting to `0x6b6430`.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: find what fills the results bg/panel region
+  white — likely a results backdrop surface (a `RESULT_*`/panel texture
+  or a `dgBitmap`/`asMesh` 3D panel quad) that fails to populate, OR the
+  composite `0x6b6430` cleared white under an in-race overlay; capture
+  the results-frame composite + bg surface to see which.
