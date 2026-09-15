@@ -605,15 +605,18 @@ impl Surface {
         }
         // THESEUS_RIDE drags the player through a race so a scripted run can
         // reach the post-race results screen, which requires a real player
-        // finish. Each flip it copies a racing opponent's trailing body
-        // position into the player's, so the player visits every checkpoint
-        // the opponent passed through, in order, a moment behind. The car
-        // list head is the global at 0x6B1F60 (node+0x14 = car, node+0x2C =
-        // next; the head node's car is the player). A car's body is at
-        // car+0xB8 and its position vec3 at body+0x90; the checkpoint
-        // proximity test accepts any car within 75 m.
-        if std::env::var("THESEUS_RIDE").is_ok() {
-            ride_leader(mem, flip_n);
+        // finish. Each flip it replays the leading opponent's recorded
+        // trajectory into the player's body position, so the player visits
+        // every checkpoint the leader passed through, in order. With
+        // THESEUS_RIDE=win the player is instead planted a few metres ahead
+        // of the leader's travel direction, so it reaches every checkpoint
+        // and the finish line first. The car list head is the global at
+        // 0x6B1F60 (node+0x14 = car, node+0x2C = next; the head node's car is
+        // the player). A car's body is at car+0xB8 and its position vec3 at
+        // body+0x90; the checkpoint proximity test accepts any car within
+        // 75 m.
+        if let Ok(mode) = std::env::var("THESEUS_RIDE") {
+            ride_leader(mem, flip_n, mode == "win");
         }
         log::debug!(
             "flip[{flip_n}]: front={:#x} back={:#x} back.pixels={:#x} {}x{}",
@@ -711,7 +714,7 @@ fn car_pos(mem: &Memory, car: u32) -> Option<[f32; 3]> {
 /// [0x6B1DF0+0x68] (count u16 at +0x6C, stride 0x9794); each opponent object
 /// references its car at a field discovered once by scanning for a pointer to
 /// a car-shaped object (car+0xB8 = body, body+0x90 = world position).
-fn ride_leader(mem: &mut Memory, flip_n: u64) {
+fn ride_leader(mem: &mut Memory, flip_n: u64, win: bool) {
     use std::sync::{LazyLock, Mutex};
     static STATE: LazyLock<Mutex<RideState>> = LazyLock::new(Mutex::default);
     let head = mem.read::<u32>(0x6b1f60);
@@ -781,6 +784,43 @@ fn ride_leader(mem: &mut Memory, flip_n: u64) {
         if d2 > 25.0 && best.is_none_or(|(_, s)| d2 > s) {
             best = Some((car, d2));
         }
+    }
+    // Win mode: plant the player a few metres ahead of the leader along its
+    // direction of travel, so the player touches every checkpoint just before
+    // the leader does and crosses the finish first.
+    if win && let Some((leader, _)) = best {
+        let lpath = &state.paths[&leader];
+        let cur = *lpath.last().unwrap();
+        let dir = if lpath.len() >= 2 {
+            let prev = lpath[lpath.len() - 2];
+            let d = [cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]];
+            let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if n > 0.5 {
+                [d[0] / n, d[1] / n, d[2] / n]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let pos = [
+            cur[0] + dir[0] * 5.0,
+            cur[1] + dir[1] * 5.0,
+            cur[2] + dir[2] * 5.0,
+        ];
+        mem.write::<f32>(player_body + 0x90, pos[0]);
+        mem.write::<f32>(player_body + 0x94, pos[1]);
+        mem.write::<f32>(player_body + 0x98, pos[2]);
+        if dump {
+            log::warn!(
+                "RIDE-WIN[{flip_n}] player_car={player_car:#x} leader={leader:#x} \
+                 pos=({:.0},{:.0},{:.0})",
+                pos[0],
+                pos[1],
+                pos[2]
+            );
+        }
+        return;
     }
     // Extend the route with the leader's trajectory. On a leadership change
     // splice the new leader's recorded path in at the point nearest the

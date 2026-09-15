@@ -1038,3 +1038,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   (route-walk always trails the leader, so the player finishes ~2nd —
   needs a faster step or a shortcut); pedestrian models still don't reach
   D3D; replay UI trigger unlocated; physical key delivery needs AX trust.
+- 2026-09-15 player-first race WIN verified (`THESEUS_RIDE=win`): What:
+  `THESEUS_RIDE` now takes a mode — default keeps the proven route-walk
+  (player replays the leader's recorded trajectory -> 2nd place), while
+  `THESEUS_RIDE=win` plants the player ~5 m ahead of the leading opponent
+  along its direction of travel, so the player touches every checkpoint
+  just before the leader and crosses the finish first. Result on the SF
+  checkpoint race: standings `1 DRIVERX 00:49:38`, `2 OPPONENT 2`, ...,
+  7 racers — the player WON. The EVENT RESULTS screen again renders
+  correctly (dark rshi_bk backdrop, standings, buttons). This closes the
+  "a player-first race win has not been verified" gap — the game's win
+  path (standings, results) works end to end. Repro: `THESEUS_RIDE=win`
+  + `0x28,0x0d` + checkpoint-SF clicks on /tmp/mm2g -> results screen
+  shows DRIVERX 1st. Change: `win32/winapi/src/ddraw/ddraw.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: pedestrian
+  models still don't reach D3D draws; replay UI trigger unlocated;
+  physical key delivery needs AX trust.
