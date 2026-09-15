@@ -578,3 +578,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`.
   Next: in-race frame on the transform path (black foreground mass /
   glow blob / HUD) once a scripted run reaches the race.
+- 2026-09-15 near-plane clip + artifact A/B: artifacts are game-state
+  authentic: What: untransformed draws are now clipped in clip space
+  (Sutherland-Hodgman vs w>eps and z>=0, attribute lerp, fan
+  re-triangulation, segment clip) matching real D3D near-plane
+  semantics, and a controlled A/B — same scripted roam on /tmp/mm2g
+  under the stale pre-enum gfxconf record (+0x5c=1) and the healthy
+  HWTNL record (+0x5c=3) — produced the identical scene on both. Full-screen
+  probe: every draw is untransformed fvf=0x1e2, prim 4/5/6, single rt
+  0x750488, sane states, nothing skipped; the "black mass" is the
+  translucent-black particle texture 0xd4b2d8 alpha-blended (sa 17-68)
+  and the "glow blob" a flare sprite, both legitimately large with the
+  injected-throttle car wedged on a wall under the camera. The clip
+  changed no pixel here — those verts were already inside the clip
+  volume — so it lands as correctness hardening, not a visual fix.
+  HUD: zero RHW draws are submitted in roam at all; roam's HUD is not
+  D3D-submitted (race-mode HUD verified in earlier entries). Repro:
+  scripted roam + `THESEUS_PROBE=0,0,640,480` -> 36k hits, all legit.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: confirm race-mode HUD under the transform path
+  (blitz countdown/CHECK draws) or accept roam HUD absence as
+  authentic; live human-driven capture still needs a display.

@@ -2364,43 +2364,33 @@ fn fvf_offsets(fvf: u32) -> (u32, u32, u32) {
     (diff, spec, o)
 }
 
-/// Transform an untransformed vertex through the device's
-/// world*view*projection matrix and viewport into RHW form. `None`
-/// when the vertex lands on or behind the clip w-plane.
-fn transform_vertex(
-    mem: &Memory,
-    addr: u32,
-    fvf: u32,
-    mvp: &[f32; 16],
-    vp: &(f32, f32, f32, f32, f32, f32, bool),
-) -> Option<RhwVertex> {
+/// Vertex in homogeneous clip space carrying its untransformed
+/// attributes, so a primitive can be clipped before projection.
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    cw: f32,
+    diffuse: u32,
+    specular: u32,
+    u: f32,
+    v: f32,
+}
+
+/// Read an untransformed vertex and multiply it through the device's
+/// world*view*projection matrix into clip space.
+fn read_clip_vertex(mem: &Memory, addr: u32, fvf: u32, mvp: &[f32; 16]) -> ClipVertex {
     let x = mem.read::<f32>(addr);
     let y = mem.read::<f32>(addr + 4);
     let z = mem.read::<f32>(addr + 8);
     // D3D row-vector convention: clip = v * mvp.
-    let cx = x * mvp[0] + y * mvp[4] + z * mvp[8] + mvp[12];
-    let cy = x * mvp[1] + y * mvp[5] + z * mvp[9] + mvp[13];
-    let cz = x * mvp[2] + y * mvp[6] + z * mvp[10] + mvp[14];
-    let cw = x * mvp[3] + y * mvp[7] + z * mvp[11] + mvp[15];
-    if cw <= 1e-6 {
-        return None;
-    }
-    let (vx, vy, vw, vh, vz0, vz1, flip_y) = *vp;
-    let inv = 1.0 / cw;
     let (doff, soff, toff) = fvf_offsets(fvf);
-    let u = mem.read::<f32>(addr + toff);
-    let v = mem.read::<f32>(addr + toff + 4);
-    Some(RhwVertex {
-        x: vx + (cx * inv + 1.0) * vw * 0.5,
-        y: vy
-            + (if flip_y {
-                1.0 - cy * inv
-            } else {
-                cy * inv + 1.0
-            }) * vh
-                * 0.5,
-        z: vz0 + cz * inv * (vz1 - vz0),
-        w: inv,
+    ClipVertex {
+        cx: x * mvp[0] + y * mvp[4] + z * mvp[8] + mvp[12],
+        cy: x * mvp[1] + y * mvp[5] + z * mvp[9] + mvp[13],
+        cz: x * mvp[2] + y * mvp[6] + z * mvp[10] + mvp[14],
+        cw: x * mvp[3] + y * mvp[7] + z * mvp[11] + mvp[15],
         diffuse: if fvf & 0x040 != 0 {
             mem.read::<u32>(addr + doff)
         } else {
@@ -2411,11 +2401,116 @@ fn transform_vertex(
         } else {
             0
         },
-        u,
-        v,
-        u_w: u * inv,
-        v_w: v * inv,
+        u: mem.read::<f32>(addr + toff),
+        v: mem.read::<f32>(addr + toff + 4),
+    }
+}
+
+/// Project a clip-space vertex through the viewport into RHW form.
+/// `None` when the vertex is on or behind the eye plane.
+fn project_clip(v: &ClipVertex, vp: &(f32, f32, f32, f32, f32, f32, bool)) -> Option<RhwVertex> {
+    if v.cw <= 1e-6 {
+        return None;
+    }
+    let (vx, vy, vw, vh, vz0, vz1, flip_y) = *vp;
+    let inv = 1.0 / v.cw;
+    Some(RhwVertex {
+        x: vx + (v.cx * inv + 1.0) * vw * 0.5,
+        y: vy
+            + (if flip_y {
+                1.0 - v.cy * inv
+            } else {
+                v.cy * inv + 1.0
+            }) * vh
+                * 0.5,
+        z: vz0 + v.cz * inv * (vz1 - vz0),
+        w: inv,
+        diffuse: v.diffuse,
+        specular: v.specular,
+        u: v.u,
+        v: v.v,
+        u_w: v.u * inv,
+        v_w: v.v * inv,
     })
+}
+
+fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
+    let mut out = 0u32;
+    for shift in [24u32, 16, 8, 0] {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        out |= ((ca + (cb - ca) * t) as u32).min(255) << shift;
+    }
+    out
+}
+
+fn lerp_clip(a: &ClipVertex, b: &ClipVertex, t: f32) -> ClipVertex {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    ClipVertex {
+        cx: l(a.cx, b.cx),
+        cy: l(a.cy, b.cy),
+        cz: l(a.cz, b.cz),
+        cw: l(a.cw, b.cw),
+        diffuse: lerp_color(a.diffuse, b.diffuse, t),
+        specular: lerp_color(a.specular, b.specular, t),
+        u: l(a.u, b.u),
+        v: l(a.v, b.v),
+    }
+}
+
+/// Clip a clip-space polygon against the near plane (Sutherland-Hodgman).
+/// D3D's clip volume is 0 <= z <= w with w > 0; both planes are clipped —
+/// w <= EPS puts a vertex on or behind the eye and z < 0 behind the near
+/// plane, and projecting either unclipped produces inverted or unbounded
+/// screen coordinates (sky domes lose whole triangles, near sprites
+/// explode into screen-covering slivers).
+fn clip_poly_near(poly: &[ClipVertex]) -> Vec<ClipVertex> {
+    let planes: [fn(&ClipVertex) -> f32; 2] = [|v: &ClipVertex| v.cw - 1e-6, |v: &ClipVertex| v.cz];
+    let mut out: Vec<ClipVertex> = poly.to_vec();
+    for dist in planes {
+        let mut next = Vec::with_capacity(out.len() + 2);
+        for i in 0..out.len() {
+            let cur = out[i];
+            let prev = out[(i + out.len() - 1) % out.len()];
+            let (dc, dp) = (dist(&cur), dist(&prev));
+            if dc >= 0.0 {
+                if dp < 0.0 {
+                    next.push(lerp_clip(&prev, &cur, dp / (dp - dc)));
+                }
+                next.push(cur);
+            } else if dp >= 0.0 {
+                next.push(lerp_clip(&prev, &cur, dp / (dp - dc)));
+            }
+        }
+        out = next;
+        if out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// Clip a clip-space segment's parameter range against the same near
+/// planes, returning the clipped endpoints or `None` when fully outside.
+fn clip_seg_near(a: &ClipVertex, b: &ClipVertex) -> Option<(ClipVertex, ClipVertex)> {
+    let planes: [fn(&ClipVertex) -> f32; 2] = [|v: &ClipVertex| v.cw - 1e-6, |v: &ClipVertex| v.cz];
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for dist in planes {
+        let (da, db) = (dist(a), dist(b));
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if da < 0.0 {
+            t0 = t0.max(da / (da - db));
+        } else if db < 0.0 {
+            t1 = t1.min(da / (da - db));
+        }
+    }
+    if t0 >= t1 {
+        return None;
+    }
+    Some((lerp_clip(a, b, t0), lerp_clip(a, b, t1)))
 }
 
 // D3DRENDERSTATETYPE values the rasterizer acts on.
@@ -3438,36 +3533,19 @@ fn rasterize(
         );
         return;
     }
-    // Materialize vertices once: RHW formats read straight through,
-    // transformable layouts go through the device transform first.
-    // A None entry is a vertex clipped at the camera w-plane, which
-    // degenerates every primitive that references it.
-    let vbuf: Vec<Option<RhwVertex>> = {
-        let untransformed = dwVertexTypeDesc != 0x1c4;
-        if untransformed {
-            static LOGGED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::debug!(
-                    "rasterize: xform fvf={:#x} mvp={:?} vp={:?}",
-                    dwVertexTypeDesc,
-                    t.mvp,
-                    t.vp
-                );
-            }
+    let untransformed = dwVertexTypeDesc != 0x1c4;
+    if untransformed {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::debug!(
+                "rasterize: xform fvf={:#x} mvp={:?} vp={:?}",
+                dwVertexTypeDesc,
+                t.mvp,
+                t.vp
+            );
         }
-        let count = verts.iter().max().map_or(0, |m| *m + 1);
-        (0..count)
-            .map(|i| {
-                let base = lpvVertices + i * vsize;
-                if untransformed {
-                    transform_vertex(&ctx.memory, base, dwVertexTypeDesc, &t.mvp, &t.vp)
-                } else {
-                    Some(read_vertex(&ctx.memory, base))
-                }
-            })
-            .collect()
-    };
+    }
+    let count = verts.iter().max().map_or(0, |m| *m + 1);
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     let mut segments: Vec<[u32; 2]> = Vec::new();
     let mut pixels_written = 0u32;
@@ -3511,16 +3589,66 @@ fn rasterize(
         _ => {}
     }
 
-    let tri_count = triangles.len();
-    let seg_count = segments.len();
-    for tri in triangles {
-        let (Some(mut a), Some(mut b), Some(mut c)) = (
-            vbuf[tri[0] as usize],
-            vbuf[tri[1] as usize],
-            vbuf[tri[2] as usize],
-        ) else {
-            continue;
-        };
+    // Materialize each primitive's vertex set. RHW geometry reads straight
+    // through; untransformed geometry is clipped in clip space against the
+    // near plane before projection — D3D's real clip volume — so a
+    // camera-straddling primitive shrinks to its visible part instead of
+    // degenerating (dropped triangles) or exploding (near-plane slivers).
+    let mut tri_verts: Vec<[RhwVertex; 3]> = Vec::new();
+    let mut seg_verts: Vec<[RhwVertex; 2]> = Vec::new();
+    if untransformed {
+        let cbuf: Vec<ClipVertex> = (0..count)
+            .map(|i| {
+                read_clip_vertex(
+                    &ctx.memory,
+                    lpvVertices + i * vsize,
+                    dwVertexTypeDesc,
+                    &t.mvp,
+                )
+            })
+            .collect();
+        for tri in &triangles {
+            let poly = clip_poly_near(&[
+                cbuf[tri[0] as usize],
+                cbuf[tri[1] as usize],
+                cbuf[tri[2] as usize],
+            ]);
+            for i in 2..poly.len() {
+                if let (Some(a), Some(b), Some(c)) = (
+                    project_clip(&poly[0], &t.vp),
+                    project_clip(&poly[i - 1], &t.vp),
+                    project_clip(&poly[i], &t.vp),
+                ) {
+                    tri_verts.push([a, b, c]);
+                }
+            }
+        }
+        for seg in &segments {
+            if let Some((ca, cb)) = clip_seg_near(&cbuf[seg[0] as usize], &cbuf[seg[1] as usize])
+                && let (Some(a), Some(b)) = (project_clip(&ca, &t.vp), project_clip(&cb, &t.vp))
+            {
+                seg_verts.push([a, b]);
+            }
+        }
+    } else {
+        let vbuf: Vec<RhwVertex> = (0..count)
+            .map(|i| read_vertex(&ctx.memory, lpvVertices + i * vsize))
+            .collect();
+        for tri in &triangles {
+            tri_verts.push([
+                vbuf[tri[0] as usize],
+                vbuf[tri[1] as usize],
+                vbuf[tri[2] as usize],
+            ]);
+        }
+        for seg in &segments {
+            seg_verts.push([vbuf[seg[0] as usize], vbuf[seg[1] as usize]]);
+        }
+    }
+
+    let tri_count = tri_verts.len();
+    let seg_count = seg_verts.len();
+    for [mut a, mut b, mut c] in tri_verts {
         if let Some(m) = &t.tex_matrix {
             transform_texcoords(&mut a, m);
             transform_texcoords(&mut b, m);
@@ -3854,7 +3982,7 @@ fn rasterize(
                 {
                     probe_hit = true;
                     log::warn!(
-                        "rasterize probe: prim={dptPrimitiveType} fvf={dwVertexTypeDesc:#x} tri={tri:?} rt={:#x} tex={:#x} fmt={} {}x{} mips={} color={color:#06x} sa={} zen={} zw={} zf={} atest={} afunc={} aref={} blend={} sb={} db={} a=({},{},z={} d={:#x} uv={},{}) b=({},{},z={} d={:#x} uv={},{}) c=({},{},z={} d={:#x} uv={},{})",
+                        "rasterize probe: prim={dptPrimitiveType} fvf={dwVertexTypeDesc:#x} rt={:#x} tex={:#x} fmt={} {}x{} mips={} color={color:#06x} sa={} zen={} zw={} zf={} atest={} afunc={} aref={} blend={} sb={} db={} a=({},{},z={} d={:#x} uv={},{}) b=({},{},z={} d={:#x} uv={},{}) c=({},{},z={} d={:#x} uv={},{})",
                         t.rt_addr,
                         t.tex_addr,
                         t.tex_fmt,
@@ -3928,10 +4056,7 @@ fn rasterize(
     // with the same shading pipeline the triangle path applies.
     let xmax = t.rt_width.saturating_sub(1) as f32;
     let ymax = t.rt_height.saturating_sub(1) as f32;
-    for [ia, ib] in segments {
-        let (Some(mut a), Some(mut b)) = (vbuf[ia as usize], vbuf[ib as usize]) else {
-            continue;
-        };
+    for [mut a, mut b] in seg_verts {
         if let Some(m) = &t.tex_matrix {
             transform_texcoords(&mut a, m);
             transform_texcoords(&mut b, m);
@@ -4662,7 +4787,7 @@ mod tests {
     }
 
     #[test]
-    fn transform_vertex_projects_and_divides_through_the_viewport() {
+    fn transform_path_projects_and_divides_through_the_viewport() {
         let mut memory = Memory::leak_new(0x1000);
         // FVF 0x1e2 = XYZ|PSIZE|DIFFUSE|SPECULAR|TEX1, stride 32.
         memory.write::<f32>(0x100, 4.0); // x
@@ -4678,16 +4803,69 @@ mod tests {
         mvp[10] = 1.0;
         mvp[15] = 2.0;
         let vp = (10.0, 20.0, 200.0, 100.0, 0.0, 1.0, true);
-        let v = transform_vertex(&memory, 0x100, 0x1e2, &mvp, &vp).unwrap();
+        let cv = read_clip_vertex(&memory, 0x100, 0x1e2, &mvp);
+        let v = project_clip(&cv, &vp).unwrap();
         // x_ndc = (4*0.25)/2 = 0.5 -> sx = 10 + 1.5*100 = 160
         // y_ndc = (2*0.5)/2 = 0.5 -> sy = 20 + 0.5*50 = 45
         assert_eq!((v.x, v.y), (160.0, 45.0));
         assert_eq!(v.w, 0.5);
         assert_eq!(v.diffuse, 0x11223344);
         assert_eq!((v.u_w, v.v_w), (0.25, 0.125));
-        // w <= 0 clips the vertex out entirely.
+        // w <= 0 fails projection.
         let mut back = mvp;
         back[15] = -1.0;
-        assert!(transform_vertex(&memory, 0x100, 0x1e2, &back, &vp).is_none());
+        let cb = read_clip_vertex(&memory, 0x100, 0x1e2, &back);
+        assert!(project_clip(&cb, &vp).is_none());
+    }
+
+    #[test]
+    fn clip_poly_near_keeps_the_front_part_of_a_straddling_triangle() {
+        let mk = |cx: f32, cz: f32, cw: f32| ClipVertex {
+            cx,
+            cy: 0.0,
+            cz,
+            cw,
+            diffuse: 0xffff_ffff,
+            specular: 0,
+            u: 0.5,
+            v: 0.5,
+        };
+        // Two vertices in front (w>0, z>0), one behind the near plane.
+        let poly = clip_poly_near(&[mk(0.0, 1.0, 2.0), mk(1.0, 1.0, 2.0), mk(0.5, -2.0, 2.0)]);
+        assert!(poly.len() >= 3);
+        assert!(poly.iter().all(|v| v.cw >= 1e-6 && v.cz >= 0.0));
+        let vp = (0.0, 0.0, 640.0, 480.0, 0.0, 1.0, true);
+        assert!(poly.iter().all(|v| project_clip(v, &vp).is_some()));
+        // Fully behind: nothing survives.
+        assert!(
+            clip_poly_near(&[mk(0.0, -1.0, 2.0), mk(1.0, -1.0, 2.0), mk(0.5, -1.0, 2.0)])
+                .is_empty()
+        );
+        // Behind the eye (w<0): nothing survives either.
+        assert!(
+            clip_poly_near(&[mk(0.0, 1.0, -2.0), mk(1.0, 1.0, -2.0), mk(0.5, 1.0, -2.0)])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn clip_seg_near_clips_a_straddling_segment() {
+        let mk = |cx: f32, cz: f32, cw: f32| ClipVertex {
+            cx,
+            cy: 0.0,
+            cz,
+            cw,
+            diffuse: 0xffff_ffff,
+            specular: 0,
+            u: 0.0,
+            v: 0.0,
+        };
+        let front = mk(0.0, 1.0, 2.0);
+        let back = mk(2.0, -1.0, 2.0);
+        let (a, b) = clip_seg_near(&front, &back).unwrap();
+        assert_eq!(a.cz, 1.0);
+        assert!(b.cz.abs() < 1e-6);
+        // Both endpoints out: nothing.
+        assert!(clip_seg_near(&mk(0.0, -1.0, 2.0), &mk(1.0, -1.0, 2.0)).is_none());
     }
 }
