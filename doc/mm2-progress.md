@@ -928,3 +928,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: sweep is converged — remaining open items are
   physical key delivery (needs AX/human), replay UI (vestigial), and a
   race-win path (needs steering).
+- 2026-09-15 TIME OF DAY changes in-race lighting + HUD sub-timer seen:
+  What: the RACES-screen TIME OF DAY combo (down-chevron at ~597,270)
+  advanced from MORNING and the loaded blitz rendered dusk/evening
+  lighting under the transform path — warm saturated sky, lit building
+  faces — versus the noon frame's pale wash, so the TOD option feeds
+  the light path correctly. The run also surfaced a new HUD element: a
+  yellow `0:03:10` sub-timer below the car (the blitz per-checkpoint
+  countdown), rendering alongside CHECK, the main timer, and the
+  minimap. Repro: RACES -> BLITZ (62,104) -> TOD chevron 597,270 x3 ->
+  WEATHER chevron 597,302 x3 -> SELECT VEHICLE -> GO DRIVE on /tmp/mm2g
+  -> `GAMETYPE: blitz0`, dusk-lit street frame. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
+  (prior run; doc-only). Next: session close — the reachable surface is
+  covered; open items are physical key delivery (AX/human), replay UI
+  (vestigial), race win (steering), external assets, and DirectPlay
+  providers.
