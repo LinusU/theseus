@@ -32,8 +32,15 @@ User-requested priority backlog, in order. Open items outrank every audit:
    Correction 2026-09-14: the "empty city" some runs showed was not LOD
    content — it was a degenerate draw-distance value persisted in the
    test profile (see the 2026-09-14 entry); the renderer draws the full
-   city under a default profile. Remaining: a live capture on a display
-   while a human drives, to catch anything scripted input misses.
+   city under a default profile. 2026-09-15: a healthy gfxconf selects
+   the HWTNL device, under which the game submits untransformed
+   geometry — the rasterizer now runs those verts through the device
+   WORLD*VIEW*PROJ+viewport path, so the in-race world also draws on
+   the hardware device (texture-stage MODULATE honored, WRAP/MIRROR/
+   CLAMP addressing, Bayer dither). Remaining: in-race artifact
+   investigation (black foreground mass, oversized glow sprites, HUD
+   absent in captured frames — see the 2026-09-15 artifact-hunt
+   entry) plus a live capture on a display while a human drives.
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
