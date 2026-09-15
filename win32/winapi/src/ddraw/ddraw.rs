@@ -551,6 +551,58 @@ impl Surface {
         // pixels, while 16/32bpp buffers convert without one.
         static FLIP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let flip_n = FLIP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // THESEUS_PED_PROBE dumps the MM2 pedestrian manager's guest state
+        // (spawned array, per-ped world positions, camera world position) so
+        // the ped render-path investigation can compare live ped positions
+        // against the camera frustum. The manager is the game's
+        // `aiPedestrianManager` singleton.
+        if std::env::var("THESEUS_PED_PROBE").is_ok() && flip_n.is_multiple_of(120) {
+            let mgr = 0x6b1df0u32;
+            let base = mem.read::<u32>(mgr + 0x80);
+            let cnt = mem.read::<u16>(mgr + 0x84) as i16 as i32;
+            let mut active = 0u32;
+            let mut head = mem.read::<u32>(mgr + 0x88);
+            while head != 0 && active < 300 {
+                head = mem.read::<u32>(head + 0x98);
+                active += 1;
+            }
+            let f = |p: u32, o: u32| mem.read::<f32>(p + o);
+            let (mut minx, mut maxx, mut minz, mut maxz) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            for i in 0..cnt as u32 {
+                let p = base.wrapping_add(i * 0x134);
+                let (x, z) = (f(p, 0x60), f(p, 0x68));
+                (minx, maxx) = (minx.min(x), maxx.max(x));
+                (minz, maxz) = (minz.min(z), maxz.max(z));
+            }
+            log::warn!(
+                "PED[{flip_n}] base={base:#x} cnt={cnt} active={active} \
+                 pos60 x[{minx:.0}..{maxx:.0}] z[{minz:.0}..{maxz:.0}]"
+            );
+            // camera world position from the current VIEW transform
+            for dev in super::d3d7::d3d_state().devices.borrow().values() {
+                if let Some(v) = dev.transforms.get(&2u32) {
+                    // camera pos = -(R^T * t) for row-major view [R | t]
+                    let (r, t) = (
+                        [[v[0], v[4], v[8]], [v[1], v[5], v[9]], [v[2], v[6], v[10]]],
+                        [v[12], v[13], v[14]],
+                    );
+                    let cp = [
+                        -(r[0][0] * t[0] + r[0][1] * t[1] + r[0][2] * t[2]),
+                        -(r[1][0] * t[0] + r[1][1] * t[1] + r[1][2] * t[2]),
+                        -(r[2][0] * t[0] + r[2][1] * t[1] + r[2][2] * t[2]),
+                    ];
+                    log::warn!(
+                        "  cam=({:.0},{:.0},{:.0}) fwd=({:.2},{:.2},{:.2})",
+                        cp[0],
+                        cp[1],
+                        cp[2],
+                        v[2],
+                        v[6],
+                        v[10]
+                    );
+                }
+            }
+        }
         log::debug!(
             "flip[{flip_n}]: front={:#x} back={:#x} back.pixels={:#x} {}x{}",
             self.addr,

@@ -370,7 +370,7 @@ pub struct Device {
     pub refs: u32,
     pub d3d: u32,
     pub render_target: u32,
-    transforms: HashMap<u32, [f32; 16]>,
+    pub(crate) transforms: HashMap<u32, [f32; 16]>,
     viewport: Option<D3DVIEWPORT7>,
     material: Option<D3DMATERIAL7>,
     lights: HashMap<u32, [u8; D3DLIGHT7_SIZE]>,

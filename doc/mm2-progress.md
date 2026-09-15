@@ -644,3 +644,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: remaining in-race visual diff vs retail (if any)
   needs a human-driven capture on a display.
+- 2026-09-15 pedestrians are simulated + in-frustum but never drawn:
+  What: a guest-memory probe in `flip` read the ped manager singleton
+  `0x6B1DF0`: array `[+0x80]`/`[+0x84]`=77 peds allocated at SF load,
+  each holding live world positions at `+0x60/+0x64/+0x68` spread over
+  ~(x -80..90, y 0..11, z 35..245) — the band brackets the parked
+  camera `cam=(40,3,158) fwd=-z` so several peds sit 30-115 m dead in
+  the frustum, and positions mutate every dump (peds walk). The ped
+  `+0xC0` anim player (vtable `0x5B4568`) gets its Update invoked ~70k
+  calls/run, but no walker appears in ~6 min of Embarcadero/promenade
+  frames and the ped model never reaches a D3D draw — the render path
+  is not running even though simulation is. Repro: `THESEUS_PED_PROBE=1`
+  headless SF roam on /tmp/mm2g -> `PED[1920] cnt=77`,
+  `pos60 x[-63..88] z[37..245]` vs `cam=(40,3,158)`. Change: adds the
+  env-gated `THESEUS_PED_PROBE` guest-state dump to `flip` (ped-array
+  base/count, active-list walk, per-ped position spread, camera world
+  pos from the device VIEW transform — the last needs `transforms`
+  `pub(crate)`); `win32/winapi/src/ddraw/ddraw.rs`,
+  `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: find the ped-manager Draw path that should submit each ped's
+  model (scene/room registration or a manager render call) and why it
+  does not run.
