@@ -992,6 +992,11 @@ pub mod IDirect3DDevice7 {
         log::debug!("BeginScene dev={this:#x}");
         if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
             device.in_scene = true;
+            // A new scene starts a new clear epoch: the first in-scene
+            // clear must be allowed to fill even if the previous frame's
+            // draws left drew_since_clear set (once latched, the skip path
+            // could never reset it and every later clear was zbuf-only).
+            device.drew_since_clear = false;
         }
         DD::OK
     }

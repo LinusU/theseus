@@ -43,9 +43,12 @@ User-requested priority backlog, in order. Open items outrank every audit:
    translucent particle/flare sprites at a camera wedged on a wall, and
    the race HUD (CHECK counter, timer, checkpoint arrow) renders under
    the transform path in blitz. Untransformed draws are now clipped at
-   the near plane like real D3D. Remaining: a live capture on a display
-   while a human drives — activation verified (frontmost=mm2) but
-   physical key delivery still needs AX trust/a human.
+   the near plane like real D3D, and a latched `drew_since_clear` flag
+   that skipped every color Clear in-race is fixed — the frame-start
+   clear now lands, so the sky renders sky-grey instead of black.
+   Remaining: a live capture on a display while a human drives —
+   activation verified (frontmost=mm2) but physical key delivery still
+   needs AX trust/a human.
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
@@ -622,3 +625,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, whitespace)` (doc-only). Next:
   a display + AX-trusted session for live key/click delivery and a
   human-driven capture — the last open physical-input item.
+- 2026-09-15 black sky fixed (latched clear skip): What: in-race the
+  sky band rendered pure (0,0,0) black while a full-screen probe showed
+  no draw covering it — the clear color was never landing. A
+  `d3d7=debug` trace showed the game issues `Clear flags=0x3
+  color=0xff15adea` end-of-scene and `color=0xffa0aac8` right after
+  `BeginScene`, both with `skip=true`. Root cause: `drew_since_clear`
+  is only reset inside the executed fill path, so once a mid-scene
+  clear skipped it latched true and every later color Clear was
+  skipped — the very first in-race fill (a black menu clear) stayed on
+  the surface forever. Fix: `BeginScene` now resets
+  `drew_since_clear`, so the frame-start clear fills (hazy grey-blue
+  sky) while the post-world end-of-scene clear stays zbuf-only, which
+  is what the skip guard was added for. Repro: scripted roam +
+  `d3d7=debug` on /tmp/mm2g -> both in-scene Clears `skip=true`;
+  post-fix frame shows the sky-grey clear plus waterfront/road/grass/
+  bay. Change: `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: remaining in-race visual diff vs retail (if any)
+  needs a human-driven capture on a display.
