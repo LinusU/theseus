@@ -568,16 +568,19 @@ impl Surface {
             }
             let f = |p: u32, o: u32| mem.read::<f32>(p + o);
             let (mut minx, mut maxx, mut minz, mut maxz) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            let mut plist = String::new();
             for i in 0..cnt as u32 {
                 let p = base.wrapping_add(i * 0x134);
-                let (x, z) = (f(p, 0x60), f(p, 0x68));
+                let (x, y, z) = (f(p, 0x60), f(p, 0x64), f(p, 0x68));
                 (minx, maxx) = (minx.min(x), maxx.max(x));
                 (minz, maxz) = (minz.min(z), maxz.max(z));
+                plist.push_str(&format!("{x:.0},{y:.0},{z:.0} "));
             }
             log::warn!(
                 "PED[{flip_n}] base={base:#x} cnt={cnt} active={active} \
                  pos60 x[{minx:.0}..{maxx:.0}] z[{minz:.0}..{maxz:.0}]"
             );
+            log::warn!("  pedpos {plist}");
             // camera world position from the current VIEW transform
             for dev in super::d3d7::d3d_state().devices.borrow().values() {
                 if let Some(v) = dev.transforms.get(&2u32) {
