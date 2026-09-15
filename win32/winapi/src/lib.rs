@@ -233,7 +233,9 @@ pub fn load(exe: &EXEData) -> Context {
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
     ctx.call32_x86(exe.entry_point, vec![]);
-    // TODO: per Windows, we need to join any spawned threads here.
+    // WinMain returning runs ExitProcess, which terminates every other
+    // thread outright — the process exit on `main` return already does that,
+    // so there is no join to add here.
 }
 
 pub fn run(exe: &EXEData) {

@@ -39,7 +39,7 @@ Generated files under `out/mm2/` are ignored. The target scaffold, translation s
 
 The two files are PE32 Intel 80386 GUI binaries. In this cracked installation, `Midtown2.exe` is the usable code-bearing PE that Theseus can translate directly. `MIDTOWN2.ICD` has the matching image base and imports but its `.text` bytes are scrambled on disk, so the raw ICD is not a valid translation input. The cracked executable effectively bypasses the original protected loader path for this port.
 
-The initial translation of `Midtown2.exe` discovered 99,382 blocks covering about 93.6% of its code section. It first stopped on an x87 `Float80` code-generation gap, which the agents fixed. The generated snapshot then built and reached the main menu, lobby paths, London, and multiple race modes on macOS. This was not a decrypted-ICD extraction; it was translation of the cracked executable already present in `game/`.
+The initial translation of `Midtown2.exe` discovered 99,382 blocks covering about 93.6% of its code section; the current regenerated snapshot covers 99,353 blocks (93.8%). It first stopped on an x87 `Float80` code-generation gap, which the agents fixed. The generated snapshot then built and reached the main menu, lobby paths, London, and multiple race modes on macOS. This was not a decrypted-ICD extraction; it was translation of the cracked executable already present in `game/`.
 
 The current port therefore has one primary path:
 

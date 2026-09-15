@@ -914,3 +914,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   OK (fmt 0 files, whitespace)` (prior run; doc-only). Next: physical
   key delivery needs AX trust or a human; scripted surface otherwise
   closed.
+- 2026-09-15 stale comment + doc fixes: What: `winapi::start`'s TODO
+  claimed threads should be joined when the entry point returns — that
+  is the opposite of ExitProcess semantics (WinMain returning kills all
+  threads, which the process exit on `main` return already does), so
+  the comment now records that no join is needed. `doc/mm2.md` gains
+  the probe-key.swift build/run steps plus the `AXIsProcessTrusted`
+  requirement (CGEvent posts are silently dropped without it — measured
+  `false` here), and the regenerated snapshot figures (99,353 blocks,
+  93.8%). Repro: `AXIsProcessTrusted` check + doc review. Change:
+  `win32/winapi/src/lib.rs`, `doc/mm2.md`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: sweep is converged — remaining open items are
+  physical key delivery (needs AX/human), replay UI (vestigial), and a
+  race-win path (needs steering).
