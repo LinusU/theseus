@@ -67,21 +67,15 @@ Suspects worth a look when the backlog is otherwise blocked:
 - DONE 2026-09-08: `IDirectDraw7::Release` and
   `SetCooperativeLevel(null)` — the object is refcounted and a null hwnd
   unbinds the window.
-- Pedestrians: ROOT CAUSE found 2026-09-15. `AIMAP.Init` zeroes the ped
-  count on three gates; two fire: session flag `0x6B0654`=1 and renderer
-  byte `0x6820B4`=1. Both derive from the selected device record's
-  `+0x54`=0 — the record in `game/gfxconf.dat` was persisted
-  un-enriched (`+0x50`=1, `+0x54`=`+0x50-1`=0) by an earlier run before
-  the D3D EnumDevices path worked. The fresh enum now upgrades its
-  scratch record to `+0x50`=3 (HWTNL accepted), but the game keeps the
-  persisted index-0 record (score tie), so the stale state self-
-  perpetuates. Fix for the local install: delete/regenerate
-  `game/gfxconf.dat` (re-detects device 0 enriched); not a Theseus
-  code change. Forcing both gates off spawns `0x19` peds — but the
-  mesh parser then crashed: its `__chkstk` allocates a 176 KiB frame
-  and the guest stack was only 64 KiB, wrapping esp to ~4 GiB
-  (jmp-to-null). Fixed: `init_thread` now gives every thread the
-  1 MiB default SizeOfStackReserve.
+- Pedestrians: VERIFIED 2026-09-15. Root cause was the stale
+  `gfxconf.dat` device record (see archive); regenerating it on a
+  scratch install (`+0x50`=3, `+0x54`=2) clears all three AIMAP ped
+  gates — a probe of the spawn path (`[ebx+84h]` count, gated by
+  `[obj+64h]`, `[ebx+0A8h]`==3, `0x6820B4`) read `count=40` on a
+  max-density SF roam, `AIMAP.Init: Done!` completed, and the game
+  ran in-race with no crash (the 1 MiB guest-stack fix covers the
+  ped mesh parser's 176 KiB `__chkstk`). Remaining nicety: a frame
+  catching a walker on a sidewalk.
 - DONE 2026-09-14: `cargo test -p winapi` was flaky in parallel —
   shared RefCell/global state (process heap, PLAYING, COM object
   blocks) made ~4-12 tests fail nondeterministically.
@@ -485,3 +479,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 2 files, clippy+test host winapi,
   build mm2, whitespace)`. Next: verify walkers render in-race on a
   healthy gfxconf (or a fresh blocker).
+- 2026-09-15 pedestrians spawn verified on healthy gfxconf: What:
+  regenerating the scratch install's `gfxconf.dat` (delete -> 25s
+  boot re-enumerates, record now `+0x50`=3/`+0x54`=2) clears all
+  three AIMAP ped gates; a temporary probe at the count store
+  (`x535753`, part_71) read `count=40` with `gate1_obj+64=0`,
+  `gate2_a8=0`, `gate3_6820b4=0` on a max-density SF roam, then
+  `AIMAP.Init: Done!`, in-race `Reset!!!`, no crash — the 1 MiB
+  stack fix carries the ped mesh parser. Repro: scripted roam
+  (`0x28@90000,0x0d@93000` + `62,80` + `623,331`x10 + `520,447` +
+  `530,440`) on /tmp/mm2g -> `GAMETYPE: roam`, `Loading level 'sf'`,
+  PED-PROBE count=40. Change: `doc/mm2-progress.md` (probe reverted;
+  scratch gfxconf regenerated outside the repo). Check: `check.sh:
+  OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: MODULATE texture-stage gap (probe: game sets
+  COLOROP=MODULATE/ALPHAOP=MODULATE but the rasterizer writes raw
+  texels).
