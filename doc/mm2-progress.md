@@ -1069,3 +1069,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   winapi, build mm2, whitespace)`. Next: replay UI trigger unlocated;
   physical key delivery needs AX trust; remaining backlog is
   environmental/external.
+- 2026-09-15 results-screen NEXT RACE advances the series (race
+  progression verified): What: a `THESEUS_RIDE=win` run that clicked
+  NEXT RACE on the EVENT RESULTS screen loaded `GAMETYPE: race1`
+  (second `Loading level 'sf'` + `AIMAP.Init: Done` + `Heap 13.0M`),
+  and the player is racing a different SF checkpoint course (CHECK
+  1/9 vs race0's 7) with opponents — so the win -> results -> NEXT
+  RACE -> next-event loop works end to end. Timing note: clicks
+  scheduled at 105-120s fired during the race (software rendering is
+  slower than wall-clock, so results land later); clicks at 155s+
+  land on the live results screen. Repro: `THESEUS_RIDE=win` +
+  `0x28,0x0d` + checkpoint-SF clicks + `490,143@155000` (NEXT RACE) on
+  /tmp/mm2g -> `GAMETYPE: race1` + a 9-checkpoint race. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` (same build; doc-only
+  edit). Next: race progression verified. Open items remain
+  environmental/external: physical key delivery (AX trust + display),
+  live human capture, DirectPlay providers, missing retail assets.
