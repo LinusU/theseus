@@ -1625,8 +1625,8 @@ pub mod IDirect3DDevice7 {
 
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveStrided(
-        _ctx: &mut Context,
-        _this: u32,
+        ctx: &mut Context,
+        this: u32,
         dptPrimitiveType: u32,
         dwVertexTypeDesc: u32,
         lpVertexArray: u32,
@@ -1640,18 +1640,27 @@ pub mod IDirect3DDevice7 {
             lpVertexArray,
             dwVertexCount
         );
-        DD::OK
+        draw_strided(
+            ctx,
+            this,
+            dptPrimitiveType,
+            dwVertexTypeDesc,
+            lpVertexArray,
+            dwVertexCount,
+            0,
+            0,
+        )
     }
 
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveStrided(
-        _ctx: &mut Context,
-        _this: u32,
+        ctx: &mut Context,
+        this: u32,
         dptPrimitiveType: u32,
         dwVertexTypeDesc: u32,
         lpVertexArray: u32,
         dwVertexCount: u32,
-        _lpwIndices: u32,
+        lpwIndices: u32,
         dwIndexCount: u32,
         _dwFlags: u32,
     ) -> DD {
@@ -1663,7 +1672,16 @@ pub mod IDirect3DDevice7 {
             dwVertexCount,
             dwIndexCount
         );
-        DD::OK
+        draw_strided(
+            ctx,
+            this,
+            dptPrimitiveType,
+            dwVertexTypeDesc,
+            lpVertexArray,
+            dwVertexCount,
+            lpwIndices,
+            dwIndexCount,
+        )
     }
 
     #[win32_derive::dllexport]
@@ -3065,6 +3083,119 @@ fn clip_segment_t(ax: f32, ay: f32, bx: f32, by: f32, xmax: f32, ymax: f32) -> O
         }
     }
     Some((t0, t1))
+}
+
+/// `IDirect3DDevice7::Draw(Indexed)PrimitiveStrided` hands the device a
+/// `_D3DDRAWPRIMITIVESTRIDEDDATA` record — per-attribute streams with
+/// their own pointers and strides instead of one packed vertex buffer.
+/// Repack the FVF-declared fields into a contiguous buffer on the guest
+/// heap so the shared rasterize path reads a normal vertex stream, then
+/// free it after the draw. Returns INVALIDPARAMS when the descriptor or
+/// a live stream falls outside guest memory.
+#[allow(clippy::too_many_arguments)]
+fn draw_strided(
+    ctx: &mut Context,
+    this: u32,
+    dptPrimitiveType: u32,
+    dwVertexTypeDesc: u32,
+    lpVertexArray: u32,
+    dwVertexCount: u32,
+    lpwIndices: u32,
+    dwIndexCount: u32,
+) -> DD {
+    // Descriptor layout: (ptr, stride) pairs for position, normal,
+    // diffuse, specular, then eight texcoord pairs — 96 bytes total.
+    if !crate::ddraw::ddraw::guest_range(ctx, lpVertexArray, 96) {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let fvf = dwVertexTypeDesc;
+    let size = vertex_size(fvf);
+    if dwVertexCount == 0 || size == 0 {
+        return DD::OK;
+    }
+    let rd = |o: u32| ctx.memory.read::<u32>(lpVertexArray + o);
+    let tex = |i: u32| (rd(32 + i * 4), rd(64 + i * 4));
+    // Field plan in FVF stream order: (packed bytes, bytes copied from
+    // the stream, stream (ptr, stride)). Fields with no strided source
+    // — LASTBETA, PSIZE, XYZB weights — stay zeroed.
+    let mut fields: Vec<(u32, u32, (u32, u32))> = Vec::new();
+    let (pos_packed, pos_copy) = match fvf & 0x400E {
+        0x004 | 0x4002 => (16, 16), // XYZRHW/XYZW carry four position floats
+        n @ (0x006..=0x00e) => (16 + ((n - 0x006) / 2) * 4, 12),
+        _ => (12, 12),
+    };
+    fields.push((pos_packed, pos_copy, (rd(0), rd(4))));
+    if fvf & 0x1000 != 0 || fvf & 0x8000 != 0 {
+        fields.push((4, 0, (0, 0)));
+    }
+    if fvf & 0x010 != 0 {
+        fields.push((12, 12, (rd(8), rd(12))));
+    }
+    if fvf & 0x020 != 0 {
+        fields.push((4, 0, (0, 0)));
+    }
+    if fvf & 0x040 != 0 {
+        fields.push((4, 4, (rd(16), rd(20))));
+    }
+    if fvf & 0x080 != 0 {
+        fields.push((4, 4, (rd(24), rd(28))));
+    }
+    for i in 0..((fvf & 0x0F00) >> 8) {
+        let floats = [2, 3, 4, 1][((fvf >> (16 + i * 2)) & 3) as usize];
+        fields.push((floats * 4, floats * 4, tex(i)));
+    }
+    debug_assert_eq!(fields.iter().map(|f| f.0).sum::<u32>(), size);
+    // Validate every live stream's span before reading it.
+    for &(_, copy, (p, s)) in &fields {
+        if p == 0 || copy == 0 {
+            continue;
+        }
+        let Some(span) = (dwVertexCount - 1)
+            .checked_mul(s)
+            .and_then(|v| v.checked_add(copy))
+        else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if !crate::ddraw::ddraw::guest_range(ctx, p, span) {
+            return DD::ERR_INVALIDPARAMS;
+        }
+    }
+    let Some(bytes) = dwVertexCount.checked_mul(size) else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    let Some(buf) = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, bytes)
+    else {
+        return DD::ERR_OUTOFMEMORY;
+    };
+    for i in 0..dwVertexCount {
+        let mut out = buf + i * size;
+        for &(packed, copy, (p, s)) in &fields {
+            let src = p.wrapping_add(i.saturating_mul(s));
+            for w in 0..packed / 4 {
+                let v = if w * 4 < copy && p != 0 {
+                    ctx.memory.read::<u32>(src + w * 4)
+                } else {
+                    0
+                };
+                ctx.memory.write::<u32>(out + w * 4, v);
+            }
+            out += packed;
+        }
+    }
+    rasterize(
+        ctx,
+        this,
+        dptPrimitiveType,
+        fvf,
+        buf,
+        dwVertexCount,
+        lpwIndices,
+        dwIndexCount,
+    );
+    kernel32::lock().process_heap.free(&mut ctx.memory, buf);
+    DD::OK
 }
 
 fn rasterize(

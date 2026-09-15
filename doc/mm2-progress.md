@@ -747,3 +747,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: in-race sweep under traffic for residual
   visual gaps (opponent vehicles in races, damage/effect states) or a
   fresh blocker.
+- 2026-09-15 strided draws implemented — last dropped draw path closed:
+  What: the in-race draw census (SF roam, debug log) showed the game's
+  three submission paths as 267k `DrawIndexedPrimitive` + 134k
+  `DrawIndexedPrimitiveVB` + 7,776 `DrawIndexedPrimitiveStrided`
+  (prim=4 fvf=0x112) — the strided pair were still log-only stubs, so
+  their geometry never drew. Both now repack the
+  `_D3DDRAWPRIMITIVESTRIDEDDATA` descriptor's per-attribute streams
+  (96-byte layout: pos/normal/diffuse/specular + 8 texcoord ptr/stride
+  pairs) into a packed FVF buffer on the guest heap, feed `rasterize`,
+  and free it; fields with no strided source (LASTBETA/PSIZE/XYZB
+  weights) pack zeros, and every live stream is range-validated before
+  reading. Repro: `d3d7=debug` SF roam on /tmp/mm2g -> the 7,776
+  strided calls rasterize; in-race frames show cab + traffic with no
+  new warnings and no panic. Circuit A/B earlier: `GAMETYPE: circuit0`
+  renders opponents on the minimap route + chase-cam cab with HUD.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: remaining stubbed exports a debug census flags
+  (ProcessVertices, state blocks, lighting APIs) — verify whether MM2
+  calls any of them.
