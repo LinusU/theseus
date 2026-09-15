@@ -666,3 +666,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: find the ped-manager Draw path that should submit each ped's
   model (scene/room registration or a manager render call) and why it
   does not run.
+- 2026-09-15 stage-1 TSS warnings were a false alarm: What: the
+  `unhandled D3DTSS stage=1 state=13/14 = 1` warnings were the game
+  writing WRAP addressing on texture stage 1 once at device setup —
+  not a missing feature. Probing showed the game never binds a stage-1
+  texture (`SetTexture: stage` never fired in 7 runs) and never sets a
+  stage-1 COLOROP/ALPHAOP, so stage 1 stays D3DTOP_DISABLE and the
+  writes are inert store-only config; only stage 0 is composited, which
+  is correct. The warn now fires for stage>=1 only on a real blending-op
+  write (COLOROP/ALPHAOP to a non-disable op) — the genuine multi-stage
+  gap signal. Repro: filtered SF run -> only stage=1 13/14 warns, zero
+  `SetTexture: stage` binds, zero stage-1 COLOROP writes. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: ped draw path — a PEDVERT vertex-band probe was
+  inconclusive (submitted verts use small local coords that collide with
+  the numeric ped band); need the scene/room registration that submits
+  each ped's model.

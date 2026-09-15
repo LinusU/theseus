@@ -1848,7 +1848,19 @@ pub mod IDirect3DDevice7 {
         device
             .texture_stage_states
             .insert((dwStage, dwState), dwValue);
-        if dwStage != 0 || !HANDLED_TEXTURE_STAGE_STATES.contains(&dwState) {
+        // The rasterizer composites stage 0 only, so a stage-1+ write only
+        // signals a real gap when it selects a blending operation (COLOROP/
+        // ALPHAOP to a non-D3DTOP_DISABLE op) — the game intends multi-stage
+        // texturing there. Address/filter/coord writes on a disabled stage
+        // are inert store-only config; MM2 programs stage 1's WRAP addressing
+        // once at setup and never binds a stage-1 texture or op.
+        let gap = if dwStage == 0 {
+            !HANDLED_TEXTURE_STAGE_STATES.contains(&dwState)
+        } else {
+            // D3DTSS_COLOROP = 1, D3DTSS_ALPHAOP = 4; D3DTOP_DISABLE = 1.
+            matches!(dwState, 1 | 4) && dwValue != 1
+        };
+        if gap {
             warn_unhandled_texture_stage_state(dwStage, dwState, dwValue);
         }
         DD::OK
