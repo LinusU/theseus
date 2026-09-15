@@ -3055,32 +3055,6 @@ fn rasterize(
     lpwIndices: u32,
     dwIndexCount: u32,
 ) {
-    if std::env::var("THESEUS_PED_PROBE").is_ok() {
-        // Identify which generated function submitted each draw by walking
-        // the ebp chain for caller return addresses.
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n.is_multiple_of(30000) {
-            let mut ebp = ctx.cpu.regs.ebp;
-            let mut s = String::new();
-            for _ in 0..10 {
-                if ebp < 0x1000
-                    || ebp
-                        .checked_add(8)
-                        .is_none_or(|e| e > ctx.memory.bytes.len() as u32)
-                {
-                    break;
-                }
-                let (caller, ret) = (ctx.memory.read::<u32>(ebp), ctx.memory.read::<u32>(ebp + 4));
-                s.push_str(&format!("{ret:#x} "));
-                if caller <= ebp {
-                    break;
-                }
-                ebp = caller;
-            }
-            log::warn!("DRAWCALLER[{n}] prim={dptPrimitiveType} fvf={dwVertexTypeDesc:#x} ret={s}");
-        }
-    }
     // The race loop submits pre-transformed XYZRHW geometry under the
     // software device and untransformed pre-lit XYZ under HWTNL; both
     // reduce to the same RHW rasterization after the vertex read.
@@ -3369,14 +3343,17 @@ fn rasterize(
         // D3DTSS_ADDRESSU/V = 13/14, D3DTADDRESS_WRAP(1) by default.
         let addr_u = tss(13);
         let addr_v = tss(14);
-        // D3DTS_WORLD = 256, VIEW = 2, PROJECTION = 3: untransformed
-        // vertices take clip = v * (W * V * P) then the viewport maps
-        // NDC to pixels; missing states stay identity.
+        // The world transform arrives under either the D3D7
+        // D3DTS_WORLDMATRIX(0) = 256 or the earlier D3D6-era
+        // D3DTRANSFORMSTATE_WORLD = 1 — MM2 programs the latter per
+        // object, so both feed the same world slot. VIEW = 2 and
+        // PROJECTION = 3 complete clip = v * (W * V * P); missing
+        // states stay identity.
         let mut mvp = [0.0f32; 16];
         for i in 0..4 {
             mvp[i * 4 + i] = 1.0;
         }
-        for state in [256u32, 2, 3] {
+        for state in [1u32, 256, 2, 3] {
             if let Some(m) = device.transforms.get(&state) {
                 mvp = mat_mul(mvp, *m);
             }

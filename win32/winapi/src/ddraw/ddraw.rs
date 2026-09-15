@@ -568,37 +568,16 @@ impl Surface {
             }
             let f = |p: u32, o: u32| mem.read::<f32>(p + o);
             let (mut minx, mut maxx, mut minz, mut maxz) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-            let mut plist = String::new();
             for i in 0..cnt as u32 {
                 let p = base.wrapping_add(i * 0x134);
-                let (x, y, z) = (f(p, 0x60), f(p, 0x64), f(p, 0x68));
+                let (x, z) = (f(p, 0x60), f(p, 0x68));
                 (minx, maxx) = (minx.min(x), maxx.max(x));
                 (minz, maxz) = (minz.min(z), maxz.max(z));
-                plist.push_str(&format!("{x:.0},{y:.0},{z:.0} "));
             }
             log::warn!(
                 "PED[{flip_n}] base={base:#x} cnt={cnt} active={active} \
                  pos60 x[{minx:.0}..{maxx:.0}] z[{minz:.0}..{maxz:.0}]"
             );
-            log::warn!("  pedpos {plist}");
-            // The anim object is embedded at ped+0xC0; [ped+0xC0] is its
-            // vtable. Dump all slots to find the Render method.
-            let vt = mem.read::<u32>(base + 0xc0);
-            let mut vs = String::new();
-            for k in 0..16u32 {
-                vs.push_str(&format!("{}:{:#x} ", k, mem.read::<u32>(vt + k * 4)));
-            }
-            log::warn!("  animvt vt={vt:#x} {vs}");
-            // ped0 pointer fields -> each target's vtable (find the renderable)
-            let mut ps = String::new();
-            for o in (0u32..0x134).step_by(4) {
-                let p = mem.read::<u32>(base + o);
-                if (0x400000..0x10000000).contains(&p) {
-                    let tvt = mem.read::<u32>(p);
-                    ps.push_str(&format!("+{o:x}->{p:#x}(vt{tvt:#x}) "));
-                }
-            }
-            log::warn!("  ped0 ptrs {ps}");
             // camera world position from the current VIEW transform
             for dev in super::d3d7::d3d_state().devices.borrow().values() {
                 if let Some(v) = dev.transforms.get(&2u32) {

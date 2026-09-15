@@ -702,3 +702,27 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: find where the ped scene node registers to a room's draw list
   (or the manager's per-frame render iteration) and why it is not
   visited — likely a gating flag or a broken scene-graph attach.
+- 2026-09-15 pedestrians render — D3DTS_WORLD=1 feeds the world slot:
+  What: peds now draw at their world positions on the promenade. Root
+  cause was NOT a missing draw call — peds were submitted all along but
+  every world-transformed object rendered at world origin because the
+  rasterizer composed `transforms[256]` (D3D7 `D3DTS_WORLDMATRIX`) while
+  MM2 programs the world matrix via `SetTransform(dwState=1)` — the
+  D3D6-era `D3DTRANSFORMSTATE_WORLD`. Static city verts are baked to
+  world space so they drew fine; dynamic objects (peds, ~46k state=1
+  sets/run with orthonormal rotation + world-position translations) were
+  dropped. Probe chain: person-sized untextured quads (n=4, ext~0.3-0.6,
+  y 0.3-1.7) clustered at (0,~1,0) -> hundreds of `ORIGINVERT` hits;
+  `SETXFORM` showed state=1 carries per-object world transforms (T like
+  (40,0,150),(-163,6,92)), never state=256. Fix: the mvp loop now
+  composes state 1 alongside 256 into the world slot. Repro:
+  `THESEUS_PED_PROBE=1` SF
+  roam -> `ORIGINVERT` cluster at origin before, `f_*.ppm` frame shows
+  peds on the sidewalk after. Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (mvp world-slot),
+  `win32/winapi/src/ddraw/ddraw.rs` (probe trimmed back),
+  `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: audit whether other dynamic objects that were origin-rendered
+  (traffic cars, animated props, effects) now render correctly; the
+  state=1 slot may also fix latent vehicle/prop placement.
