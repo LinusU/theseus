@@ -1086,3 +1086,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   edit). Next: race progression verified. Open items remain
   environmental/external: physical key delivery (AX trust + display),
   live human capture, DirectPlay providers, missing retail assets.
+- 2026-09-15 real-display input probe: activation confirmed, keys need
+  AX trust: What: `out/mm2/probe-input.sh 25` ran the windowed build on
+  this machine's display — `frontmost=mm2` at every sample, window
+  `"Midtown Madness 2" @400,193 640x512`, the full activation sequence
+  (WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS) and WM_MOUSEMOVE delivered to
+  the guest. Physical key delivery is still unverified: `osascript ... key
+  code` fails `osascript is not allowed to send keystrokes` (AX trust is
+  not granted to the host/terminal process), matching the earlier
+  CGEvent-drop finding. So the remaining gap is a one-time user grant of
+  Accessibility permission to the host app (System Settings -> Privacy &
+  Security -> Accessibility) plus a key press — not a code defect.
+  Repro: `out/mm2/probe-input.sh 25` -> frontmost=mm2 + activation seq,
+  `NO KEY MESSAGES`. Change: `doc/mm2-progress.md`. Check: doc-only
+  (no build impact). Next: only environmental/external items remain —
+  AX-trust key delivery + a human-driven live capture, DirectPlay
+  providers, missing retail assets.
