@@ -8,7 +8,7 @@ already tried, and never read it end to end.
 
 ## Status board
 
-State: `game/Midtown2.exe` translates (99,384 blocks, 93.8% code coverage),
+State: `game/Midtown2.exe` translates (99,353 blocks, 93.8% code coverage),
 builds with `cargo build --profile fast -p mm2`, and reaches the menus,
 lobby, London and San Francisco races headless and windowed. Current runs
 produce no `out/mm2/missing.txt`.
@@ -830,3 +830,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   environmental items remain open (physical input needs a display +
   AX trust; missing bitmaps are content) — pick up whatever a fresh
   sweep finds.
+- 2026-09-15 leftover generated-code probes purged: What: ped-hunt
+  instrumentation (`PED-MGR` eprintln + `ped_dump` in `part_71`,
+  `ped_vt_tick` x4 + helper in `part_63`) was never reverted — the
+  2026-09-15 "probe reverted" note only removed the `THESEUS_PED_PROBE`
+  host side — and it spewed PED-DUMP lines into every race while
+  charging an atomic+walk per call. Generated files are git-ignored,
+  so `git status` stayed clean and the residue was invisible; re-running
+  `out/mm2/translate.sh` regenerated a clean snapshot (99,353 blocks —
+  the 31-block delta vs 99,384 is the missing.txt entry-point set now
+  absent, re-logged dynamically if reached). Repro:
+  `grep -rn "PED-DUMP" out/mm2/src/` -> part_63/part_71 hits; a scripted
+  SF checkpoint race log was full of `PED-DUMP[920]` lines. Change:
+  regenerated output via `out/mm2/translate.sh` (ignored files only) +
+  `doc/mm2-progress.md` (board count 99,384 -> 99,353). Check: `check.sh:
+  OK (fmt 0 files, whitespace)`. Next: verify no other hand-edits linger
+  in generated parts (eprintln sweep now reads 0); continue the
+  fresh-blocker sweep.
