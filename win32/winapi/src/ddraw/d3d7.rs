@@ -2377,6 +2377,11 @@ const HANDLED_RENDER_STATES: &[u32] = &[
     // Ambient feeds the D3D lighting pipeline, which never runs for the
     // pre-transformed, pre-lit D3DFVF_XYZRHW geometry this rasterizer draws.
     139, // D3DRENDERSTATE_AMBIENT
+    // Folded into the final 565 quantization as an ordered Bayer dither.
+    26, // D3DRENDERSTATE_DITHERENABLE
+    // The rasterizer always clips primitives to the render target, which
+    // matches the state's default; a game clearing it would still be safe.
+    136, // D3DRENDERSTATE_CLIPPING
 ];
 
 // States the rasterizer consults (filter/mip) or whose D3D7 defaults match the
@@ -2388,11 +2393,13 @@ const HANDLED_TEXTURE_STAGE_STATES: &[u32] = &[
     4,  // D3DTSS_ALPHAOP
     5,  // D3DTSS_ALPHAARG1
     6,  // D3DTSS_ALPHAARG2
+    11, // D3DTSS_TEXCOORDINDEX (texgen flags stored; FVF_TEX1 means index 0)
     13, // D3DTSS_ADDRESSU
     14, // D3DTSS_ADDRESSV
     16, // D3DTSS_MAGFILTER
     17, // D3DTSS_MINFILTER
     18, // D3DTSS_MIPFILTER
+    24, // D3DTSS_TEXTURETRANSFORMFLAGS (applied via D3DTS_TEXTURE0)
 ];
 
 /// The D3D7 default for each render state the rasterizer consults. Both
@@ -2479,13 +2486,6 @@ fn z_passes(zfunc: u32, new: u32, cur: u32) -> bool {
     }
 }
 
-fn argb_to_565(c: u32) -> u16 {
-    let r = ((c >> 16) & 0xff) as u16;
-    let g = ((c >> 8) & 0xff) as u16;
-    let b = (c & 0xff) as u16;
-    ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
-}
-
 /// D3DBLEND factor applied per channel; s/d are the source and destination
 /// channel values in 0..1, sa/da the source and destination alpha in 0..1.
 fn blend_factor(blend: u32, s: f32, d: f32, sa: f32, da: f32) -> f32 {
@@ -2562,22 +2562,60 @@ fn pack_565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
 }
 
-/// Blend a 565 color with a 565 fog color by factor `f` (1.0 = no fog).
-fn fog_565(color: u16, fog: u16, f: f32) -> u16 {
-    let r = ((((color >> 11) & 0x1f) << 3) | ((color >> 11) & 0x1f) >> 2) as f32;
-    let g = ((((color >> 5) & 0x3f) << 2) | ((color >> 5) & 0x3f) >> 4) as f32;
-    let b = (((color & 0x1f) << 3) | (color & 0x1f) >> 2) as f32;
-    let fr = ((((fog >> 11) & 0x1f) << 3) | ((fog >> 11) & 0x1f) >> 2) as f32;
-    let fg = ((((fog >> 5) & 0x3f) << 2) | ((fog >> 5) & 0x3f) >> 4) as f32;
-    let fb = (((fog & 0x1f) << 3) | (fog & 0x1f) >> 2) as f32;
-    pack_565(
-        (r * f + fr * (1.0 - f)) as u8,
-        (g * f + fg * (1.0 - f)) as u8,
-        (b * f + fb * (1.0 - f)) as u8,
-    )
+/// Ordered 4x4 Bayer dither folded into the 565 quantization, applied when
+/// D3DRENDERSTATE_DITHERENABLE is set. The threshold adds up to half a
+/// quantization step per channel (4 for r/b, 2 for g).
+fn dither_565(r: u8, g: u8, b: u8, x: i32, y: i32) -> u16 {
+    const BAYER: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let t = BAYER[(y & 3) as usize][(x & 3) as usize];
+    let r5 = ((r as u16 + t / 2) >> 3).min(31);
+    let g6 = ((g as u16 + t / 4) >> 2).min(63);
+    let b5 = ((b as u16 + t / 2) >> 3).min(31);
+    (r5 << 11) | (g6 << 5) | b5
 }
 
-/// Sample one texel (nearest), returning (RGB565 color, 0-255 alpha).
+/// Apply the D3DTS_TEXTURE0 transform to a vertex's texture coordinates
+/// (D3DTSS_TEXTURETRANSFORMFLAGS). The 2D FVF coordinate is extended to
+/// (u, v, 0, 1), multiplied through the 4x4 matrix in the D3D row-vector
+/// convention, and the first two output components replace u, v.
+fn transform_texcoords(v: &mut RhwVertex, m: &[f32; 16]) {
+    let (u0, v0) = (v.u, v.v);
+    let nu = u0 * m[0] + v0 * m[4] + m[12];
+    let nv = u0 * m[1] + v0 * m[5] + m[13];
+    v.u = nu;
+    v.v = nv;
+    v.u_w = nu * v.w;
+    v.v_w = nv * v.w;
+}
+
+static WARNED_TSS_ADDR: LazyLock<Mutex<HashSet<u32>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Map a texel index to the sampled one under a D3DTADDRESS_* mode:
+/// WRAP repeats (default), MIRROR flips each period, CLAMP pins to the
+/// edge texel. BORDER and MIRRORONCE fall back to WRAP, reported once.
+fn addr_index(t: i32, n: u32, mode: u32) -> u32 {
+    match mode {
+        3 => t.clamp(0, n as i32 - 1) as u32, // D3DTADDRESS_CLAMP
+        2 => {
+            // D3DTADDRESS_MIRROR: even periods sample forward, odd
+            // periods reversed — index n-m lands on the mirror seam.
+            let p = t.div_euclid(n as i32);
+            let m = t.rem_euclid(n as i32) as u32;
+            if p % 2 == 0 { m } else { (n - m).min(n - 1) }
+        }
+        1 => t.rem_euclid(n as i32) as u32, // D3DTADDRESS_WRAP
+        _ => {
+            let mut warned = WARNED_TSS_ADDR.lock().unwrap_or_else(|e| e.into_inner());
+            if warned.insert(mode) {
+                log::warn!("unhandled D3DTADDRESS mode {mode} - treated as WRAP");
+            }
+            t.rem_euclid(n as i32) as u32
+        }
+    }
+}
+
+/// Sample one texel (nearest), returning the decoded (r, g, b, a) channels.
 fn sample_texel(
     mem: &Memory,
     addr: u32,
@@ -2586,26 +2624,24 @@ fn sample_texel(
     u: f32,
     v: f32,
     fmt: u8,
-) -> Option<(u16, u8)> {
+    au: u32,
+    av: u32,
+) -> Option<(u8, u8, u8, u8)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let u = u.fract();
-    let u = if u < 0.0 { u + 1.0 } else { u };
-    let v = v.fract();
-    let v = if v < 0.0 { v + 1.0 } else { v };
     // Point sampling selects the texel containing the coordinate: texel i
-    // covers u in [i/w, (i+1)/w), so the index is floor(u*w) wrapped.
-    let x = (u * width as f32) as u32 % width;
-    let y = (v * height as f32) as u32 % height;
+    // covers u in [i/w, (i+1)/w), so the index is floor(u*w) remapped by
+    // the address mode.
+    let x = addr_index((u * width as f32).floor() as i32, width, au);
+    let y = addr_index((v * height as f32).floor() as i32, height, av);
     let p = mem.read::<u16>(addr + (y * width + x) * 2);
-    let (r, g, b, a) = decode_texel(p, fmt);
-    Some((pack_565(r, g, b), a))
+    Some(decode_texel(p, fmt))
 }
 
-/// Bilinear sample (D3DTFG_LINEAR), returning (RGB565 color, 0-255 alpha).
+/// Bilinear sample (D3DTFG_LINEAR), returning decoded (r, g, b, a) channels.
 /// Texel centers sit at half-integer coordinates, so the footprint is
-/// offset by 0.5 and addresses wrap like the nearest sampler.
+/// offset by 0.5; each tap is remapped by the address mode.
 fn sample_texel_linear(
     mem: &Memory,
     addr: u32,
@@ -2614,14 +2650,12 @@ fn sample_texel_linear(
     u: f32,
     v: f32,
     fmt: u8,
-) -> Option<(u16, u8)> {
+    au: u32,
+    av: u32,
+) -> Option<(u8, u8, u8, u8)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let u = u.fract();
-    let u = if u < 0.0 { u + 1.0 } else { u };
-    let v = v.fract();
-    let v = if v < 0.0 { v + 1.0 } else { v };
     let fx = u * width as f32 - 0.5;
     let fy = v * height as f32 - 0.5;
     let x0 = fx.floor() as i32;
@@ -2629,8 +2663,8 @@ fn sample_texel_linear(
     let dx = fx - x0 as f32;
     let dy = fy - y0 as f32;
     let tap = |x: i32, y: i32| {
-        let x = x.rem_euclid(width as i32) as u32;
-        let y = y.rem_euclid(height as i32) as u32;
+        let x = addr_index(x, width, au);
+        let y = addr_index(y, height, av);
         let p = mem.read::<u16>(addr + (y * width + x) * 2);
         decode_texel(p, fmt)
     };
@@ -2651,7 +2685,134 @@ fn sample_texel_linear(
         (a + (b - a) * dy) as u8
     };
     let (r, g, b, a) = (mix(0), mix(1), mix(2), mix(3));
-    Some((pack_565(r, g, b), a))
+    Some((r, g, b, a))
+}
+
+static WARNED_TSS_OPS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static WARNED_TSS_ARGS: LazyLock<Mutex<HashSet<u32>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Resolve a D3DTA_* texture-stage argument to an (r, g, b, a) quadruple.
+/// The low four bits select the source (DIFFUSE/CURRENT/TEXTURE/TFACTOR);
+/// ALPHAREPLICATE broadcasts alpha into the color channels and COMPLEMENT
+/// inverts the result. SPECULAR and TEMP are not modelled: they resolve to
+/// the texture argument and are reported once.
+fn tss_resolve(
+    arg: u32,
+    texel: (u8, u8, u8, u8),
+    diffuse: u32,
+    specular: u32,
+    tfactor: u32,
+) -> (u8, u8, u8, u8) {
+    let sel = arg & 0xf;
+    if sel > 4 {
+        let mut warned = WARNED_TSS_ARGS.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.insert(sel) {
+            log::warn!("unhandled D3DTA_* arg {sel} - treated as TEXTURE");
+        }
+    }
+    let mut c = match sel {
+        // D3DTA_CURRENT on stage 0 is the interpolated vertex color.
+        0 | 1 => (
+            ((diffuse >> 16) & 0xff) as u8,
+            ((diffuse >> 8) & 0xff) as u8,
+            (diffuse & 0xff) as u8,
+            ((diffuse >> 24) & 0xff) as u8,
+        ),
+        3 => (
+            ((tfactor >> 16) & 0xff) as u8,
+            ((tfactor >> 8) & 0xff) as u8,
+            (tfactor & 0xff) as u8,
+            ((tfactor >> 24) & 0xff) as u8,
+        ),
+        4 => (
+            ((specular >> 16) & 0xff) as u8,
+            ((specular >> 8) & 0xff) as u8,
+            (specular & 0xff) as u8,
+            ((specular >> 24) & 0xff) as u8,
+        ),
+        _ => texel,
+    };
+    if arg & 0x20 != 0 {
+        c = (c.3, c.3, c.3, c.3);
+    }
+    if arg & 0x10 != 0 {
+        c = (255 - c.0, 255 - c.1, 255 - c.2, 255 - c.3);
+    }
+    c
+}
+
+fn tss_warn_op(op: u32) {
+    let mut warned = WARNED_TSS_OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.insert(op) {
+        log::warn!("unhandled D3DTSS op {op} - treated as MODULATE");
+    }
+}
+
+/// Apply a D3DTOP_* color operator to resolved arguments, returning
+/// (r, g, b). `tex_a`/`diff_a` feed the BLEND*ALPHA variants. Operators
+/// outside the implemented set are reported once and treated as MODULATE.
+fn tss_color_op(
+    op: u32,
+    a1: (u8, u8, u8, u8),
+    a2: (u8, u8, u8, u8),
+    tex_a: u8,
+    diff_a: u8,
+) -> (u8, u8, u8) {
+    let mul = |x: u8, y: u8, scale: u32| ((x as u32 * y as u32 * scale) / 255).min(255) as u8;
+    let ch = |f: &dyn Fn(u8, u8) -> u8| (f(a1.0, a2.0), f(a1.1, a2.1), f(a1.2, a2.2));
+    match op {
+        // DISABLE leaves the second argument (current/diffuse) as the color.
+        1 | 3 => (a2.0, a2.1, a2.2),
+        2 => (a1.0, a1.1, a1.2),
+        4 => ch(&|x, y| mul(x, y, 1)),
+        5 => ch(&|x, y| mul(x, y, 2)),
+        6 => ch(&|x, y| mul(x, y, 4)),
+        7 => ch(&|x, y| (x as u16 + y as u16).min(255) as u8),
+        8 => ch(&|x, y| (x as i32 + y as i32 - 128).clamp(0, 255) as u8),
+        9 => ch(&|x, y| ((x as i32 + y as i32 - 128) * 2).clamp(0, 255) as u8),
+        10 => ch(&|x, y| (x as i32 - y as i32).clamp(0, 255) as u8),
+        // ADDSMOOTH: arg1 + arg2 - arg1*arg2.
+        11 => ch(&|x, y| {
+            let s = x as u16 + y as u16;
+            let p = x as u16 * y as u16 / 255;
+            s.saturating_sub(p).min(255) as u8
+        }),
+        12 => {
+            ch(&|x, y| ((x as u16 * diff_a as u16 + y as u16 * (255 - diff_a as u16)) / 255) as u8)
+        }
+        13 => ch(&|x, y| ((x as u16 * tex_a as u16 + y as u16 * (255 - tex_a as u16)) / 255) as u8),
+        _ => {
+            tss_warn_op(op);
+            ch(&|x, y| mul(x, y, 1))
+        }
+    }
+}
+
+/// The alpha pipe shares the D3DTOP_* table on single channels.
+fn tss_alpha_op(op: u32, a1: u8, a2: u8, tex_a: u8, diff_a: u8) -> u8 {
+    match op {
+        1 | 3 => a2,
+        2 => a1,
+        4 => (a1 as u16 * a2 as u16 / 255) as u8,
+        5 => (a1 as u32 * a2 as u32 * 2 / 255).min(255) as u8,
+        6 => (a1 as u32 * a2 as u32 * 4 / 255).min(255) as u8,
+        7 => (a1 as u16 + a2 as u16).min(255) as u8,
+        8 => (a1 as i32 + a2 as i32 - 128).clamp(0, 255) as u8,
+        9 => ((a1 as i32 + a2 as i32 - 128) * 2).clamp(0, 255) as u8,
+        10 => (a1 as i32 - a2 as i32).clamp(0, 255) as u8,
+        11 => {
+            let s = a1 as u16 + a2 as u16;
+            let p = a1 as u16 * a2 as u16 / 255;
+            s.saturating_sub(p).min(255) as u8
+        }
+        12 => ((a1 as u16 * diff_a as u16 + a2 as u16 * (255 - diff_a as u16)) / 255) as u8,
+        13 => ((a1 as u16 * tex_a as u16 + a2 as u16 * (255 - tex_a as u16)) / 255) as u8,
+        _ => {
+            tss_warn_op(op | 0x100);
+            (a1 as u16 * a2 as u16 / 255) as u8
+        }
+    }
 }
 
 /// Clip the parameter range of segment (ax,ay)->(bx,by) to the
@@ -2739,10 +2900,21 @@ fn rasterize(
         alpha_func: u32,
         alpha_ref: u32,
         flat_shade: bool,
-        fog_color: u16,
+        fog_rgb: (u8, u8, u8),
         fog_start: f32,
         fog_end: f32,
         fog_linear: bool,
+        color_op: u32,
+        color_arg1: u32,
+        color_arg2: u32,
+        alpha_op: u32,
+        alpha_arg1: u32,
+        alpha_arg2: u32,
+        tfactor: u32,
+        dither: bool,
+        tex_matrix: Option<[f32; 16]>,
+        addr_u: u32,
+        addr_v: u32,
     }
 
     let t = 'targets: {
@@ -2919,6 +3091,43 @@ fn rasterize(
         let mag_filter = tss(16);
         let min_filter = tss(17);
 
+        // Stage-0 operator pipeline (D3DTSS_COLOROP/ALPHAOP and their
+        // D3DTA_* arguments). D3D7 defaults: color MODULATE(TEX, CURRENT),
+        // alpha SELECTARG1(TEXTURE); CURRENT is the vertex color here.
+        let tss_op = |s: u32, d: u32| {
+            device
+                .texture_stage_states
+                .get(&(0, s))
+                .copied()
+                .unwrap_or(d)
+        };
+        let color_op = tss_op(1, 4);
+        let color_arg1 = tss_op(2, 2);
+        let color_arg2 = tss_op(3, 1);
+        let alpha_op = tss_op(4, 2);
+        let alpha_arg1 = tss_op(5, 2);
+        let alpha_arg2 = tss_op(6, 1);
+        // D3DRENDERSTATE_TEXTUREFACTOR = 160, defaults to opaque white.
+        let tfactor = device
+            .render_states
+            .get(&160)
+            .copied()
+            .unwrap_or(0xffff_ffff);
+
+        // D3DRENDERSTATE_DITHERENABLE = 26 (off unless the game asks for it)
+        // and D3DTSS_TEXTURETRANSFORMFLAGS = 24 with D3DTS_TEXTURE0 = 16:
+        // when the flags are nonzero the vertex texture coordinates are
+        // multiplied through the texture matrix (identity when unset).
+        let dither = render_state(26) != 0;
+        let tex_matrix = if tss_op(24, 0) != 0 {
+            device.transforms.get(&16).copied()
+        } else {
+            None
+        };
+        // D3DTSS_ADDRESSU/V = 13/14, D3DTADDRESS_WRAP(1) by default.
+        let addr_u = tss(13);
+        let addr_v = tss(14);
+
         // Lock the render target now so its pixel address is known.
         drop(rt);
         let rt_addr = rt_surf.borrow_mut().lock(&mut ctx.memory).unwrap_or(0);
@@ -2970,10 +3179,25 @@ fn rasterize(
             alpha_func,
             alpha_ref,
             flat_shade,
-            fog_color: argb_to_565(fog_color),
+            fog_rgb: (
+                ((fog_color >> 16) & 0xff) as u8,
+                ((fog_color >> 8) & 0xff) as u8,
+                (fog_color & 0xff) as u8,
+            ),
             fog_start,
             fog_end,
             fog_linear,
+            color_op,
+            color_arg1,
+            color_arg2,
+            alpha_op,
+            alpha_arg1,
+            alpha_arg2,
+            tfactor,
+            dither,
+            tex_matrix,
+            addr_u,
+            addr_v,
         };
     };
 
@@ -3127,9 +3351,14 @@ fn rasterize(
     let tri_count = triangles.len();
     let seg_count = segments.len();
     for tri in triangles {
-        let a = read_vertex(&ctx.memory, lpvVertices + tri[0] * vsize);
-        let b = read_vertex(&ctx.memory, lpvVertices + tri[1] * vsize);
-        let c = read_vertex(&ctx.memory, lpvVertices + tri[2] * vsize);
+        let mut a = read_vertex(&ctx.memory, lpvVertices + tri[0] * vsize);
+        let mut b = read_vertex(&ctx.memory, lpvVertices + tri[1] * vsize);
+        let mut c = read_vertex(&ctx.memory, lpvVertices + tri[2] * vsize);
+        if let Some(m) = &t.tex_matrix {
+            transform_texcoords(&mut a, m);
+            transform_texcoords(&mut b, m);
+            transform_texcoords(&mut c, m);
+        }
 
         // Triangle area in screen space; in the y-down convention a positive
         // signed area is the clockwise (front) face.
@@ -3235,33 +3464,38 @@ fn rasterize(
                     alpha * a.v + beta * b.v + gamma * c.v
                 };
 
-                // Source color and alpha. The default MODULATE stage
-                // multiplies the texture by the vertex diffuse; 565 textures
-                // have no texel alpha so theirs is the diffuse alpha alone.
-                // D3DSHADE_FLAT uses the first vertex's diffuse for the whole
-                // triangle, GOURAUD interpolates it.
-                let diffuse = if t.flat_shade {
-                    a.diffuse
-                } else {
-                    let rr = (alpha * ((a.diffuse >> 16) & 0xff) as f32
-                        + beta * ((b.diffuse >> 16) & 0xff) as f32
-                        + gamma * ((c.diffuse >> 16) & 0xff) as f32)
-                        as u32;
-                    let gg = (alpha * ((a.diffuse >> 8) & 0xff) as f32
-                        + beta * ((b.diffuse >> 8) & 0xff) as f32
-                        + gamma * ((c.diffuse >> 8) & 0xff) as f32)
-                        as u32;
-                    let bb = (alpha * ((a.diffuse) & 0xff) as f32
-                        + beta * ((b.diffuse) & 0xff) as f32
-                        + gamma * ((c.diffuse) & 0xff) as f32) as u32;
-                    let aa = (alpha * ((a.diffuse >> 24) & 0xff) as f32
-                        + beta * ((b.diffuse >> 24) & 0xff) as f32
-                        + gamma * ((c.diffuse >> 24) & 0xff) as f32)
-                        as u32;
-                    (aa.min(255) << 24) | (rr.min(255) << 16) | (gg.min(255) << 8) | bb.min(255)
+                // Source color and alpha through the stage-0 texture-stage
+                // pipeline: the bound texel (or opaque white when unbound)
+                // and the vertex colors feed the COLOROP/ALPHAOP operators.
+                // D3DSHADE_FLAT uses the first vertex's colors for the whole
+                // triangle, GOURAUD interpolates them.
+                let shade = |pick: &dyn Fn(&RhwVertex) -> u32| {
+                    if t.flat_shade {
+                        pick(&a)
+                    } else {
+                        let rr = (alpha * ((pick(&a) >> 16) & 0xff) as f32
+                            + beta * ((pick(&b) >> 16) & 0xff) as f32
+                            + gamma * ((pick(&c) >> 16) & 0xff) as f32)
+                            as u32;
+                        let gg = (alpha * ((pick(&a) >> 8) & 0xff) as f32
+                            + beta * ((pick(&b) >> 8) & 0xff) as f32
+                            + gamma * ((pick(&c) >> 8) & 0xff) as f32)
+                            as u32;
+                        let bb = (alpha * (pick(&a) & 0xff) as f32
+                            + beta * (pick(&b) & 0xff) as f32
+                            + gamma * (pick(&c) & 0xff) as f32)
+                            as u32;
+                        let aa = (alpha * ((pick(&a) >> 24) & 0xff) as f32
+                            + beta * ((pick(&b) >> 24) & 0xff) as f32
+                            + gamma * ((pick(&c) >> 24) & 0xff) as f32)
+                            as u32;
+                        (aa.min(255) << 24) | (rr.min(255) << 16) | (gg.min(255) << 8) | bb.min(255)
+                    }
                 };
+                let diffuse = shade(&|v: &RhwVertex| v.diffuse);
+                let specular = shade(&|v: &RhwVertex| v.specular);
                 let diff_a = ((diffuse >> 24) & 0xff) as f32;
-                let (mut color, sa) = if t.tex_addr != 0 {
+                let texel = if t.tex_addr != 0 {
                     // rho is the texel-space UV derivative magnitude, needed
                     // both to pick the mip level and to choose between the
                     // magnification and minification filters.
@@ -3319,30 +3553,61 @@ fn rasterize(
                     } else {
                         t.mag_filter == 2
                     };
-                    let (c, ta) = if linear {
-                        sample_texel_linear(&ctx.memory, taddr, tw, th, u, v, t.tex_fmt)
+                    if linear {
+                        sample_texel_linear(
+                            &ctx.memory,
+                            taddr,
+                            tw,
+                            th,
+                            u,
+                            v,
+                            t.tex_fmt,
+                            t.addr_u,
+                            t.addr_v,
+                        )
                     } else {
-                        sample_texel(&ctx.memory, taddr, tw, th, u, v, t.tex_fmt)
+                        sample_texel(
+                            &ctx.memory,
+                            taddr,
+                            tw,
+                            th,
+                            u,
+                            v,
+                            t.tex_fmt,
+                            t.addr_u,
+                            t.addr_v,
+                        )
                     }
-                    .unwrap_or((argb_to_565(0xff_00_00_00), 255));
-                    (c, ta as f32 * diff_a / 255.0)
+                    .unwrap_or((0xff, 0, 0, 0xff))
                 } else {
-                    let r = ((diffuse >> 16) & 0xff).min(255);
-                    let g = ((diffuse >> 8) & 0xff).min(255);
-                    let b = ((diffuse) & 0xff).min(255);
-                    (
-                        ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3),
-                        diff_a,
-                    )
+                    (0xff, 0xff, 0xff, 0xff)
                 };
+                let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
+                let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
+                let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
+                let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
+                let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
+                let sa = tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32;
 
                 // Linear fog: view-space depth is 1/w (rhw).  Objects inside
                 // FOGSTART keep full color, objects past FOGEND become fog.
+                let mut rgb = (r, g, bl);
                 if t.fog_linear && w_sum != 0.0 {
                     let dist = 1.0 / w_sum;
                     let f = ((t.fog_end - dist) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0);
-                    color = fog_565(color, t.fog_color, f);
+                    let mix = |c: u8, fc: u8| (c as f32 * f + fc as f32 * (1.0 - f)) as u8;
+                    rgb = (
+                        mix(rgb.0, t.fog_rgb.0),
+                        mix(rgb.1, t.fog_rgb.1),
+                        mix(rgb.2, t.fog_rgb.2),
+                    );
                 }
+                // Dither rides the final 565 quantization when enabled.
+                let color = if t.dither {
+                    dither_565(rgb.0, rgb.1, rgb.2, px, py)
+                } else {
+                    pack_565(rgb.0, rgb.1, rgb.2)
+                };
 
                 // An alpha-tested-out fragment leaves color and depth alone.
                 if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
@@ -3497,8 +3762,12 @@ fn rasterize(
     let xmax = t.rt_width.saturating_sub(1) as f32;
     let ymax = t.rt_height.saturating_sub(1) as f32;
     for [ia, ib] in segments {
-        let a = read_vertex(&ctx.memory, lpvVertices + ia * vsize);
-        let b = read_vertex(&ctx.memory, lpvVertices + ib * vsize);
+        let mut a = read_vertex(&ctx.memory, lpvVertices + ia * vsize);
+        let mut b = read_vertex(&ctx.memory, lpvVertices + ib * vsize);
+        if let Some(m) = &t.tex_matrix {
+            transform_texcoords(&mut a, m);
+            transform_texcoords(&mut b, m);
+        }
         let clipped = clip_segment_t(a.x, a.y, b.x, b.y, xmax, ymax);
         if std::env::var("THESEUS_LINE_DEBUG").is_ok() {
             log::debug!(
@@ -3563,46 +3832,81 @@ fn rasterize(
                 one * a.v + ti * b.v
             };
 
-            let diffuse = if t.flat_shade {
-                a.diffuse
-            } else {
-                let ch = |shift: u32| {
-                    (one * ((a.diffuse >> shift) & 0xff) as f32
-                        + ti * ((b.diffuse >> shift) & 0xff) as f32) as u32
-                };
-                (ch(24).min(255) << 24)
-                    | (ch(16).min(255) << 16)
-                    | (ch(8).min(255) << 8)
-                    | ch(0).min(255)
+            let shade = |pick: &dyn Fn(&RhwVertex) -> u32| {
+                if t.flat_shade {
+                    pick(&a)
+                } else {
+                    let ch = |shift: u32| {
+                        (one * ((pick(&a) >> shift) & 0xff) as f32
+                            + ti * ((pick(&b) >> shift) & 0xff) as f32)
+                            as u32
+                    };
+                    (ch(24).min(255) << 24)
+                        | (ch(16).min(255) << 16)
+                        | (ch(8).min(255) << 8)
+                        | ch(0).min(255)
+                }
             };
+            let diffuse = shade(&|v: &RhwVertex| v.diffuse);
+            let specular = shade(&|v: &RhwVertex| v.specular);
             let diff_a = ((diffuse >> 24) & 0xff) as f32;
-            let (mut color, sa) = if t.tex_addr != 0 {
+            let texel = if t.tex_addr != 0 {
                 // A one-pixel line has no cross direction for a mip
                 // derivative, so it samples the base level; the configured
                 // magnification filter picks nearest vs linear.
                 let (taddr, tw, th) = (t.tex_addr, t.tex_width, t.tex_height);
-                let (c, ta) = if t.mag_filter == 2 {
-                    sample_texel_linear(&ctx.memory, taddr, tw, th, u, v, t.tex_fmt)
+                if t.mag_filter == 2 {
+                    sample_texel_linear(
+                        &ctx.memory,
+                        taddr,
+                        tw,
+                        th,
+                        u,
+                        v,
+                        t.tex_fmt,
+                        t.addr_u,
+                        t.addr_v,
+                    )
                 } else {
-                    sample_texel(&ctx.memory, taddr, tw, th, u, v, t.tex_fmt)
+                    sample_texel(
+                        &ctx.memory,
+                        taddr,
+                        tw,
+                        th,
+                        u,
+                        v,
+                        t.tex_fmt,
+                        t.addr_u,
+                        t.addr_v,
+                    )
                 }
-                .unwrap_or((argb_to_565(0xff_00_00_00), 255));
-                (c, ta as f32 * diff_a / 255.0)
+                .unwrap_or((0xff, 0, 0, 0xff))
             } else {
-                let r = ((diffuse >> 16) & 0xff).min(255);
-                let g = ((diffuse >> 8) & 0xff).min(255);
-                let bl = (diffuse & 0xff).min(255);
-                (
-                    ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (bl as u16 >> 3),
-                    diff_a,
-                )
+                (0xff, 0xff, 0xff, 0xff)
             };
+            let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
+            let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
+            let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
+            let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
+            let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
+            let sa = tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32;
 
+            let mut rgb = (r, g, bl);
             if t.fog_linear && w_sum != 0.0 {
                 let dist = 1.0 / w_sum;
                 let f = ((t.fog_end - dist) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0);
-                color = fog_565(color, t.fog_color, f);
+                let mix = |c: u8, fc: u8| (c as f32 * f + fc as f32 * (1.0 - f)) as u8;
+                rgb = (
+                    mix(rgb.0, t.fog_rgb.0),
+                    mix(rgb.1, t.fog_rgb.1),
+                    mix(rgb.2, t.fog_rgb.2),
+                );
             }
+            let color = if t.dither {
+                dither_565(rgb.0, rgb.1, rgb.2, px, py)
+            } else {
+                pack_565(rgb.0, rgb.1, rgb.2)
+            };
 
             if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
                 continue;
@@ -3730,23 +4034,20 @@ mod tests {
         let mut memory = Memory::leak_new(0x1000);
         memory.write::<u16>(0x100, pack_565(255, 0, 0));
         memory.write::<u16>(0x102, pack_565(0, 0, 255));
-        let sample = |u: f32| {
-            sample_texel(&memory, 0x100, 2, 1, u, 0.0, TEXFMT_RGB565)
-                .unwrap()
-                .0
-        };
-        assert_eq!(sample(0.25), pack_565(255, 0, 0));
-        assert_eq!(sample(0.5), pack_565(0, 0, 255));
-        assert_eq!(sample(0.75), pack_565(0, 0, 255));
+        let sample =
+            |u: f32| sample_texel(&memory, 0x100, 2, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap();
+        assert_eq!(sample(0.25).0, 255);
+        assert_eq!(sample(0.5).2, 255);
+        assert_eq!(sample(0.75).2, 255);
         // Wrap: u just below 1 selects the last texel, u = 1 wraps to first.
         let mut memory = Memory::leak_new(0x1000);
         for i in 0..4u32 {
             memory.write::<u16>(0x100 + i * 2, pack_565((i * 60) as u8, 0, 0));
         }
         let sample4 = |u: f32| {
-            sample_texel(&memory, 0x100, 4, 1, u, 0.0, TEXFMT_RGB565)
-                .unwrap()
-                .0
+            let (r, g, b, _a) =
+                sample_texel(&memory, 0x100, 4, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap();
+            pack_565(r, g, b)
         };
         assert_eq!(sample4(0.9), pack_565(180, 0, 0));
         assert_eq!(sample4(1.0), pack_565(0, 0, 0));
@@ -4099,5 +4400,96 @@ mod tests {
 
         // Releasing an unknown pointer is a no-op.
         assert_eq!(IDirect3DVertexBuffer7::Release(&mut ctx, vb), 0);
+    }
+
+    #[test]
+    fn tss_operators_match_the_d3d7_texture_stage_semantics() {
+        let texel = (200, 100, 50, 255);
+        let diffuse = 0x80_80_40_20u32; // a=0x80 r=0x80 g=0x40 b=0x20
+        let specular = 0xff_00_00_00u32;
+        let arg = |a| tss_resolve(a, texel, diffuse, specular, 0xffff_ffff);
+
+        // D3DTA_* sources.
+        assert_eq!(arg(0), (0x80, 0x40, 0x20, 0x80)); // DIFFUSE
+        assert_eq!(arg(1), (0x80, 0x40, 0x20, 0x80)); // CURRENT == diffuse here
+        assert_eq!(arg(2), texel); // TEXTURE
+        assert_eq!(arg(3), (0xff, 0xff, 0xff, 0xff)); // TFACTOR
+        assert_eq!(arg(4), (0x00, 0x00, 0x00, 0xff)); // SPECULAR
+        // COMPLEMENT inverts, ALPHAREPLICATE broadcasts alpha to color.
+        assert_eq!(arg(2 | 0x10), (55, 155, 205, 0));
+        assert_eq!(arg(0x20).0, 0x80);
+
+        // The ops the game actually sets: MODULATE(tex, diffuse).
+        let (r, g, b) = tss_color_op(4, arg(2), arg(0), texel.3, 0x80);
+        assert_eq!((r, g, b), (100u8, 25u8, 6u8));
+        // SELECTARG1 passes the texture through; DISABLE/SELECTARG2 keep diffuse.
+        assert_eq!(
+            tss_color_op(2, arg(2), arg(0), 255, 255),
+            (texel.0, texel.1, texel.2)
+        );
+        assert_eq!(
+            tss_color_op(1, arg(2), arg(0), 255, 255),
+            (0x80, 0x40, 0x20)
+        );
+        // MODULATE2X doubles and clamps.
+        assert_eq!(
+            tss_color_op(5, (200, 200, 200, 0), (200, 200, 200, 0), 255, 255).0,
+            255
+        );
+        // BLENDDIFFUSEALPHA lerps by the diffuse alpha (0x80/255).
+        let (r, _g, _b) = tss_color_op(12, (255, 0, 0, 0), (0, 0, 255, 0), 255, 0x80);
+        assert_eq!(r, 128);
+
+        // Alpha pipe: MODULATE multiplies, SELECTARG1 passes texture alpha.
+        assert_eq!(tss_alpha_op(4, 200, 0x80, 0, 0), 100);
+        assert_eq!(tss_alpha_op(2, 200, 0x80, 0, 0), 200);
+    }
+
+    #[test]
+    fn texture_address_modes_map_out_of_range_indices() {
+        // WRAP repeats; CLAMP pins to the edge; MIRROR flips odd periods.
+        assert_eq!(addr_index(-1, 4, 1), 3);
+        assert_eq!(addr_index(5, 4, 1), 1);
+        assert_eq!(addr_index(-3, 4, 3), 0);
+        assert_eq!(addr_index(9, 4, 3), 3);
+        assert_eq!(addr_index(4, 4, 2), 3); // seam of the mirrored period
+        assert_eq!(addr_index(5, 4, 2), 3);
+        assert_eq!(addr_index(7, 4, 2), 1);
+        assert_eq!(addr_index(-1, 4, 2), 1);
+        // Unsupported modes fall back to WRAP.
+        assert_eq!(addr_index(-1, 4, 4), 3);
+    }
+
+    #[test]
+    fn dither_and_texture_transform_cover_their_states() {
+        // dither_565 nudges a channel by up to half a step: 131 sits 5
+        // below the next 5-bit boundary, so a mid Bayer threshold lifts
+        // it over while a zero threshold does not.
+        let at = |x, y| dither_565(131, 131, 131, x, y);
+        assert_eq!(at(0, 0), pack_565(131, 131, 131));
+        assert!(at(3, 0) > pack_565(131, 131, 131));
+        // A translate matrix shifts the texture coordinates.
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0;
+        m[5] = 1.0;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        m[12] = 0.25;
+        m[13] = -0.5;
+        let mut v = RhwVertex {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 2.0,
+            diffuse: 0,
+            specular: 0,
+            u: 1.0,
+            v: 1.0,
+            u_w: 2.0,
+            v_w: 2.0,
+        };
+        transform_texcoords(&mut v, &m);
+        assert_eq!((v.u, v.v), (1.25, 0.5));
+        assert_eq!((v.u_w, v.v_w), (2.5, 1.0));
     }
 }

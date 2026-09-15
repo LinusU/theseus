@@ -495,3 +495,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: MODULATE texture-stage gap (probe: game sets
   COLOROP=MODULATE/ALPHAOP=MODULATE but the rasterizer writes raw
   texels).
+- 2026-09-15 texture-stage pipeline honors the game's state: What:
+  the rasterizer wrote raw texels although the game programs stage 0
+  as MODULATE(TEXTURE, DIFFUSE) for both color and alpha; the
+  stage-0 operator pipeline (ops, D3DTA_* args, TFACTOR),
+  DITHERENABLE ordered Bayer dither, D3DTS_TEXTURE0 transform
+  application, and WRAP/MIRROR/CLAMP address modes are now honored,
+  and CLIPPING/TEXCOORDINDEX are accepted (clipping is unconditional,
+  texgen has no meaning for the RHW FVF). Repro: TSS probe on /tmp/
+  mm2g -> `stage=0 COLOROP=4 COLORARG1=2 COLORARG2=0 ALPHAOP=4
+  ALPHAARG1=2 ALPHAARG2=0`; the flip-600 RACES frame is pixel-
+  identical pre/post (menu diffuse ~= white, only the density-bar
+  fill differs), SELECT VEHICLE renders correctly, GameLoop reached
+  with no new warnings; 3 new unit tests cover ops/args, address
+  modes, dither, and the texture transform. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: in-race frame on the modulated pipeline;
+  stage-1+ TSS writes stay store-only (only stage 0 is composited).
