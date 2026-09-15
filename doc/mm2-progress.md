@@ -513,3 +513,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: in-race frame on the modulated pipeline;
   stage-1+ TSS writes stay store-only (only stage 0 is composited).
+- 2026-09-15 in-race world renders under HWTNL: What: a healthy
+  gfxconf selects the hardware-T&L device record (+0x50=3/+0x54=2),
+  under which the game submits untransformed pre-lit vertices
+  (fvf=0x112/0x1e2/0x102 — XYZ[+NORMAL/PSIZE]+DIFFUSE?+TEX1) that
+  the RHW-only rasterizer skipped, producing a uniform clear-color
+  frame in-race; the draw now runs vertices through the device's
+  WORLD*VIEW*PROJ transform and viewport into the same RHW
+  pipeline, so the in-race world draws (waterfront, buildings,
+  promenade, reflections, traffic lights). Behind-camera verts
+  degenerate their primitive. Repro: headless cruise on /tmp/mm2g,
+  `RUST_LOG=warn,winapi::ddraw::d3d7=debug` -> `xform fvf=0x1e2
+  mvp=[sane camera+proj]` and flip-1200 frame shows the rendered
+  scene (was uniform (16,174,239)); software-device runs
+  (+0x50=1) unchanged on the RHW path. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: in-race artifacts on the transform path —
+  sky region renders black, a blown white blob (likely the car or
+  a flare sprite) sits bottom-left, and the HUD/minimap is absent
+  in the captured frames.

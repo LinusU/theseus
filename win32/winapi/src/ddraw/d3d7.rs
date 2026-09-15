@@ -2331,6 +2331,93 @@ fn read_vertex(mem: &Memory, addr: u32) -> RhwVertex {
     }
 }
 
+/// FVF layouts the transform path can feed: untransformed `D3DFVF_XYZ`
+/// position (no RHW/W or blend weights). The game lights vertices
+/// itself and supplies DIFFUSE/SPECULAR, so normals are ignored and
+/// only the transform pipeline runs.
+fn fvf_transformable(fvf: u32) -> bool {
+    fvf & 0x400E == 0x002
+}
+
+/// Byte offsets of the optional FVF fields after the 12-byte XYZ:
+/// (diffuse, specular, tex0) in D3DFVF field order — normal and psize
+/// are skipped since this path needs neither.
+fn fvf_offsets(fvf: u32) -> (u32, u32, u32) {
+    let mut o = 12u32;
+    if fvf & 0x1000 != 0 || fvf & 0x8000 != 0 {
+        o += 4; // D3DFVF_LASTBETA_*
+    }
+    if fvf & 0x010 != 0 {
+        o += 12; // D3DFVF_NORMAL
+    }
+    if fvf & 0x020 != 0 {
+        o += 4; // D3DFVF_PSIZE
+    }
+    let diff = o;
+    if fvf & 0x040 != 0 {
+        o += 4;
+    }
+    let spec = o;
+    if fvf & 0x080 != 0 {
+        o += 4;
+    }
+    (diff, spec, o)
+}
+
+/// Transform an untransformed vertex through the device's
+/// world*view*projection matrix and viewport into RHW form. `None`
+/// when the vertex lands on or behind the clip w-plane.
+fn transform_vertex(
+    mem: &Memory,
+    addr: u32,
+    fvf: u32,
+    mvp: &[f32; 16],
+    vp: &(f32, f32, f32, f32, f32, f32, bool),
+) -> Option<RhwVertex> {
+    let x = mem.read::<f32>(addr);
+    let y = mem.read::<f32>(addr + 4);
+    let z = mem.read::<f32>(addr + 8);
+    // D3D row-vector convention: clip = v * mvp.
+    let cx = x * mvp[0] + y * mvp[4] + z * mvp[8] + mvp[12];
+    let cy = x * mvp[1] + y * mvp[5] + z * mvp[9] + mvp[13];
+    let cz = x * mvp[2] + y * mvp[6] + z * mvp[10] + mvp[14];
+    let cw = x * mvp[3] + y * mvp[7] + z * mvp[11] + mvp[15];
+    if cw <= 1e-6 {
+        return None;
+    }
+    let (vx, vy, vw, vh, vz0, vz1, flip_y) = *vp;
+    let inv = 1.0 / cw;
+    let (doff, soff, toff) = fvf_offsets(fvf);
+    let u = mem.read::<f32>(addr + toff);
+    let v = mem.read::<f32>(addr + toff + 4);
+    Some(RhwVertex {
+        x: vx + (cx * inv + 1.0) * vw * 0.5,
+        y: vy
+            + (if flip_y {
+                1.0 - cy * inv
+            } else {
+                cy * inv + 1.0
+            }) * vh
+                * 0.5,
+        z: vz0 + cz * inv * (vz1 - vz0),
+        w: inv,
+        diffuse: if fvf & 0x040 != 0 {
+            mem.read::<u32>(addr + doff)
+        } else {
+            0xffff_ffff
+        },
+        specular: if fvf & 0x080 != 0 {
+            mem.read::<u32>(addr + soff)
+        } else {
+            0
+        },
+        u,
+        v,
+        u_w: u * inv,
+        v_w: v * inv,
+    })
+}
+
 // D3DRENDERSTATETYPE values the rasterizer acts on.
 const D3DRENDERSTATE_ZENABLE: u32 = 7;
 const D3DRENDERSTATE_ZWRITEENABLE: u32 = 14;
@@ -2856,9 +2943,12 @@ fn rasterize(
     lpwIndices: u32,
     dwIndexCount: u32,
 ) {
-    // Only the FVF and primitive types the race loop actually uses:
-    // pre-transformed XYZRHW geometry as lines or triangles.
-    if !(2..=6).contains(&dptPrimitiveType) || dwVertexTypeDesc != 0x1c4 {
+    // The race loop submits pre-transformed XYZRHW geometry under the
+    // software device and untransformed pre-lit XYZ under HWTNL; both
+    // reduce to the same RHW rasterization after the vertex read.
+    if !(2..=6).contains(&dptPrimitiveType)
+        || (dwVertexTypeDesc != 0x1c4 && !fvf_transformable(dwVertexTypeDesc))
+    {
         log::debug!(
             "rasterize: skip prim={} fvf={:#x} verts={}",
             dptPrimitiveType,
@@ -2915,6 +3005,8 @@ fn rasterize(
         tex_matrix: Option<[f32; 16]>,
         addr_u: u32,
         addr_v: u32,
+        mvp: [f32; 16],
+        vp: (f32, f32, f32, f32, f32, f32, bool),
     }
 
     let t = 'targets: {
@@ -3127,6 +3219,33 @@ fn rasterize(
         // D3DTSS_ADDRESSU/V = 13/14, D3DTADDRESS_WRAP(1) by default.
         let addr_u = tss(13);
         let addr_v = tss(14);
+        // D3DTS_WORLD = 256, VIEW = 2, PROJECTION = 3: untransformed
+        // vertices take clip = v * (W * V * P) then the viewport maps
+        // NDC to pixels; missing states stay identity.
+        let mut mvp = [0.0f32; 16];
+        for i in 0..4 {
+            mvp[i * 4 + i] = 1.0;
+        }
+        for state in [256u32, 2, 3] {
+            if let Some(m) = device.transforms.get(&state) {
+                mvp = mat_mul(mvp, *m);
+            }
+        }
+        let flip_y = std::env::var("THESEUS_NO_YFLIP").is_err();
+        let vp = device
+            .viewport
+            .map(|v| {
+                (
+                    v.dwX as f32,
+                    v.dwY as f32,
+                    v.dwWidth as f32,
+                    v.dwHeight as f32,
+                    v.dvMinZ,
+                    v.dvMaxZ,
+                    flip_y,
+                )
+            })
+            .unwrap_or((0.0, 0.0, rt_w as f32, rt_h as f32, 0.0, 1.0, flip_y));
 
         // Lock the render target now so its pixel address is known.
         drop(rt);
@@ -3198,6 +3317,8 @@ fn rasterize(
             tex_matrix,
             addr_u,
             addr_v,
+            mvp,
+            vp,
         };
     };
 
@@ -3305,6 +3426,36 @@ fn rasterize(
         );
         return;
     }
+    // Materialize vertices once: RHW formats read straight through,
+    // transformable layouts go through the device transform first.
+    // A None entry is a vertex clipped at the camera w-plane, which
+    // degenerates every primitive that references it.
+    let vbuf: Vec<Option<RhwVertex>> = {
+        let untransformed = dwVertexTypeDesc != 0x1c4;
+        if untransformed {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::debug!(
+                    "rasterize: xform fvf={:#x} mvp={:?} vp={:?}",
+                    dwVertexTypeDesc,
+                    t.mvp,
+                    t.vp
+                );
+            }
+        }
+        let count = verts.iter().max().map_or(0, |m| *m + 1);
+        (0..count)
+            .map(|i| {
+                let base = lpvVertices + i * vsize;
+                if untransformed {
+                    transform_vertex(&ctx.memory, base, dwVertexTypeDesc, &t.mvp, &t.vp)
+                } else {
+                    Some(read_vertex(&ctx.memory, base))
+                }
+            })
+            .collect()
+    };
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     let mut segments: Vec<[u32; 2]> = Vec::new();
     let mut pixels_written = 0u32;
@@ -3351,9 +3502,13 @@ fn rasterize(
     let tri_count = triangles.len();
     let seg_count = segments.len();
     for tri in triangles {
-        let mut a = read_vertex(&ctx.memory, lpvVertices + tri[0] * vsize);
-        let mut b = read_vertex(&ctx.memory, lpvVertices + tri[1] * vsize);
-        let mut c = read_vertex(&ctx.memory, lpvVertices + tri[2] * vsize);
+        let (Some(mut a), Some(mut b), Some(mut c)) = (
+            vbuf[tri[0] as usize],
+            vbuf[tri[1] as usize],
+            vbuf[tri[2] as usize],
+        ) else {
+            continue;
+        };
         if let Some(m) = &t.tex_matrix {
             transform_texcoords(&mut a, m);
             transform_texcoords(&mut b, m);
@@ -3762,8 +3917,9 @@ fn rasterize(
     let xmax = t.rt_width.saturating_sub(1) as f32;
     let ymax = t.rt_height.saturating_sub(1) as f32;
     for [ia, ib] in segments {
-        let mut a = read_vertex(&ctx.memory, lpvVertices + ia * vsize);
-        let mut b = read_vertex(&ctx.memory, lpvVertices + ib * vsize);
+        let (Some(mut a), Some(mut b)) = (vbuf[ia as usize], vbuf[ib as usize]) else {
+            continue;
+        };
         if let Some(m) = &t.tex_matrix {
             transform_texcoords(&mut a, m);
             transform_texcoords(&mut b, m);
@@ -4491,5 +4647,35 @@ mod tests {
         transform_texcoords(&mut v, &m);
         assert_eq!((v.u, v.v), (1.25, 0.5));
         assert_eq!((v.u_w, v.v_w), (2.5, 1.0));
+    }
+
+    #[test]
+    fn transform_vertex_projects_and_divides_through_the_viewport() {
+        let mut memory = Memory::leak_new(0x1000);
+        // FVF 0x1e2 = XYZ|PSIZE|DIFFUSE|SPECULAR|TEX1, stride 32.
+        memory.write::<f32>(0x100, 4.0); // x
+        memory.write::<f32>(0x104, 2.0); // y
+        memory.write::<f32>(0x108, 0.0); // z
+        memory.write::<u32>(0x110, 0x11223344); // diffuse (psize at 0x10c)
+        memory.write::<f32>(0x118, 0.5); // u
+        memory.write::<f32>(0x11c, 0.25); // v
+        // Perspective-ish mvp: x_clip = x/4, y_clip = y/2, w_clip = 2.
+        let mut mvp = [0.0f32; 16];
+        mvp[0] = 0.25;
+        mvp[5] = 0.5;
+        mvp[10] = 1.0;
+        mvp[15] = 2.0;
+        let vp = (10.0, 20.0, 200.0, 100.0, 0.0, 1.0, true);
+        let v = transform_vertex(&memory, 0x100, 0x1e2, &mvp, &vp).unwrap();
+        // x_ndc = (4*0.25)/2 = 0.5 -> sx = 10 + 1.5*100 = 160
+        // y_ndc = (2*0.5)/2 = 0.5 -> sy = 20 + 0.5*50 = 45
+        assert_eq!((v.x, v.y), (160.0, 45.0));
+        assert_eq!(v.w, 0.5);
+        assert_eq!(v.diffuse, 0x11223344);
+        assert_eq!((v.u_w, v.v_w), (0.25, 0.125));
+        // w <= 0 clips the vertex out entirely.
+        let mut back = mvp;
+        back[15] = -1.0;
+        assert!(transform_vertex(&memory, 0x100, 0x1e2, &back, &vp).is_none());
     }
 }
