@@ -2491,6 +2491,243 @@ fn project_clip(v: &ClipVertex, vp: &(f32, f32, f32, f32, f32, f32, bool)) -> Op
     })
 }
 
+/// A light parsed out of a stored `D3DLIGHT7` blob. Position and
+/// direction are transformed to view space once per draw; colors keep
+/// their three color channels (the fourth, unused by the lighting
+/// model, is dropped).
+struct LitLight {
+    kind: u32,
+    diffuse: [f32; 3],
+    specular: [f32; 3],
+    ambient: [f32; 3],
+    position: [f32; 3],
+    direction: [f32; 3],
+    range: f32,
+    falloff: f32,
+    attenuation: [f32; 3],
+    theta: f32,
+    phi: f32,
+}
+
+/// Lighting inputs resolved once per draw when `D3DRS_LIGHTING` is on
+/// and the vertex format carries normals: the material, the scene
+/// ambient color, every enabled light in view space, and the
+/// world*view matrix that moves vertices into the same space. D3D
+/// cannot light a vertex without a normal — MM2's lit normal-less
+/// draws carry baked vertex color that must pass through untouched.
+struct Lighting {
+    ambient: [f32; 4],
+    material: D3DMATERIAL7,
+    lights: Vec<LitLight>,
+    wv: [f32; 16],
+    local_viewer: bool,
+}
+
+fn unpack_argb(c: u32) -> [f32; 4] {
+    [
+        ((c >> 24) & 0xff) as f32 / 255.0,
+        ((c >> 16) & 0xff) as f32 / 255.0,
+        ((c >> 8) & 0xff) as f32 / 255.0,
+        (c & 0xff) as f32 / 255.0,
+    ]
+}
+
+fn pack_argb(c: [f32; 4]) -> u32 {
+    let mut out = 0u32;
+    for (i, v) in c.iter().enumerate() {
+        out |= ((v.clamp(0.0, 1.0) * 255.0) as u32) << ((3 - i) * 8);
+    }
+    out
+}
+
+fn xform_point(m: &[f32; 16], v: [f32; 3]) -> [f32; 3] {
+    [
+        v[0] * m[0] + v[1] * m[4] + v[2] * m[8] + m[12],
+        v[0] * m[1] + v[1] * m[5] + v[2] * m[9] + m[13],
+        v[0] * m[2] + v[1] * m[6] + v[2] * m[10] + m[14],
+    ]
+}
+
+fn xform_dir(m: &[f32; 16], v: [f32; 3]) -> [f32; 3] {
+    [
+        v[0] * m[0] + v[1] * m[4] + v[2] * m[8],
+        v[0] * m[1] + v[1] * m[5] + v[2] * m[9],
+        v[0] * m[2] + v[1] * m[6] + v[2] * m[10],
+    ]
+}
+
+fn parse_light(raw: &[u8; D3DLIGHT7_SIZE]) -> LitLight {
+    let f = |o: usize| f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let rgb = |o: usize| [f(o), f(o + 4), f(o + 8)];
+    LitLight {
+        kind: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+        diffuse: rgb(4),
+        specular: rgb(20),
+        ambient: rgb(36),
+        position: [f(52), f(56), f(60)],
+        direction: [f(64), f(68), f(72)],
+        range: f(76),
+        falloff: f(80),
+        attenuation: [f(84), f(88), f(92)],
+        theta: f(96),
+        phi: f(100),
+    }
+}
+
+/// Collect every enabled light, move its vectors into view space
+/// through the device's VIEW transform, and bundle the material plus
+/// the world*view matrix the per-vertex lighting pass works in.
+fn build_lighting(device: &Device, ambient_argb: u32, local_viewer: bool) -> Lighting {
+    let mut ident = [0.0f32; 16];
+    for i in 0..4 {
+        ident[i * 4 + i] = 1.0;
+    }
+    let view = device.transforms.get(&2).copied().unwrap_or(ident);
+    let world = device.transforms.get(&256).copied().unwrap_or(ident);
+    let lights = device
+        .lights_enabled
+        .iter()
+        .filter(|&(_, on)| *on)
+        .filter_map(|(&idx, _)| device.lights.get(&idx))
+        .map(|raw| {
+            let mut l = parse_light(raw);
+            l.position = xform_point(&view, l.position);
+            l.direction = xform_dir(&view, l.direction);
+            l
+        })
+        .collect();
+    Lighting {
+        ambient: unpack_argb(ambient_argb),
+        material: device.material.unwrap_or_default(),
+        lights,
+        wv: mat_mul(world, view),
+        local_viewer,
+    }
+}
+
+fn vec_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec_norm(v: [f32; 3]) -> [f32; 3] {
+    let len = vec_dot(v, v).sqrt();
+    if len <= 1e-12 {
+        return [0.0, 0.0, 0.0];
+    }
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// D3D7 fixed-function lighting in view space:
+/// `Dv = E + Am*As + Σ Att*Spot*(Al*Am + Dl*Dm*max(0,N·L))` and
+/// `Sv = Σ Att*Spot*Sl*Sm*max(0,N·H)^P`. Returns the (diffuse, specular)
+/// vertex colors packed ARGB.
+fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
+    let m = &l.material;
+    let view_dir = if l.local_viewer {
+        vec_norm([-p_view[0], -p_view[1], -p_view[2]])
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let mut d = [
+        m.emissive[0] + m.ambient[0] * l.ambient[1],
+        m.emissive[1] + m.ambient[1] * l.ambient[2],
+        m.emissive[2] + m.ambient[2] * l.ambient[3],
+    ];
+    let mut s = [0.0f32; 3];
+    for light in &l.lights {
+        // Direction toward the light and the attenuation/spot factors.
+        let (lv, mut att) = if light.kind == 3 {
+            // D3DLIGHT_DIRECTIONAL: the negated, normalized direction.
+            (
+                vec_norm([
+                    -light.direction[0],
+                    -light.direction[1],
+                    -light.direction[2],
+                ]),
+                1.0f32,
+            )
+        } else {
+            let to = [
+                light.position[0] - p_view[0],
+                light.position[1] - p_view[1],
+                light.position[2] - p_view[2],
+            ];
+            let dist = vec_dot(to, to).sqrt();
+            if light.range > 0.0 && dist > light.range {
+                continue;
+            }
+            let a = light.attenuation;
+            (
+                vec_norm(to),
+                1.0 / (a[0] + a[1] * dist + a[2] * dist * dist).max(1e-6),
+            )
+        };
+        // Spotlight cone: rho is the cosine between the light direction
+        // and the direction from the light to the vertex.
+        let mut spot = 1.0f32;
+        if light.kind == 2 {
+            let dir = vec_norm(light.direction);
+            let rho = -vec_dot(lv, dir);
+            let (ct, cp) = ((light.theta * 0.5).cos(), (light.phi * 0.5).cos());
+            if rho <= cp {
+                continue;
+            }
+            spot = if rho >= ct {
+                1.0
+            } else {
+                ((rho - cp) / (ct - cp).max(1e-6)).powf(light.falloff)
+            };
+        }
+        att *= spot;
+        let ndl = vec_dot(n_view, lv).max(0.0);
+        for (i, d_ch) in d.iter_mut().enumerate() {
+            *d_ch +=
+                att * (light.ambient[i] * m.ambient[i] + light.diffuse[i] * m.diffuse[i] * ndl);
+        }
+        let h = vec_norm([
+            lv[0] + view_dir[0],
+            lv[1] + view_dir[1],
+            lv[2] + view_dir[2],
+        ]);
+        let ndh = vec_dot(n_view, h).max(0.0).powf(m.power.max(0.0));
+        for (i, s_ch) in s.iter_mut().enumerate() {
+            *s_ch += att * light.specular[i] * m.specular[i] * ndh;
+        }
+    }
+    (
+        pack_argb([m.diffuse[3], d[0], d[1], d[2]]),
+        pack_argb([0.0, s[0], s[1], s[2]]),
+    )
+}
+
+/// Recompute a clip vertex's colors under the fixed-function lighting
+/// model. The vertex normal (at the FVF offset after position and the
+/// optional last-beta field) and position move to view space through
+/// `wv`; the result replaces the vertex's diffuse and specular colors.
+fn light_vertex(mem: &Memory, addr: u32, fvf: u32, l: &Lighting, cv: &mut ClipVertex) {
+    let noff = 12
+        + if fvf & 0x1000 != 0 || fvf & 0x8000 != 0 {
+            4
+        } else {
+            0
+        };
+    let n = [
+        mem.read::<f32>(addr + noff),
+        mem.read::<f32>(addr + noff + 4),
+        mem.read::<f32>(addr + noff + 8),
+    ];
+    let p = [
+        mem.read::<f32>(addr),
+        mem.read::<f32>(addr + 4),
+        mem.read::<f32>(addr + 8),
+    ];
+    let n_view = vec_norm(xform_dir(&l.wv, n));
+    let p_view = xform_point(&l.wv, p);
+    let (diffuse, specular) = lit_vertex(n_view, p_view, l);
+    cv.diffuse = diffuse;
+    cv.specular = specular;
+}
+
 fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
     let mut out = 0u32;
     for shift in [24u32, 16, 8, 0] {
@@ -2612,7 +2849,7 @@ const HANDLED_RENDER_STATES: &[u32] = &[
     // Legacy states that the modern SetTextureStageState filter/address path
     // has replaced; their default values match what the rasterizer already does.
     4,   // D3DRENDERSTATE_TEXTUREPERSPECTIVE
-    137, // D3DRENDERSTATE_TEXTUREMAG
+    137, // D3DRENDERSTATE_LIGHTING — read by the lit vertex path
     // Ambient feeds the D3D lighting pipeline, which never runs for the
     // pre-transformed, pre-lit D3DFVF_XYZRHW geometry this rasterizer draws.
     139, // D3DRENDERSTATE_AMBIENT
@@ -2660,6 +2897,7 @@ fn default_render_state(state: u32) -> u32 {
         D3DRENDERSTATE_ALPHAFUNC => 8,
         D3DRENDERSTATE_ALPHAREF => 0,
         D3DRENDERSTATE_SHADEMODE => 2, // D3DSHADE_GOURAUD
+        142 => 1,                      // D3DRENDERSTATE_LOCALVIEWER
         _ => 0,
     }
 }
@@ -3284,6 +3522,7 @@ fn rasterize(
         addr_v: u32,
         mvp: [f32; 16],
         vp: (f32, f32, f32, f32, f32, f32, bool),
+        lighting: Option<Lighting>,
     }
 
     let t = 'targets: {
@@ -3510,6 +3749,19 @@ fn rasterize(
                 mvp = mat_mul(mvp, *m);
             }
         }
+        // D3DRS_LIGHTING (137): the game toggles it per pass around the
+        // normal-carrying vehicle draws (FVF 0x112). Lighting only
+        // applies to vertices with normals; normal-less vertices keep
+        // their vertex colors under it.
+        let lighting = if render_state(137) != 0 && dwVertexTypeDesc & 0x010 != 0 {
+            Some(build_lighting(
+                device,
+                render_state(139),
+                render_state(142) != 0,
+            ))
+        } else {
+            None
+        };
         let flip_y = std::env::var("THESEUS_NO_YFLIP").is_err();
         let vp = device
             .viewport
@@ -3598,6 +3850,7 @@ fn rasterize(
             addr_v,
             mvp,
             vp,
+            lighting,
         };
     };
 
@@ -3771,12 +4024,12 @@ fn rasterize(
     if untransformed {
         let cbuf: Vec<ClipVertex> = (0..count)
             .map(|i| {
-                read_clip_vertex(
-                    &ctx.memory,
-                    lpvVertices + i * vsize,
-                    dwVertexTypeDesc,
-                    &t.mvp,
-                )
+                let addr = lpvVertices + i * vsize;
+                let mut cv = read_clip_vertex(&ctx.memory, addr, dwVertexTypeDesc, &t.mvp);
+                if let Some(lighting) = &t.lighting {
+                    light_vertex(&ctx.memory, addr, dwVertexTypeDesc, lighting, &mut cv);
+                }
+                cv
             })
             .collect();
         for tri in &triangles {

@@ -767,3 +767,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: remaining stubbed exports a debug census flags
   (ProcessVertices, state blocks, lighting APIs) — verify whether MM2
   calls any of them.
+- 2026-09-15 vehicle lighting — D3DRS_LIGHTING + FVF normal path:
+  What: the export census showed the game toggles LIGHTING (render
+  state 0x89) per pass around the normal-carrying vehicle batches
+  (FVF 0x112 VB + strided draws) while SetLight/LightEnable/
+  SetMaterial populated state the rasterizer never read, so vehicles
+  drew as flat unlit textures. The census also corrected a trace
+  misread: every SetRenderState MM2 writes is already handled (the
+  earlier "state 18" storm was hex 0x18=ALPHAREF and 0x89=LIGHTING).
+  New per-vertex lighting: parse D3DLIGHT7 into view-space lights
+  once per draw, move vertex position+normal through world*view, and
+  evaluate the D3D7 model (emissive + ambient*scene +
+  Σ att*spot*(ambient + diffuse*N·L), specular N·H^power) covering
+  directional/point/spot lights; it runs only when LIGHTING=1 and the
+  FVF has NORMAL, so normal-less lit draws keep their vertex colors.
+  LOCALVIEWER default added (true). Repro: SF roam on /tmp/mm2g ->
+  the SFPD cruiser and traffic taxi now shade correctly with specular
+  highlights; city/peds/minimap unchanged, no new warnings. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: audit remaining visual gaps under traffic
+  (light aim vs retail screenshots, damage/effect states) or a fresh
+  blocker.
