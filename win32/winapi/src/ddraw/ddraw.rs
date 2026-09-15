@@ -603,6 +603,18 @@ impl Surface {
                 }
             }
         }
+        // THESEUS_RIDE drags the player through a race so a scripted run can
+        // reach the post-race results screen, which requires a real player
+        // finish. Each flip it copies a racing opponent's trailing body
+        // position into the player's, so the player visits every checkpoint
+        // the opponent passed through, in order, a moment behind. The car
+        // list head is the global at 0x6B1F60 (node+0x14 = car, node+0x2C =
+        // next; the head node's car is the player). A car's body is at
+        // car+0xB8 and its position vec3 at body+0x90; the checkpoint
+        // proximity test accepts any car within 75 m.
+        if std::env::var("THESEUS_RIDE").is_ok() {
+            ride_leader(mem, flip_n);
+        }
         log::debug!(
             "flip[{flip_n}]: front={:#x} back={:#x} back.pixels={:#x} {}x{}",
             self.addr,
@@ -641,6 +653,233 @@ impl Surface {
         window.host.render(texture);
         DD::OK
     }
+}
+
+/// Backing state for `THESEUS_RIDE` (see `flip`). Positions are sampled once
+/// per flip; `paths`/`route` record where cars have been.
+#[derive(Default)]
+struct RideState {
+    /// The discovered opponent-object field that points at its car.
+    car_field: Option<u32>,
+    /// The common race start point (first observed pack position).
+    start: Option<[f32; 3]>,
+    /// Full per-car path history, used to splice a new leader's path in.
+    paths: std::collections::HashMap<u32, Vec<[f32; 3]>>,
+    /// Merged leading-edge route the player walks through.
+    route: Vec<[f32; 3]>,
+    /// Player's index into `route`; advances one point per flip.
+    pi: usize,
+    /// The car whose path currently extends `route`.
+    leader: Option<u32>,
+}
+
+/// Whether `v` could be a live guest pointer into emulated memory (not the
+/// null page, not a small constant, 4-aligned).
+fn plausible_ptr(v: u32) -> bool {
+    (0x1_0000..0x8000_0000).contains(&v) && v.is_multiple_of(4)
+}
+
+/// `car` looks like a vehicle object: car+0xB8 is a body pointer and
+/// body+0x90 holds a finite world-space position.
+fn car_pos(mem: &Memory, car: u32) -> Option<[f32; 3]> {
+    if !plausible_ptr(car) {
+        return None;
+    }
+    let body = mem.read::<u32>(car.wrapping_add(0xb8));
+    if !plausible_ptr(body) {
+        return None;
+    }
+    let pos = [
+        mem.read::<f32>(body + 0x90),
+        mem.read::<f32>(body + 0x94),
+        mem.read::<f32>(body + 0x98),
+    ];
+    // Finite, in world range, and not the degenerate origin — a zeroed body
+    // would otherwise pass the shape test.
+    let ok = pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0)
+        && pos.iter().any(|c| c.abs() > 1.0);
+    ok.then_some(pos)
+}
+
+/// Copies a racing opponent's trailing position into the player car. The
+/// write lands on the physics body's position at body+0x90; that is the same
+/// field the checkpoint proximity trigger and the renderer read.
+///
+/// The player is the head node of the car list at 0x6B1F60 (node+0x14 = car,
+/// node+0x2C = next) — the same pointer aiMap's player slot 0 at
+/// 0x6B1DF0+0xB0+0x14 holds. Opponents are the aiMap's contiguous array at
+/// [0x6B1DF0+0x68] (count u16 at +0x6C, stride 0x9794); each opponent object
+/// references its car at a field discovered once by scanning for a pointer to
+/// a car-shaped object (car+0xB8 = body, body+0x90 = world position).
+fn ride_leader(mem: &mut Memory, flip_n: u64) {
+    use std::sync::{LazyLock, Mutex};
+    static STATE: LazyLock<Mutex<RideState>> = LazyLock::new(Mutex::default);
+    let head = mem.read::<u32>(0x6b1f60);
+    if head == 0 {
+        return;
+    }
+    let player_car = mem.read::<u32>(head + 0x14);
+    let Some(player_pos) = car_pos(mem, player_car) else {
+        return;
+    };
+    let player_body = mem.read::<u32>(player_car + 0xb8);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let dump = flip_n.is_multiple_of(240);
+
+    let opp_base = mem.read::<u32>(0x6b1df0 + 0x68);
+    let opp_cnt = mem.read::<u16>(0x6b1df0 + 0x6c) as u32;
+    let opps: Vec<u32> = (0..opp_cnt.min(16))
+        .map(|i| opp_base.wrapping_add(i * 0x9794))
+        .filter(|&o| plausible_ptr(o))
+        .collect();
+    // Discover the opponent->car field once: pick the field that yields a
+    // distinct live car position on the most opponents.
+    if state.car_field.is_none() && !opps.is_empty() {
+        let mut best_f = None;
+        let mut best_score = 0usize;
+        for f in (0x10..0x9794).step_by(4) {
+            let cars: std::collections::HashSet<u32> = opps
+                .iter()
+                .map(|&o| mem.read::<u32>(o.wrapping_add(f)))
+                .filter(|&c| car_pos(mem, c).is_some())
+                .collect();
+            if cars.len() > best_score && cars.len() >= 2 {
+                best_score = cars.len();
+                best_f = Some(f);
+            }
+        }
+        state.car_field = best_f;
+        if dump {
+            log::warn!(
+                "RIDE[{flip_n}] scan opps={} car_field={best_f:?} score={best_score}",
+                opps.len()
+            );
+        }
+    }
+    // Sample every opponent's position and pick the one furthest from the
+    // start point (the pack leader). Only candidates that have moved at all
+    // are eligible, so parked cars never win over a mover.
+    let mut best: Option<(u32, f32)> = None;
+    for &opp in &opps {
+        let Some(field) = state.car_field else { break };
+        let car = mem.read::<u32>(opp.wrapping_add(field));
+        let Some(pos) = car_pos(mem, car) else {
+            continue;
+        };
+        if car == player_car {
+            continue;
+        }
+        let path = state.paths.entry(car).or_default();
+        if path.last().is_none_or(|l| dist2(*l, pos) > 4.0) {
+            path.push(pos);
+        }
+        let Some(start) = state.start else {
+            state.start = Some(pos);
+            continue;
+        };
+        let d2 = dist2(start, pos);
+        if d2 > 25.0 && best.is_none_or(|(_, s)| d2 > s) {
+            best = Some((car, d2));
+        }
+    }
+    // Extend the route with the leader's trajectory. On a leadership change
+    // splice the new leader's recorded path in at the point nearest the
+    // current route end, so the player still passes through every checkpoint
+    // stretch the new leader already covered.
+    if let Some((leader, _)) = best {
+        let lpath = &state.paths[&leader];
+        match state.leader {
+            None => {
+                state.route = lpath.clone();
+                state.leader = Some(leader);
+            }
+            Some(l) if l == leader => {
+                if let (Some(&p), Some(&last)) = (lpath.last(), state.route.last())
+                    && dist2(last, p) > 4.0
+                {
+                    state.route.push(p);
+                }
+            }
+            _ => {
+                let last = *state.route.last().unwrap_or(&player_pos);
+                let j = lpath
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        dist2(**a, last)
+                            .partial_cmp(&dist2(**b, last))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let tail: Vec<[f32; 3]> = lpath[j..].to_vec();
+                if dump {
+                    log::warn!(
+                        "RIDE[{flip_n}] splice leader={leader:#x} \
+                         route_len={} + {}",
+                        state.route.len(),
+                        tail.len()
+                    );
+                }
+                state.route.extend(tail);
+                state.leader = Some(leader);
+            }
+        }
+    }
+    // If the player has been moved far off the route (race restarted, back
+    // at the grid), the recorded route is stale — drop it and start over.
+    if let Some(&pos) = state.route.get(state.pi).or(state.route.last())
+        && dist2(pos, player_pos) > 250_000.0
+    {
+        log::warn!(
+            "RIDE[{flip_n}] reset route (player {:.0}m off path)",
+            dist2(pos, player_pos).sqrt()
+        );
+        state.route.clear();
+        state.paths.clear();
+        state.start = None;
+        state.leader = None;
+        state.pi = 0;
+        return;
+    }
+    // Walk the player forward along the route one point per flip; unlike a
+    // fixed trail-behind, this keeps the player moving through checkpoints
+    // even after the leader parks at the finish.
+    let Some(&pos) = state.route.get(state.pi) else {
+        if dump {
+            log::warn!(
+                "RIDE[{flip_n}] no-route opps={} opp_cnt={opp_cnt} \
+                 pi={} route={} player_car={player_car:#x} \
+                 player_pos=({:.1},{:.1},{:.1})",
+                opps.len(),
+                state.pi,
+                state.route.len(),
+                player_pos[0],
+                player_pos[1],
+                player_pos[2]
+            );
+        }
+        return;
+    };
+    state.pi += 1;
+    mem.write::<f32>(player_body + 0x90, pos[0]);
+    mem.write::<f32>(player_body + 0x94, pos[1]);
+    mem.write::<f32>(player_body + 0x98, pos[2]);
+    if dump {
+        log::warn!(
+            "RIDE[{flip_n}] player_car={player_car:#x} pi={} route={} \
+             pos=({:.0},{:.0},{:.0})",
+            state.pi,
+            state.route.len(),
+            pos[0],
+            pos[1],
+            pos[2]
+        );
+    }
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
 pub struct Palette {

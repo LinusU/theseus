@@ -1013,3 +1013,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   a reliable player finish (ride the leader across every checkpoint +
   the line); if it's blank-white the `rslo_bk`/`rshi_bk` jpg decode or
   the results-screen bg lookup is the defect.
+- 2026-09-15 results screen VERIFIED rendering correctly (real player
+  finish via `THESEUS_RIDE`): What: added an env-gated `THESEUS_RIDE`
+  probe in `ddraw.rs` `flip` that walks the player car through a merged
+  leading-edge route built from the aiMap opponent array
+  (`[0x6B1DF0+0x68]`, count u16 `+0x6C`, stride `0x9794`; the car field
+  is discovered once by scanning each opp for a car-shaped pointer and
+  landed on `+0x2CC`). A fixed trail-behind pinned the player at a parked
+  leader and skipped checkpoints; the route-walk replays every sampled
+  leader position and splices a new leader's path in on overtakes, so the
+  player hits each checkpoint in order and keeps moving after the leader
+  parks at the finish. Result: a clean SF checkpoint finish — CHECK
+  0->7/7, `YOU FINISHED 2ND`, PLACE 2/7 — and the post-race results
+  screen renders CORRECTLY and stably: dark styled `rshi_bk` backdrop,
+  standings (`1 OPPONENT 6` ... `2 DRIVERX`), RESULT_/RESTART/NEXTRACE/
+  RACEMENU/EXITW buttons all visible, no `nodeGetBitmap` miss for
+  `rshi_bk`/`rslo_bk`. The earlier "white box" does not reproduce — it
+  was an artifact of the prior flaky teleport finish, not a renderer
+  defect. Repro: `THESEUS_RIDE=1` + `0x28,0x0d` + checkpoint-SF clicks on
+  /tmp/mm2g -> `YOU FINISHED 2ND` -> EVENT RESULTS screen (frame dumps).
+  Change: `win32/winapi/src/ddraw/ddraw.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: results screen done. Open: a player-first WIN
+  (route-walk always trails the leader, so the player finishes ~2nd —
+  needs a faster step or a shortcut); pedestrian models still don't reach
+  D3D; replay UI trigger unlocated; physical key delivery needs AX trust.
