@@ -567,3 +567,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   geometry vs parked pre-drive camera) — compare HWTNL vs SW
   device at a controlled spawn, or step past the intro state with
   a late camera/interaction key; HUD/minimap still unseen in-race.
+- 2026-09-15 skipped-FVF draws now warn once per (prim, fvf): What: the
+  rasterize gate that drops unsupported vertex formats logged only at
+  debug, so a silently skipped FVF (a leading suspect for the absent
+  in-race HUD/minimap) was invisible in warn-level runs; each distinct
+  skipped (dptPrimitiveType, dwVertexTypeDesc) pair now logs one
+  `rasterize: skip ... (unsupported)` warn. Repro: headless run on
+  /tmp/mm2g -> any future skipped format surfaces at warn. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: in-race frame on the transform path (black foreground mass /
+  glow blob / HUD) once a scripted run reaches the race.

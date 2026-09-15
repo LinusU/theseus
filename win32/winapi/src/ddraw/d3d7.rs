@@ -2949,12 +2949,24 @@ fn rasterize(
     if !(2..=6).contains(&dptPrimitiveType)
         || (dwVertexTypeDesc != 0x1c4 && !fvf_transformable(dwVertexTypeDesc))
     {
-        log::debug!(
-            "rasterize: skip prim={} fvf={:#x} verts={}",
-            dptPrimitiveType,
-            dwVertexTypeDesc,
-            dwVertexCount
-        );
+        // A skipped vertex format is a real rendering gap, so surface each
+        // distinct (prim, fvf) combination once at warn instead of only at
+        // debug.
+        static SKIP_SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u32, u32)>>> =
+            std::sync::Mutex::new(None);
+        if SKIP_SEEN
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert((dptPrimitiveType, dwVertexTypeDesc))
+        {
+            log::warn!(
+                "rasterize: skip prim={} fvf={:#x} verts={} (unsupported)",
+                dptPrimitiveType,
+                dwVertexTypeDesc,
+                dwVertexCount
+            );
+        }
         return;
     }
 
