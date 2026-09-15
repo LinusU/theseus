@@ -894,3 +894,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`
   (prior run; doc-only). Next: replay UI trigger still unlocated; the
   scripted surface is otherwise closed.
+- 2026-09-15 real-display probe verifies activation/focus/mouse: What:
+  an Aqua session was available, so `out/mm2/probe-input.sh 50` ran the
+  windowed build on the real display — `frontmost=mm2` held for the
+  whole run, the window enumerated as `"Midtown Madness 2" @400,193
+  640x512` via CGWindowList, and the guest received the genuine
+  activation sequence (WM_ACTIVATEAPP -> WM_ACTIVATE -> WM_SETFOCUS,
+  plus the startup KILLFOCUS/re-activate dance) and real WM_MOUSEMOVE
+  events. CGEvent arrow/Enter posts from `probe-key.swift` produced no
+  WM_KEYDOWN — the posting process lacks Accessibility trust (macOS
+  silently drops untrusted CGEvent posts; verified behavior), so
+  physical key delivery remains unverifiable without AX trust or a
+  human at the keyboard. Window activation, focus edges, and mouse
+  delivery are now verified on real hardware; only key delivery stays
+  open (environmental). Repro: `out/mm2/probe-input.sh 50` +
+  `/tmp/probe-key 125 126 36 125` / `123 124` mid-run ->
+  `frontmost=mm2` x12, WM_ACTIVATE/ACTIVATEAPP/SETFOCUS + WM_MOUSEMOVE,
+  `NO KEY MESSAGES`. Change: `doc/mm2-progress.md`. Check: `check.sh:
+  OK (fmt 0 files, whitespace)` (prior run; doc-only). Next: physical
+  key delivery needs AX trust or a human; scripted surface otherwise
+  closed.
