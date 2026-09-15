@@ -5351,4 +5351,215 @@ mod tests {
         IDirect3DDevice7::GetTransform(&mut ctx, 0x5000, 256, 0x1400);
         assert_eq!(ctx.memory.read::<[f32; 16]>(0x1400), mat_mul(m2, k));
     }
+
+    fn draw_test_context() -> Context {
+        Context {
+            cpu: CPU::default(),
+            thread_handle: 0,
+            thread_id: 0,
+            memory: Memory::leak_new(0x20_000),
+            blocks: &[],
+            cache: BlockCache::default(),
+            recent: [Context::return_from_x86; 4],
+        }
+    }
+
+    const DRAW_D3D: u32 = 0x5000;
+    const DRAW_DEV: u32 = 0x6000;
+
+    fn draw_test_device() {
+        d3d_state().devices.borrow_mut().clear();
+        d3d_state()
+            .devices
+            .borrow_mut()
+            .insert(DRAW_DEV, Device::new(DRAW_DEV, DRAW_D3D, 0));
+        d3d_state().d3d7_objects.borrow_mut().insert(DRAW_D3D, 1);
+    }
+
+    #[test]
+    fn vb_draws_validate_the_vertex_buffer_handle() {
+        // The VB draws resolve lpd3dVertexBuffer through vertex_buffers;
+        // an unregistered handle is rejected before the rasterizer runs.
+        let mut ctx = draw_test_context();
+        draw_test_device();
+        d3d_state().vertex_buffers.borrow_mut().clear();
+        crate::kernel32::ensure_test_state();
+        {
+            let mut k32 = crate::kernel32::lock();
+            k32.process_heap = crate::heap::Heap::new(0x1000, 0x10000);
+        }
+        unsafe {
+            IDirect3DVertexBuffer7::VTABLE = 0x1234;
+        }
+        const DESC: u32 = 0x1000;
+        const PPV: u32 = 0x2000;
+        ctx.memory.write(
+            DESC,
+            D3DVERTEXBUFFERDESC {
+                dwSize: std::mem::size_of::<D3DVERTEXBUFFERDESC>() as u32,
+                dwCaps: 0,
+                dwFVF: 0x112,
+                dwNumVertices: 4,
+            },
+        );
+        assert_eq!(
+            IDirect3D7::CreateVertexBuffer(&mut ctx, 0, DESC, PPV, 0),
+            crate::ddraw::DD::OK
+        );
+        let vb = ctx.memory.read::<u32>(PPV);
+        assert_ne!(vb, 0);
+
+        // Unknown buffer handles are rejected on both VB entry points.
+        assert_eq!(
+            IDirect3DDevice7::DrawPrimitiveVB(&mut ctx, DRAW_DEV, 4, 0xdead, 0, 4, 0),
+            crate::ddraw::DD::ERR_INVALIDPARAMS
+        );
+        assert_eq!(
+            IDirect3DDevice7::DrawIndexedPrimitiveVB(
+                &mut ctx, DRAW_DEV, 4, 0xdead, 0, 4, 0x2800, 3, 0
+            ),
+            crate::ddraw::DD::ERR_INVALIDPARAMS
+        );
+
+        // Valid handles dispatch into the rasterizer (which bails on the
+        // absent render target) and report OK.
+        assert_eq!(
+            IDirect3DDevice7::DrawPrimitiveVB(&mut ctx, DRAW_DEV, 4, vb, 0, 4, 0),
+            crate::ddraw::DD::OK
+        );
+        for (i, v) in [0u16, 1, 2].iter().enumerate() {
+            ctx.memory.write::<u16>(0x2800 + i as u32 * 2, *v);
+        }
+        assert_eq!(
+            IDirect3DDevice7::DrawIndexedPrimitiveVB(&mut ctx, DRAW_DEV, 4, vb, 0, 4, 0x2800, 3, 0),
+            crate::ddraw::DD::OK
+        );
+    }
+
+    #[test]
+    fn strided_draws_validate_descriptor_and_stream_ranges() {
+        // The strided draws repack a _D3DDRAWPRIMITIVESTRIDEDDATA; the
+        // descriptor and every live stream must sit inside guest memory.
+        let mut ctx = draw_test_context();
+        draw_test_device();
+
+        // A null descriptor is rejected outright.
+        assert_eq!(
+            IDirect3DDevice7::DrawPrimitiveStrided(&mut ctx, DRAW_DEV, 4, 0x112, 0, 4, 0),
+            crate::ddraw::DD::ERR_INVALIDPARAMS
+        );
+        assert_eq!(
+            IDirect3DDevice7::DrawIndexedPrimitiveStrided(
+                &mut ctx, DRAW_DEV, 4, 0x112, 0, 4, 0x2800, 3, 0
+            ),
+            crate::ddraw::DD::ERR_INVALIDPARAMS
+        );
+
+        // FVF 0x112 = XYZ|NORMAL|TEX1: position at 0x3000 stride 12,
+        // normal at 0x3400 stride 12, texcoord0 at 0x3800 stride 8.
+        const ARR: u32 = 0x2800;
+        for (off, val) in [
+            (0u32, 0x3000u32),
+            (4, 12),
+            (8, 0x3400),
+            (12, 12),
+            (32, 0x3800),
+            (64, 8),
+        ] {
+            ctx.memory.write::<u32>(ARR + off, val);
+        }
+        assert_eq!(
+            IDirect3DDevice7::DrawPrimitiveStrided(&mut ctx, DRAW_DEV, 4, 0x112, ARR, 4, 0),
+            crate::ddraw::DD::OK
+        );
+        for (i, v) in [0u16, 1, 2].iter().enumerate() {
+            ctx.memory.write::<u16>(0x2900 + i as u32 * 2, *v);
+        }
+        assert_eq!(
+            IDirect3DDevice7::DrawIndexedPrimitiveStrided(
+                &mut ctx, DRAW_DEV, 4, 0x112, ARR, 4, 0x2900, 3, 0
+            ),
+            crate::ddraw::DD::OK
+        );
+
+        // A stream pointer outside emulated memory fails the span check.
+        ctx.memory.write::<u32>(ARR + 8, 0xdead_0000);
+        assert_eq!(
+            IDirect3DDevice7::DrawPrimitiveStrided(&mut ctx, DRAW_DEV, 4, 0x112, ARR, 4, 0),
+            crate::ddraw::DD::ERR_INVALIDPARAMS
+        );
+    }
+
+    #[test]
+    fn lit_vertex_accumulates_directional_diffuse_and_scene_ambient() {
+        // A directional light (kind 3) facing the vertex normal adds
+        // diffuse*material on top of emissive + ambient*scene; a normal
+        // facing away only keeps the ambient/emissive floor.
+        let mut raw = [0u8; D3DLIGHT7_SIZE];
+        let put = |o: usize, v: f32, raw: &mut [u8; D3DLIGHT7_SIZE]| {
+            raw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        raw[0..4].copy_from_slice(&3u32.to_le_bytes()); // D3DLIGHT_DIRECTIONAL
+        put(4, 1.0, &mut raw); // diffuse r
+        put(8, 0.5, &mut raw); // diffuse g
+        put(12, 0.25, &mut raw); // diffuse b
+        put(72, -1.0, &mut raw); // direction (0,0,-1): light travels -z
+        let lit = Lighting {
+            ambient: [1.0, 0.1, 0.1, 0.1],
+            material: D3DMATERIAL7 {
+                diffuse: [1.0, 1.0, 1.0, 1.0],
+                ambient: [1.0, 1.0, 1.0, 1.0],
+                specular: [0.0; 4],
+                emissive: [0.0; 4],
+                power: 0.0,
+            },
+            lights: vec![parse_light(&raw)],
+            wv: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            local_viewer: true,
+        };
+
+        // Normal toward the light: diffuse saturates red, keeps 0.5/0.25
+        // ratios on green/blue above the 0.1 ambient floor.
+        let (d, _s) = lit_vertex([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], &lit);
+        assert_eq!((d >> 16) & 0xff, 255);
+        assert!(((d >> 8) & 0xff) > 140 && ((d >> 8) & 0xff) < 170);
+        assert!((d & 0xff) > 75 && (d & 0xff) < 100);
+        assert_eq!((d >> 24) & 0xff, 255); // material alpha
+
+        // Normal facing away: only the ambient floor survives.
+        let (d2, _s2) = lit_vertex([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], &lit);
+        assert_eq!((d2 >> 16) & 0xff, 25);
+        assert_eq!((d2 >> 8) & 0xff, 25);
+        assert_eq!(d2 & 0xff, 25);
+    }
+
+    #[test]
+    fn build_lighting_collects_only_enabled_lights_in_view_space() {
+        let mut device = Device::new(0x1, 0x2, 0);
+        // View matrix translates +100 on x so world positions move to
+        // view space; directions pass through the rotation only.
+        let mut view = [0.0f32; 16];
+        for i in 0..4 {
+            view[i * 4 + i] = 1.0;
+        }
+        view[12] = 100.0;
+        device.transforms.insert(2, view);
+
+        let mut raw = [0u8; D3DLIGHT7_SIZE];
+        let put = |o: usize, v: f32, raw: &mut [u8; D3DLIGHT7_SIZE]| {
+            raw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        raw[0..4].copy_from_slice(&1u32.to_le_bytes()); // D3DLIGHT_POINT
+        put(52, 5.0, &mut raw); // position x
+        device.lights.insert(0, raw);
+        device.lights_enabled.insert(0, true);
+        device.lights_enabled.insert(1, false); // disabled: skipped
+        device.lights_enabled.insert(2, true); // enabled but unset: skipped
+
+        let lighting = build_lighting(&device, 0, false);
+        assert_eq!(lighting.lights.len(), 1);
+        assert_eq!(lighting.lights[0].position[0], 105.0);
+    }
 }

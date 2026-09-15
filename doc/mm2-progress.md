@@ -789,3 +789,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: audit remaining visual gaps under traffic
   (light aim vs retail screenshots, damage/effect states) or a fresh
   blocker.
+- 2026-09-15 test coverage for VB/strided draws + lighting: What:
+  four focused tests for the new paths — `vb_draws_validate_the_-
+  vertex_buffer_handle` (unregistered VB -> INVALIDPARAMS on both VB
+  entry points, valid -> OK), `strided_draws_validate_descriptor_-
+  and_stream_ranges` (null descriptor -> INVALIDPARAMS, valid
+  descriptor+streams -> OK, out-of-range stream -> INVALIDPARAMS),
+  `lit_vertex_accumulates_directional_diffuse_and_scene_ambient`
+  (directional light adds diffuse*material over the ambient floor;
+  back-facing normal keeps only ambient), and `build_lighting_-
+  collects_only_enabled_lights_in_view_space` (enabled-only light
+  collection + view-matrix transform of positions). Also verified
+  London roam loads and renders correctly (`Loading level 'london'`,
+  cab + Underground + phone box + traffic + minimap); the transient
+  flat polygons in heavy traffic are close-up plain-faced vehicle
+  surfaces, not a renderer defect (probe shows expected tex=0 flat
+  draws). Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` — 258 tests. Next:
+  further gameplay/render audits (race completion->results flow,
+  damage states, weather/time lighting variants) or fresh blockers.
