@@ -809,3 +809,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)` — 258 tests. Next:
   further gameplay/render audits (race completion->results flow,
   damage states, weather/time lighting variants) or fresh blockers.
+- 2026-09-15 lighting hot path — fixed light array + full census:
+  What: a full winapi census traced 180 unique exports through menu +
+  roam — every called API is implemented; the only `_stub` calls are
+  init-only DirectMusic setup already noted complete under sound. The
+  flat orange/grey truck beside the London spawn is authentic: probe
+  shows fvf=0x112 faces with tex=0 shadow/plain material parts plus a
+  textured pass sampling a uniform texel, and its lit vertex colors
+  (orange `0xffffb76c`, greys `0xff242426`/`0xffbdbcc2`) are the new
+  lighting's material output — not a defect. The nodeGetBitmap assets
+  are genuinely absent from the archives (other vehicles' `_DESC`
+  bitmaps exist; the cab's does not). A ~4.5min London run stayed
+  healthy under ~4.6k strided guest-heap allocs/frame with only the
+  game's own respawn resets. The one wart in the new lighting — a
+  `Vec<LitLight>` per draw — is now a fixed `[LitLight; MAX_LIGHTS]`
+  + count (MM2 enables <=3 lights), so the hot path allocates
+  nothing. Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: only
+  environmental items remain open (physical input needs a display +
+  AX trust; missing bitmaps are content) — pick up whatever a fresh
+  sweep finds.

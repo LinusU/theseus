@@ -2495,6 +2495,7 @@ fn project_clip(v: &ClipVertex, vp: &(f32, f32, f32, f32, f32, f32, bool)) -> Op
 /// direction are transformed to view space once per draw; colors keep
 /// their three color channels (the fourth, unused by the lighting
 /// model, is dropped).
+#[derive(Default, Clone, Copy)]
 struct LitLight {
     kind: u32,
     diffuse: [f32; 3],
@@ -2515,13 +2516,20 @@ struct LitLight {
 /// world*view matrix that moves vertices into the same space. D3D
 /// cannot light a vertex without a normal — MM2's lit normal-less
 /// draws carry baked vertex color that must pass through untouched.
+/// The light list is a fixed array — MM2 enables at most three — so a
+/// hot-path draw does not allocate per call.
 struct Lighting {
     ambient: [f32; 4],
     material: D3DMATERIAL7,
-    lights: Vec<LitLight>,
+    lights: [LitLight; MAX_LIGHTS],
+    nlights: usize,
     wv: [f32; 16],
     local_viewer: bool,
 }
+
+/// Enough room for the three lights MM2 uses (and a few more without
+/// ever falling back to an allocation).
+const MAX_LIGHTS: usize = 8;
 
 fn unpack_argb(c: u32) -> [f32; 4] {
     [
@@ -2584,22 +2592,26 @@ fn build_lighting(device: &Device, ambient_argb: u32, local_viewer: bool) -> Lig
     }
     let view = device.transforms.get(&2).copied().unwrap_or(ident);
     let world = device.transforms.get(&256).copied().unwrap_or(ident);
-    let lights = device
-        .lights_enabled
-        .iter()
-        .filter(|&(_, on)| *on)
-        .filter_map(|(&idx, _)| device.lights.get(&idx))
-        .map(|raw| {
-            let mut l = parse_light(raw);
-            l.position = xform_point(&view, l.position);
-            l.direction = xform_dir(&view, l.direction);
-            l
-        })
-        .collect();
+    let mut lights = [LitLight::default(); MAX_LIGHTS];
+    let mut nlights = 0;
+    for (idx, _) in device.lights_enabled.iter().filter(|&(_, on)| *on) {
+        if nlights >= MAX_LIGHTS {
+            break;
+        }
+        let Some(raw) = device.lights.get(idx) else {
+            continue;
+        };
+        let mut l = parse_light(raw);
+        l.position = xform_point(&view, l.position);
+        l.direction = xform_dir(&view, l.direction);
+        lights[nlights] = l;
+        nlights += 1;
+    }
     Lighting {
         ambient: unpack_argb(ambient_argb),
         material: device.material.unwrap_or_default(),
         lights,
+        nlights,
         wv: mat_mul(world, view),
         local_viewer,
     }
@@ -2634,7 +2646,7 @@ fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
         m.emissive[2] + m.ambient[2] * l.ambient[3],
     ];
     let mut s = [0.0f32; 3];
-    for light in &l.lights {
+    for light in &l.lights[..l.nlights] {
         // Direction toward the light and the attenuation/spot factors.
         let (lv, mut att) = if light.kind == 3 {
             // D3DLIGHT_DIRECTIONAL: the negated, normalized direction.
@@ -5504,6 +5516,8 @@ mod tests {
         put(8, 0.5, &mut raw); // diffuse g
         put(12, 0.25, &mut raw); // diffuse b
         put(72, -1.0, &mut raw); // direction (0,0,-1): light travels -z
+        let mut lights = [LitLight::default(); MAX_LIGHTS];
+        lights[0] = parse_light(&raw);
         let lit = Lighting {
             ambient: [1.0, 0.1, 0.1, 0.1],
             material: D3DMATERIAL7 {
@@ -5513,7 +5527,8 @@ mod tests {
                 emissive: [0.0; 4],
                 power: 0.0,
             },
-            lights: vec![parse_light(&raw)],
+            lights,
+            nlights: 1,
             wv: [
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
@@ -5559,7 +5574,7 @@ mod tests {
         device.lights_enabled.insert(2, true); // enabled but unset: skipped
 
         let lighting = build_lighting(&device, 0, false);
-        assert_eq!(lighting.lights.len(), 1);
+        assert_eq!(lighting.nlights, 1);
         assert_eq!(lighting.lights[0].position[0], 105.0);
     }
 }
