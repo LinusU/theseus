@@ -1102,3 +1102,30 @@ Suspects worth a look when the backlog is otherwise blocked:
   (no build impact). Next: only environmental/external items remain —
   AX-trust key delivery + a human-driven live capture, DirectPlay
   providers, missing retail assets.
+- 2026-09-16 replay UI is vestigial — no reachable trigger: What: the
+  replay subsystem is fully present and initialised (`mmReplayManager`
+  singleton at `0x626228`, record/save/load, `REPLAY18` files, the
+  `rpl_bk` "Replay Selection" and `redit_bk` "Replay Description"
+  dialogs, the `main_rpl` menu widget id `0x6c`, `RESULT_REPLAY.tga`),
+  but nothing reachable drives it. `main_rpl` is created on the main
+  menu with a normal layout rect yet never draws; keyboard nav (down
+  cycles only the right column cc->sp->mp->qck; Tab/arrows don't reach
+  the left column) and a click grid over the left/bottom area found no
+  replay control; no replay help-text string exists in the image. On
+  race end the results screen runs an action-event switch
+  (`[esi+1Ch]->GetEvent()` -> byte-table `0x42b2a4` -> 8 cases at
+  `0x42b284`); event id 16 -> case 5 = `SaveReplay("last")` writing
+  `%slast.rpl`, but a `SAVEREPLAY` probe on `0x407200` + a
+  `kernel32/file` trace over a full `THESEUS_RIDE=win` checkpoint win ->
+  results -> NEXT RACE show it never fires and no `.rpl` is written.
+  So the autosave is emitted only when a replay was recorded, which
+  never happens in the observed flow — the feature is dormant (code +
+  assets shipped, UI disconnected). Repro: `THESEUS_RIDE=win` race to
+  results + file trace -> no `.rpl`; menu frame + nav/click sweep -> no
+  replay button. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 0 files, whitespace)` (doc-only; temporary generated-code probes
+  reverted). Next: the only plausible gap left is whether
+  `mmReplayManager` records during a race — worth a one-shot probe if
+  the item is revisited; otherwise the remaining open items are
+  environmental/external (AX-trust key delivery, live human capture,
+  DirectPlay providers, retail assets).
