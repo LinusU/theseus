@@ -727,3 +727,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: audit whether other dynamic objects that were origin-rendered
   (traffic cars, animated props, effects) now render correctly; the
   state=1 slot may also fix latent vehicle/prop placement.
+- 2026-09-15 vehicles render — DrawIndexedPrimitiveVB implemented: What:
+  the dynamic-object audit found every animated mesh dropped on the
+  floor: the game submits models (the SELECT VEHICLE turntable car, the
+  player car, police/traffic cars, traffic-light props, the roam
+  minimap) via `DrawIndexedPrimitiveVB`, which was a log-only stub, so
+  the turntable was empty and in-race had no vehicles at all. Both VB
+  draws now feed `rasterize` (DX7 indices are relative to
+  dwStartVertex -> offset the vertex base); the strided variants stay
+  stubs (zero calls). Transform probe: MM2 uses SetTransform states
+  1/2/3/16 only, never MultiplyTransform/256-259, and state 1 now
+  aliases the canonical 256 world slot instead of composing a second
+  transform. Repro: headless to SELECT VEHICLE + SF roam on /tmp/mm2g
+  -> turntable renders the London Cab; in-race frame shows the cab in
+  chase cam, an SFPD cruiser, a traffic car, lit traffic lights with
+  flares, and the minimap; 21,417 VB calls/run, no new warnings.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: in-race sweep under traffic for residual
+  visual gaps (opponent vehicles in races, damage/effect states) or a
+  fresh blocker.

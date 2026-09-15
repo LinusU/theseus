@@ -464,6 +464,16 @@ fn write_matrix(memory: &mut Memory, addr: u32, m: [f32; 16]) {
     memory.write::<[f32; 16]>(addr, m);
 }
 
+/// The D3D6 `D3DTRANSFORMSTATE_WORLD` (1) and the D3D7
+/// `D3DTS_WORLDMATRIX(0)` (256) name the same world transform — a binary
+/// compiled against either header programs its world matrix under one of
+/// the two ids, and MM2 uses 1. Normalize to the canonical D3D7 slot so
+/// both encodings read and write one entry instead of composing as two
+/// independent transforms.
+fn transform_slot(dwState: u32) -> u32 {
+    if dwState == 1 { 256 } else { dwState }
+}
+
 fn mat_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for row in 0..4 {
@@ -1293,7 +1303,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        device.transforms.insert(dwState, matrix);
+        device.transforms.insert(transform_slot(dwState), matrix);
         DD::OK
     }
 
@@ -1310,7 +1320,7 @@ pub mod IDirect3DDevice7 {
         for i in 0..4 {
             matrix[i * 4 + i] = 1.0; // unset transforms read back as identity
         }
-        if let Some(m) = device.transforms.get(&dwState) {
+        if let Some(m) = device.transforms.get(&transform_slot(dwState)) {
             matrix = *m;
         }
         write_matrix(&mut ctx.memory, lpMatrix, matrix);
@@ -1344,10 +1354,12 @@ pub mod IDirect3DDevice7 {
         for i in 0..4 {
             cur[i * 4 + i] = 1.0;
         }
-        if let Some(m) = device.transforms.get(&dwState) {
+        if let Some(m) = device.transforms.get(&transform_slot(dwState)) {
             cur = *m;
         }
-        device.transforms.insert(dwState, mat_mul(cur, rhs));
+        device
+            .transforms
+            .insert(transform_slot(dwState), mat_mul(cur, rhs));
         DD::OK
     }
 
@@ -1657,19 +1669,21 @@ pub mod IDirect3DDevice7 {
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveVB(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dptPrimitiveType: u32,
         lpd3dVertexBuffer: u32,
         dwStartVertex: u32,
         dwNumVertices: u32,
         _dwFlags: u32,
     ) -> DD {
-        let (addr, fvf) = d3d_state()
+        let Some((addr, fvf)) = d3d_state()
             .vertex_buffers
             .borrow()
             .get(&lpd3dVertexBuffer)
             .map(|vb| (vb.data, vb.desc.dwFVF))
-            .unwrap_or((0, 0));
+        else {
+            return DD::ERR_INVALIDPARAMS;
+        };
         log::debug!(
             "DrawPrimitiveVB: prim={} vb={:#x} start={} fvf={:#x} vcount={} data={:#x}",
             dptPrimitiveType,
@@ -1679,33 +1693,32 @@ pub mod IDirect3DDevice7 {
             dwNumVertices,
             addr
         );
-        log_vertex_start(
-            ctx,
-            addr.saturating_add(dwStartVertex.saturating_mul(vertex_size(fvf))),
-            dwNumVertices,
-            fvf,
-        );
+        let vbase = addr.saturating_add(dwStartVertex.saturating_mul(vertex_size(fvf)));
+        log_vertex_start(ctx, vbase, dwNumVertices, fvf);
+        rasterize(ctx, this, dptPrimitiveType, fvf, vbase, dwNumVertices, 0, 0);
         DD::OK
     }
 
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveVB(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dptPrimitiveType: u32,
         lpd3dVertexBuffer: u32,
         dwStartVertex: u32,
         dwNumVertices: u32,
-        _lpwIndices: u32,
+        lpwIndices: u32,
         dwIndexCount: u32,
         _dwFlags: u32,
     ) -> DD {
-        let (addr, fvf) = d3d_state()
+        let Some((addr, fvf)) = d3d_state()
             .vertex_buffers
             .borrow()
             .get(&lpd3dVertexBuffer)
             .map(|vb| (vb.data, vb.desc.dwFVF))
-            .unwrap_or((0, 0));
+        else {
+            return DD::ERR_INVALIDPARAMS;
+        };
         log::debug!(
             "DrawIndexedPrimitiveVB: prim={} vb={:#x} start={} fvf={:#x} vcount={} icount={} data={:#x}",
             dptPrimitiveType,
@@ -1716,11 +1729,20 @@ pub mod IDirect3DDevice7 {
             dwIndexCount,
             addr
         );
-        log_vertex_start(
+        // DX7 index values are relative to dwStartVertex, so sliding the
+        // vertex pointer by the start offset makes them index the right
+        // vertices through the shared rasterize path.
+        let vbase = addr.saturating_add(dwStartVertex.saturating_mul(vertex_size(fvf)));
+        log_vertex_start(ctx, vbase, dwNumVertices, fvf);
+        rasterize(
             ctx,
-            addr.saturating_add(dwStartVertex.saturating_mul(vertex_size(fvf))),
-            dwNumVertices,
+            this,
+            dptPrimitiveType,
             fvf,
+            vbase,
+            dwNumVertices,
+            lpwIndices,
+            dwIndexCount,
         );
         DD::OK
     }
@@ -3343,17 +3365,16 @@ fn rasterize(
         // D3DTSS_ADDRESSU/V = 13/14, D3DTADDRESS_WRAP(1) by default.
         let addr_u = tss(13);
         let addr_v = tss(14);
-        // The world transform arrives under either the D3D7
-        // D3DTS_WORLDMATRIX(0) = 256 or the earlier D3D6-era
-        // D3DTRANSFORMSTATE_WORLD = 1 — MM2 programs the latter per
-        // object, so both feed the same world slot. VIEW = 2 and
-        // PROJECTION = 3 complete clip = v * (W * V * P); missing
+        // The world transform lives in the canonical D3DTS_WORLDMATRIX(0)
+        // slot — transform_slot() aliases the D3D6-era state 1 MM2 uses
+        // onto 256 at the SetTransform/GetTransform boundary. VIEW = 2
+        // and PROJECTION = 3 complete clip = v * (W * V * P); missing
         // states stay identity.
         let mut mvp = [0.0f32; 16];
         for i in 0..4 {
             mvp[i * 4 + i] = 1.0;
         }
-        for state in [1u32, 256, 2, 3] {
+        for state in [256u32, 2, 3] {
             if let Some(m) = device.transforms.get(&state) {
                 mvp = mat_mul(mvp, *m);
             }
@@ -4887,5 +4908,63 @@ mod tests {
         assert!(b.cz.abs() < 1e-6);
         // Both endpoints out: nothing.
         assert!(clip_seg_near(&mk(0.0, -1.0, 2.0), &mk(1.0, -1.0, 2.0)).is_none());
+    }
+
+    #[test]
+    fn world_transform_slot_aliases_d3d6_and_d3d7_ids() {
+        // D3D6 D3DTRANSFORMSTATE_WORLD(1) and D3D7 D3DTS_WORLDMATRIX(0)
+        // (256) are one slot: the last write wins regardless of which id
+        // names it, and either id reads the shared entry back.
+        let mut ctx = Context {
+            cpu: CPU::default(),
+            thread_handle: 0,
+            thread_id: 0,
+            memory: Memory::leak_new(0x20_000),
+            blocks: &[],
+            cache: BlockCache::default(),
+            recent: [Context::return_from_x86; 4],
+        };
+        d3d_state().devices.borrow_mut().clear();
+        d3d_state()
+            .devices
+            .borrow_mut()
+            .insert(0x5000, Device::new(0x5000, 0x100, 0x200));
+
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0;
+        m[5] = 1.0;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        m[12] = 7.0;
+        ctx.memory.write(0x1000u32, m);
+        IDirect3DDevice7::SetTransform(&mut ctx, 0x5000, 1, 0x1000);
+        IDirect3DDevice7::GetTransform(&mut ctx, 0x5000, 256, 0x1400);
+        assert_eq!(ctx.memory.read::<[f32; 16]>(0x1400), m);
+        {
+            let devices = d3d_state().devices.borrow();
+            let dev = &devices[&0x5000];
+            assert_eq!(dev.transforms.len(), 1);
+            assert!(dev.transforms.contains_key(&256));
+        }
+
+        // Overwrite through the other id and read it back through 1.
+        let mut m2 = m;
+        m2[12] = -3.0;
+        ctx.memory.write(0x1800u32, m2);
+        IDirect3DDevice7::SetTransform(&mut ctx, 0x5000, 256, 0x1800);
+        IDirect3DDevice7::GetTransform(&mut ctx, 0x5000, 1, 0x1400);
+        assert_eq!(ctx.memory.read::<[f32; 16]>(0x1400), m2);
+        assert_eq!(d3d_state().devices.borrow()[&0x5000].transforms.len(), 1);
+
+        // MultiplyTransform through the alias multiplies the same entry.
+        let mut k = [0.0f32; 16];
+        k[0] = 2.0;
+        k[5] = 2.0;
+        k[10] = 2.0;
+        k[15] = 1.0;
+        ctx.memory.write(0x1c00u32, k);
+        IDirect3DDevice7::MultiplyTransform(&mut ctx, 0x5000, 1, 0x1c00);
+        IDirect3DDevice7::GetTransform(&mut ctx, 0x5000, 256, 0x1400);
+        assert_eq!(ctx.memory.read::<[f32; 16]>(0x1400), mat_mul(m2, k));
     }
 }
