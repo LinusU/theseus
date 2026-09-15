@@ -1002,14 +1002,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   is likely `rslo_bk.jpg`/`rshi_bk.jpg` (rs=results lo/hi-res) in
   `mm2tex.ar`; if it fails to load the surface stays blank -> white.
   No white colorfill exists (only 0x0 fills), so the white is a
-  surface/3D element, not a fill. NOTE: results-screen repro is FLAKY
-  — the checkpoint race sometimes `Reset!!!`s instead of reaching
-  GAME OVER -> results (teleport-riding an opponent is hit-or-miss,
-  and `Opponent #N has fallen through the geometry` appears — possibly
-  the probe shoving a car into an opponent, possibly a real physics
-  gap). Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
-  files, whitespace)`. Next: capture the results bg surface
-  (`0x170efa8`) — needs a reliable GAME OVER; if it's blank-white the
-  `rslo_bk`/`rshi_bk` jpg decode or the results-screen bg lookup is the
-  defect; also worth checking whether opponent "fall through geometry"
-  is a real physics/collision gap blocking clean finishes.
+  surface/3D element, not a fill. NOTE: results-screen repro needs a
+  PLAYER finish — a clean (no-probe) race with the player parked at
+  CHECK 0/7 just `Reset!!!`s, never reaching results, and shows ZERO
+  "fallen through geometry" events, so those were probe-induced, not a
+  real defect. The earlier white-box captures came from the riding
+  teleport landing the player across the finish (LINUS placed 5th).
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: capture the results bg surface (`0x170efa8`) via
+  a reliable player finish (ride the leader across every checkpoint +
+  the line); if it's blank-white the `rslo_bk`/`rshi_bk` jpg decode or
+  the results-screen bg lookup is the defect.
