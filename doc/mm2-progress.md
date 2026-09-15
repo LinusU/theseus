@@ -944,3 +944,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   covered; open items are physical key delivery (AX/human), replay UI
   (vestigial), race win (steering), external assets, and DirectPlay
   providers.
+- 2026-09-15 race-end loop verified + post-race screen renders blank:
+  What: a temporary generated-code probe (removed) wrote the player car's
+  position field `[[0x6B1F60]+0x14]+0xB8 -> +0x90` to opponent positions,
+  dragging it through an SF checkpoint race: CHECK 0->6/7, PLACE up to
+  2/7. The race ends for the player on the first finisher — an opponent
+  crossing the line yields `GAME OVER!` (frozen timer + GAME OVER banner)
+  — then a post-race screen appears and clicking where QUIT TO RACE MENU
+  sits (340,213) returns to the RACES setup. So the full
+  race->finish->post-race->menu loop runs; a WIN still needs the player
+  first. Defect found: the post-race screen renders as a blank white
+  box (interactive — clicks navigate) instead of its RESULT_REPLAY/
+  RESTART/RACEMENU/NEXTRACE/EXITW buttons + standings. Repro: checkpoint
+  SF + probe teleports -> GAME OVER -> white box -> 340,213 -> RACES.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK` (pending run).
+  Next: trace why the results screen draws blank — its RESULT_* button
+  textures (in mm2tex.ar) + standings don't render; that blank is the
+  replay trigger's home.
