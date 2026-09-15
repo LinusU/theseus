@@ -957,7 +957,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   box (interactive — clicks navigate) instead of its RESULT_REPLAY/
   RESTART/RACEMENU/NEXTRACE/EXITW buttons + standings. Repro: checkpoint
   SF + probe teleports -> GAME OVER -> white box -> 340,213 -> RACES.
-  Change: `doc/mm2-progress.md`. Check: `check.sh: OK` (pending run).
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)` (prior run; doc-only).
   Next: trace why the results screen draws blank — its RESULT_* button
   textures (in mm2tex.ar) + standings don't render; that blank is the
   replay trigger's home.
+- 2026-09-15 post-race UI action dispatch crashes `jmp to null ptr`:
+  What: injecting Enter (0x0d) onto the post-race/restart screens during
+  a checkpoint-race GAME OVER flow crashed the runtime — `jmp to null
+  ptr` — after a `null page read/write at 0xd0` warning. Crash chain
+  `0x50e126 -> x5a0590 -> x5a2760 -> x5a0650` then an indirect call to a
+  null target: `x5a0650`/`x5a0010`/`x5a27b0` all read `[node+0xC]` and
+  pass it as `this` to a `+0xC8`-field method; on the crashing node
+  `esi=0x012f6630` had `[esi+0xC]`=8 (garbage, not a pointer), so
+  `[8+0xC8]` -> 0xD0 read then a null vtable call. Either a UI node
+  child/handler is left unpopulated on this screen or a non-node got
+  dispatched. Repro: checkpoint SF + GAME OVER + `0x0d` presses ->
+  `jmp to null ptr` (frames `00436142 004356da 004a0db5` below the
+  dispatch). Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)`. Next: pin which screen/action dispatches to the
+  null handler — likely a results-screen button (REPLAY/NEXTRACE) whose
+  action target isn't wired, or a teardown race; then guard or
+  implement the handler.
