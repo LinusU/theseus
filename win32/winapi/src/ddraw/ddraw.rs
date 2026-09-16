@@ -620,6 +620,39 @@ impl Surface {
         if let Ok(mode) = std::env::var("THESEUS_RIDE") {
             ride_leader(mem, flip_n, &mode);
         }
+        // THESEUS_RPL_PROBE dumps the MM2 replay manager's guest state (the
+        // `mmReplayManager` singleton at 0x626228): its mode flags (+0x18
+        // playing, +0x19 init-request, +0x1A start-request, +0x1B stream
+        // one-shot, +0x1C..+0x1E widget toggles, +0x28 stream mode), the
+        // playback cursor at +0x20, the sample-count field +0x40, the child
+        // list at +0x08, and the global tagged stream at 0x6A2CFC/0x6A2D00.
+        // Recording or playback would show up as a moving cursor/count or an
+        // open stream; all-zero means the manager sits dormant.
+        if std::env::var("THESEUS_RPL_PROBE").is_ok() && flip_n.is_multiple_of(120) {
+            let mgr = mem.read::<u32>(0x626228);
+            if mgr == 0 {
+                log::warn!("RPL[{flip_n}] mgr=null");
+            } else {
+                let b = |o: u32| mem.read::<u8>(mgr + o);
+                log::warn!(
+                    "RPL[{flip_n}] mgr={mgr:#x} f18={} f19={} f1a={} f1b={} f1c={} f1d={} f1e={} \
+                     f28={} cur={:#x} cnt={} strm={:#x}/{} kids={:#x}",
+                    b(0x18),
+                    b(0x19),
+                    b(0x1a),
+                    b(0x1b),
+                    b(0x1c),
+                    b(0x1d),
+                    b(0x1e),
+                    b(0x28),
+                    mem.read::<u32>(mgr + 0x20),
+                    mem.read::<u16>(mgr + 0x40),
+                    mem.read::<u32>(0x6a2cfc),
+                    mem.read::<u8>(0x6a2d00),
+                    mem.read::<u32>(mgr + 0x8),
+                );
+            }
+        }
         log::debug!(
             "flip[{flip_n}]: front={:#x} back={:#x} back.pixels={:#x} {}x{}",
             self.addr,

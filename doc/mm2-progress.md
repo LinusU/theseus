@@ -1257,3 +1257,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   `tc/src/gather/mod.rs`, `doc/mm2-progress.md`. Check: `check.sh: OK
   (fmt 1 files, clippy+test tc, translate, build mm2, whitespace)`. Next:
   none — both fixes verified on the canonical pipeline.
+- 2026-09-16 replay RECORDS every race — earlier "never happens" was
+  wrong: What: `THESEUS_RPL_PROBE` (new env-gated flip dump) reads the
+  `mmReplayManager` singleton `0x626228`. Menus: `f1b=1 strm=0 kids=0
+  cur=0` — its Update is not on the menu traversal. In-race (blitz and
+  checkpoint): `f1b` fires once, the tagged stream `0x6A2CFC` opens in
+  write mode on the hardcoded dev path `c:\debug.log`, `kids` registers
+  one recorder child, and the frame cursor `+0x20` advances ~1/flip —
+  the record path `x406c79` stores `{f32 time, f32, u8 steer/throttle/
+  brake/?}` per frame into the `0x5DFD28` ring (cap 0x464F) while
+  `x4c7c60` writes `seed`/`pmtx` (48-byte camera matrix) chunks. Result:
+  a fresh `debug.log` (~147 KB tagged stream) appears under cwd each
+  race — the recorder is live; only the UI trigger (results-screen
+  REPLAY event 0x10 -> `SaveReplay("%slast.rpl")` + playback flag
+  `+0x1A`, or the screen-4 event 0xA timestamped autosave) stays
+  unreachable from the menu surface. Repro: `RUST_LOG=warn
+  THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1 THESEUS_RIDE=win
+  THESEUS_INJECT_VKEY="0x28@15000,0x0d@17500"
+  THESEUS_INJECT_CLICK="62,133@25000;490,220@33000;480,240@35000;
+  535,447@43000;530,440@45000"` on /tmp/mm2g -> advancing `cur` +
+  written `debug.log`. Change: `win32/winapi/src/ddraw/ddraw.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: land a results-screen
+  REPLAY click (event 0x10) or the screen-4 0xA autosave to verify a
+  `.rpl` write + playback; the RIDE=win race is route-timing sensitive
+  (two runs stalled `no-route` before results).
