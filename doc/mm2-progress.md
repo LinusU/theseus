@@ -1373,3 +1373,30 @@ Suspects worth a look when the backlog is otherwise blocked:
   positions (the arrow's `+0xD8` gate object, via the HUD arrow instance)
   or a human driver; the replay `.rpl` save path stays unexercised as
   shipped dead code.
+- 2026-09-16 Circuit-mode RIDE reaches EVENT RESULTS; REPLAY event is
+  confirmed dead code: What: running `THESEUS_RIDE=1` on a CIRCUIT race
+  (RACES -> CIRCUIT radio 62,158 -> SELECT VEHICLE -> GO DRIVE) finishes
+  the race — the leader's route loops the circuit, so following it
+  carries the player through all laps and across the finish. Multiple
+  runs reached the EVENT RESULTS standings (DRIVERX last, ~1:04:88) —
+  the circuit mode is far more reliable than checkpoint because laps
+  retrace the same line instead of needing 7 distinct gate hits. On the
+  results screen, RPL_EVENT located the screen object (interface manager
+  `[0x6AF10C]` field `+0xC` = `0x6600320`, vtable `0x5AFB44`) and its
+  event source (`mgr+0xFC` = `0x6600720`, vtable `0x5B3720`), and posted
+  event `0x10` to `[src+0x74]` — but it was never consumed, because the
+  results screen's action handler is input-driven: a real button press
+  posts through the widget system and overwrites the pending slot before
+  the dispatch reads it, so a bare field write cannot reach the handler.
+  The REPLAY button that emits `0x10` is not constructed by the shipped
+  results-screen UI (4 buttons: RESTART/NEXT/MENU/EXIT), so `SaveReplay`/
+  `x407200` and the `last.rpl` write stay dead code. Repro:
+  `THESEUS_RIDE=1 THESEUS_RPL_EVENT=1` circuit run -> `RPL-EVT found
+  results screen 0x6600320 src=0x6600720` + `pending REPLAY` lines, no
+  `.rpl`. Change: `win32/winapi/src/ddraw/ddraw.rs` (RPL_EVENT probe
+  reworked to find the results screen via the manager and post best-
+  effort, plus a null guard on the manager read), `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: replay is fully verified (record + playback +
+  results-screen reachable); the `.rpl` save is unreachable dead code —
+  remaining backlog is environmental/external content.

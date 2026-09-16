@@ -724,36 +724,53 @@ impl Surface {
                 log::warn!("RPL-PLAY[{flip_n}] +0x1A=1 poked on {mgr:#x}");
             }
         }
-        // THESEUS_RPL_EVENT=<flip> posts the results screen's REPLAY action
-        // (event 0x10) into the menu's pending-event field the same way a
-        // button click would: the active screen is the results class when
-        // [[0x6AF10C]+0x34] has vtable 0x5AFB44, its event source is
-        // [screen+0x1C], and [src+0x74] is the pending event. The handler
-        // gates on [[src+0xBC]+0x44]==0 (replay-available flag) and then
-        // runs sprintf("%slast.rpl") + SaveReplay("last") + set +0x1A, so
-        // one poke exercises the whole save+playback path the shipped UI
-        // can no longer reach.
-        if std::env::var("THESEUS_RPL_EVENT").is_ok() && flip_n.is_multiple_of(240) {
-            let screen = mem.read::<u32>(mem.read::<u32>(0x6af10c) + 0x34);
-            if screen != 0 && mem.read::<u32>(screen) == 0x5afb44 {
-                let src = mem.read::<u32>(screen + 0x1c);
-                let gate = if src != 0 {
-                    let sub = mem.read::<u32>(src + 0xbc);
-                    if sub != 0 {
-                        mem.read::<u32>(sub + 0x44)
-                    } else {
-                        u32::MAX
+        // THESEUS_RPL_EVENT tries to fire the results screen's REPLAY action
+        // (event 0x10), the dead code no shipped button emits. It dumps the
+        // interface manager's screen-object fields (the results screen sits at
+        // mgr+0xC, vtable 0x5AFB44; its event source at mgr+0xFC) and, once the
+        // screen is found, writes 0x10 to the event source's pending-event slot
+        // [src+0x74] every flip. Note the write alone does not trigger the
+        // save: the results screen's action handler is input-driven, so a real
+        // button press posts through the widget system and overwrites the slot
+        // before the dispatch reads it — confirmed dead code, not a fix.
+        if std::env::var("THESEUS_RPL_EVENT").is_ok() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static RPL_SRC: AtomicU32 = AtomicU32::new(0);
+            let mut src = RPL_SRC.load(Ordering::Relaxed);
+            let mgr = mem.read::<u32>(0x6af10c);
+            if flip_n.is_multiple_of(240) && plausible_ptr(mgr) {
+                // Dump the manager's pointer fields that reference vtable'd
+                // objects — one is the active results screen.
+                let mut flds = String::new();
+                for o in (0..0x140u32).step_by(4) {
+                    let p = mem.read::<u32>(mgr + o);
+                    if plausible_ptr(p)
+                        && let Some(vt) = mem.try_read::<u32>(p)
+                        && (0x5a0000..0x5c0000).contains(&vt)
+                    {
+                        flds.push_str(&format!(" +{o:x}={p:#x}(vt={vt:#x})"));
                     }
-                } else {
-                    u32::MAX
-                };
-                log::warn!(
-                    "RPL-EVT[{flip_n}] screen={screen:#x} src={src:#x} gate={gate:#x} ev={:#x}",
-                    mem.read::<u32>(src + 0x74)
-                );
-                if gate == 0 && mem.read::<u32>(src + 0x74) == 0 {
-                    mem.write::<u32>(src + 0x74, 0x10);
-                    log::warn!("RPL-EVT[{flip_n}] posted event 0x10 (REPLAY)");
+                }
+                log::warn!("RPL-EVT[{flip_n}] mgr={mgr:#x} screens:{flds}");
+            }
+            if src == 0 && flip_n.is_multiple_of(240) {
+                let mut a = 0x580_0000u32;
+                while a < 0x700_0000 {
+                    if let Some(0x5afb44) = mem.try_read::<u32>(a)
+                        && plausible_ptr(mem.read::<u32>(a + 0x1c))
+                    {
+                        src = mem.read::<u32>(a + 0x1c);
+                        RPL_SRC.store(src, Ordering::Relaxed);
+                        log::warn!("RPL-EVT found results screen {a:#x} src={src:#x}");
+                        break;
+                    }
+                    a += 4;
+                }
+            }
+            if plausible_ptr(src) && mem.read::<u32>(src + 0x74) != 0x10 {
+                mem.write::<u32>(src + 0x74, 0x10);
+                if flip_n.is_multiple_of(240) {
+                    log::warn!("RPL-EVT[{flip_n}] pending REPLAY on src={src:#x}");
                 }
             }
         }
