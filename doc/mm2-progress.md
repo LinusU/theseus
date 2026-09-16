@@ -1541,3 +1541,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   members. Change: `doc/mm2.md`, `doc/mm2-progress.md`. Check:
   `check.sh: OK (fmt 0 files, whitespace)`. Next: in-race SFX wav;
   soak sweep for warnings on less-traveled paths.
+- 2026-09-17 in-race audio verified via THESEUS_DSOUND_WAV: What: a
+  London roam with a 40 s throttle hold produced a 1.3 GB mixer WAV;
+  the menu stretch is mostly silence with sparse UI-sound bursts (~4%
+  nonzero), and from the race load onward the output is dense and
+  continuous (99% nonzero) with structured waveforms — sign-change
+  rates corresponding to ~1.5-8 kHz content, 0% sustained clipping in
+  spot windows (peak amplitudes ~17k-32k). So the in-race soundscape
+  (engine/ambient layers on top of the already-verified music and UI
+  clicks) plays end to end. Note: headless the mixer free-runs faster
+  than real time (~7 MB WAV per wall-second), so the stream captures
+  every mixed buffer without an output device. Repro: `THESEUS_DSOUND_
+  WAV=/tmp/mm2sfx/mix.wav` + roam clicks + `0x26@80000+40000` on
+  /tmp/mm2g -> `GAMETYPE: roam`, dense nonzero audio in-race. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: soak sweep for warnings on less-traveled paths
+  (crash course, results, damage states).
