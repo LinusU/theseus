@@ -13,6 +13,12 @@ args=(
     --out out/mm2
     --scan-memory --scan-immediates --scan-prologues
     --extern 8000=safedisc_8000
+    # 0x5a11b0 reads its pick local [ebp-0xC] uninitialized; when the full
+    # secondary circle has no element keyed <= the demoted node it drains a
+    # stale stack pointer. externs::sched_demote replicates the prologue with
+    # the missing init and continues into the generated body at 0x5a11f1.
+    --extern 5a11b0=sched_demote
+    --entry-point 5a11f1
 )
 if [[ -f out/mm2/missing.txt ]]; then
     args+=(--entry-points-file out/mm2/missing.txt)

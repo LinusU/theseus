@@ -1201,3 +1201,39 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: find the exact free-without-unlink / dangling-owner site
   (entry whose `+0xC` outlives its node) to confirm a Theseus-visible
   divergence vs an authentic latent bug; no null guard — that masks it.
+- 2026-09-16 Enter crash root-caused + fixed — uninitialized pick local in
+  `x5a11b0`, not a UAF: What: the earlier "free-without-unlink" hypothesis
+  was wrong. The scheduler demote `x5a11b0` reads its local `[ebp-0xC]`
+  (the lowest-key secondary-circle pick) WITHOUT initializing it — the
+  prologue `sub esp,0x10` inits `[ebp-0x10]` (embedded) and `[ebp-4]`
+  (best-key=0x10000) but never `[ebp-0xC]`; the only writer is the
+  secondary-scan update at `x5a1255`, which runs only when the scan finds
+  an element with `key <= key(node)`. When the secondary circle is full
+  and the demoted node has the smallest key, no element qualifies, the
+  pick stays a stale stack value — under Theseus that slot reliably holds
+  a class-1 task entry left by the caller chain — and `x5a0650(pick,-1)`
+  drains a non-node: its OOB `+0xC8` read returns sibling heap data, the
+  "pending entry" callback `+0x30` is garbage (`0xf331f331`,
+  `0x05e5xxxx`), and the indirect call crashes. The `test ecx,ecx; je ->
+  skip` at `x5a126b` proves the author intended an empty pick to skip the
+  drain; the `= 0` init is simply missing — an authentic latent MM2 bug
+  (on retail the stale slot usually held a benign node pointer, which is
+  why the game mostly survived). Proof: an `EVICTPICK` membership probe
+  showed the drained object was NOT a secondary-circle member
+  (`member=false`, `evict=0622520c` = a live entry while the circle held
+  only `0x05e5xxxx` nodes). Fix: `--extern 5a11b0=sched_demote` in
+  `out/mm2/translate.sh` + `externs::sched_demote` in
+  `out/mm2/src/externs.rs`, which replicates the prologue block
+  (0x5a11b0..0x5a11cc) with the missing `mov [ebp-0xC],0` added, does the
+  queue-select dispatch inline, and continues into the generated body at
+  `0x5a11f1` (added as a `--entry-point`). The sel>5 path (`edi=node`) and
+  the 5 queue-offset arms (+4/0x20/0x3c/0x58/0x74) are handled inline so
+  the table dispatch block is not needed. Repro/verify: headless RIDE +
+  checkpoint-SF clicks + `0x0d` spam every 3 s 60-400 s (5 runs pre-fix:
+  3 crashed `jmp to unknown addr 0xf331f331`/`0x05e5577c`/`jmp to null
+  ptr`; 9 runs post-fix incl. the extern-wired path: 0 crashes, every
+  EVICTPICK `member=true`). Change: `out/mm2/translate.sh`,
+  `out/mm2/src/externs.rs`, `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 1 files, build mm2, whitespace)`. Next: the deferred-registry
+  blocker is closed; resume the backlog (replay record probe, DirectPlay
+  providers, live race capture, ICD comparison).
