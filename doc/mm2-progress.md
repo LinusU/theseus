@@ -1574,3 +1574,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: crash-course/results soak at warn level; physical
   input stays open (needs AX trust).
+- 2026-09-17 crash course end-to-end under transform path: What: the
+  London Cabbie curriculum (CRASH COURSE -> first lesson) loads, runs
+  the timed maneuver with its own HUD (CHECK 0/4, countdown, green
+  objective arrow, numbered checkpoints on the minimap, "CRASH COURS"
+  street banner), reaches the lesson-fail state ("TIME'S UP!" overlay)
+  on timeout, and presents the lesson-specific pause menu (RESTART
+  LESSON / OPTIONS / BACK TO SCHOOL / EXIT TO WINDOWS) — the full
+  lesson lifecycle incl. grading, not just the earlier load check.
+  No panic and no warnings beyond the known content set. Repro:
+  `0x0d@12s,0x0d@16s,0x0d@24s` + `530,440@30s` + `0x26@60s+60s` on
+  /tmp/mm2g -> `GAMETYPE: crash0`, lesson + TIME'S UP + lesson-menu
+  frames. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)`. Next: ambient city systems (cable cars/subways/
+  drawbridge motion); long stress soak.
