@@ -1507,3 +1507,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   /tmp/mm2g -> `GAMETYPE: roam`, car= positions marching -x/+z. Change:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
   Next: NIGHT time-of-day lighting; in-race SFX; long soak warn sweep.
+- 2026-09-17 NIGHT time-of-day verified in-race: What: the RACES TIME OF
+  DAY down-chevron is the small arrow pair at ~(545,272) (the value-box
+  right edge), advancing one value per click and wrapping
+  MORNING->NOON->EVENING->NIGHT->MORNING. Three clean clicks at 2 s
+  spacing committed NIGHT; the earlier 597,270 coordinate was off the
+  widget (MORNING unchanged) and a rapid 5-click run landed on NOON
+  (one click dropped during the screen transition, then wrapped). The
+  London blitz renders the full night state: black sky, lit window rows
+  on building faces, orange street-lamp glows, the cab's red taillights
+  and a traffic car's white headlights all lit, checkpoint gantry +
+  green arrow, HUD (CHECK 0/4, countdown, minimap) intact. Fourth
+  distinct TOD state verified (morning/daylight/dusk/night). Repro:
+  `62,104@25000` + `545,272` x3 @35-39 s + `535,447@48000;530,440@55000`
+  + `0x28@15000,0x0d@17500` on /tmp/mm2g -> `GAMETYPE: blitz0`, NIGHT
+  label in setup frame + night-lit in-race frame. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
+  Next: in-race SFX wav; missing-sample doc correction (3 names, all
+  authentic); soak sweep.
