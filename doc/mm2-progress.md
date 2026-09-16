@@ -1129,3 +1129,27 @@ Suspects worth a look when the backlog is otherwise blocked:
   the item is revisited; otherwise the remaining open items are
   environmental/external (AX-trust key delivery, live human capture,
   DirectPlay providers, retail assets).
+- 2026-09-16 Enter crash is a deferred-call-registry UAF, repro blocked:
+  What: the post-race Enter `jmp to null ptr` is the deferred-call /
+  audio-callback registry drain (`x5a0650`/`x5a0010`/`x5a27b0` walk a
+  node's `+0xC8` entry list after reading `[node+0xC]` as the sub-object
+  `this`; the crashing node `0x012f6630` had `+0xC`=8 — a freed field
+  holding a freelist/sentinel value, so `[8+0xC8]` reads `0xD0` -> a
+  null vtable call). This is a use-after-free / stale-link, the same
+  family as the 2026-09-14 refcount-race fix (kernel32 CriticalSection
+  is a real owner/depth mutex and guest threads are real OS threads, so
+  the registry IS lock-protected — the residual is a free-without-unlink
+  or a missed refcount, not a missing lock). It may also be an
+  authentic latent game UAF that Theseus surfaces cleanly via the null
+  page. Repro remains blocked headless: GAME OVER is the damage-loss
+  end-state, and a scripted run cannot total the car — `RIDE=none`
+  still route-walks to a finish, a parked player sits at place 7 with
+  the race waiting, and a blitz weave wedges the car against a wall
+  (heavy smoke) without totalling it before the segment timer.
+  Repro: `THESEUS_RIDE` off + hold `0x26` + weave `0x25/0x27` -> smoke,
+  no GAME OVER; parked -> place 7, no end. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)` (doc-only). Next: to
+  reproduce, need a real display+driver to crash the car, or a damage
+  force (e.g. a debug/cheat to zero the health field); the candidate fix
+  is locating the registry free path that drops the unlink, not a null
+  guard (which would mask the UAF).
