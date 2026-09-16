@@ -1352,3 +1352,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   the ride to cover the checkpoint gates (their positions aren't the
   leader's line) or a human driver — remaining backlog is
   environmental/external.
+- 2026-09-16 RIDE finisher-preference + checkpoint-gate RE (dead end):
+  What: the leader pick now keeps a parked finisher as a valid leader
+  (`finished = path.len() > 200` overrides the `moving` gate), so the
+  ride follows the winner's complete grid->finish->park path instead of
+  switching to a still-moving backmarker once the winner parks. Also
+  tried a `gate` ride mode that would walk the player through the
+  checkpoint sequence directly, but reverted it: the checkpoint
+  descriptor array at `[0x6B1DF0+0x190]` is mostly empty/sparse and the
+  per-gate objects it points to are multi-segment structures (the
+  `x548350` test reads `gate+0x9C`/arrays at `+0xAC`/`+0xB4`/`+0xE4`,
+  not a simple `+0x24` position), and the player's current-checkpoint
+  index field wasn't reliably located (`[[car+0xBC]+0x6]` read unstable
+  values 65/492). Repro: `THESEUS_RIDE=gate` checkpoint run teleported
+  the player to a garbage `(0,0,0)` gate. Kept change: the
+  finisher-preference line in `ride_leader`. `win32/winapi/src/ddraw/
+  ddraw.rs`, `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: reaching EVENT
+  RESULTS needs a real player finish — either map the true per-gate
+  positions (the arrow's `+0xD8` gate object, via the HUD arrow instance)
+  or a human driver; the replay `.rpl` save path stays unexercised as
+  shipped dead code.

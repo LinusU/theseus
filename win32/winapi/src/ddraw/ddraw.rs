@@ -939,7 +939,13 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
             .moved_at
             .get(&car)
             .is_some_and(|&t| flip_n.saturating_sub(t) < 240);
-        if moving && grew.1 > 12 && best.is_none_or(|(_, s)| grew.1 > s) {
+        // A car that parked after covering a long path is a race finisher —
+        // its recorded path is complete and reaches the finish, so it must
+        // stay a valid leader even though it is no longer moving. Without
+        // this, once the winner parks the ride switches to a still-moving
+        // backmarker that may never finish.
+        let finished = grew.1 > 200;
+        if (moving || finished) && grew.1 > 12 && best.is_none_or(|(_, s)| grew.1 > s) {
             best = Some((car, grew.1));
         }
     }
