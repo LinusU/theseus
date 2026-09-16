@@ -1443,3 +1443,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: Open/SecureOpen+CreatePlayer for an actual session
   (needs a session object model — no transport, would be local-only);
   sessions list already polls EnumSessions -> empty.
+- 2026-09-16 DirectPlay local-session model — HOST reaches the MULTIPLAYER
+  LOBBY: What: `Open` was `DPERR_NOCONNECTION` ("Open Session failed code
+  170"). Now `Open(DPOPEN_CREATE)` records the 80-byte DPSESSIONDESC2 as the
+  object's hosted session (JOIN reports NOCONNECTION — EnumSessions is
+  truthfully empty); `CreatePlayer` allocates DPIDs and stores DPNAME+blob;
+  `EnumPlayers`/`GetPlayerName`/`GetPlayerData`/`SetPlayerData`/
+  `GetSessionDesc`/`SetSessionDesc`/`DestroyPlayer`/`GetMessageCount`/
+  `Close`/`SecureOpen` manage the same per-object session; `CreatePlayer`/
+  `DestroyPlayer` queue DPSYS_CREATE/DESTROYPLAYERORGROUP system messages
+  that `Receive` serializes into the caller buffer (real
+  DPMSG_CREATEPLAYERORGROUP layout — embedded DPNAME at +0x18 -> names at
+  +0x20/+0x24, matching the game's reads at `x571b4f`); `Send`/`SendEx`/
+  `SendChatMessage` accept-and-drop under an open session (no remote peers,
+  no self-echo). Repro: headless IPX HOST flow (`0x28,0x28,0x0d` +
+  `66,93;540,133;450,365 x3` clicks) on /tmp/mm2g -> `Open Session DriverX:
+  Blitz|london|23`, `CreatePlayer DriverX`, `Received create player message
+  for DriverX 1`; frame shows MULTIPLAYER LOBBY with DRIVERX/LONDON CAB in
+  PLAYERS and `DRIVERX HAS JOINED`. Change: `win32/winapi/src/dplayx.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files, clippy+test
+  winapi, build mm2, whitespace)`. Next: GO DRIVE from the lobby (what
+  session/teardown the race-start path calls) and the JOIN path (SecureOpen
+  vs provider variants); no transport means remote play stays impossible.

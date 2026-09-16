@@ -4,7 +4,7 @@
 //! COM object lives here and answers the `IDirectPlayLobby3A` vtable.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Mutex, MutexGuard},
 };
 
@@ -159,8 +159,60 @@ pub(crate) fn release_object(this: u32) -> u32 {
     let remaining = *refs;
     if remaining == 0 {
         objects.remove(&this);
+        sessions().remove(&this);
     }
     remaining
+}
+
+/// A player created by `CreatePlayer` on an open session.
+struct Player {
+    dpid: u32,
+    name: Vec<u8>,
+    data: Vec<u8>,
+    flags: u32,
+}
+
+/// A queued system message for `Receive`. The create/destroy-player events
+/// carry the player's name and data; they are serialized into the caller's
+/// receive buffer (with the DPNAME's name pointers resolving into that
+/// buffer) only when the message is delivered.
+struct QueuedMsg {
+    to: u32,
+    dw_type: u32,
+    dpid: u32,
+    name: Vec<u8>,
+    data: Vec<u8>,
+}
+
+/// The session a `directplay` object is hosting locally. There is no
+/// transport, so a session exists only in this object's state: `Open` with
+/// `DPOPEN_CREATE` records the session description and `CreatePlayer`/`Close`
+/// manage the local player list — enough for the game to reach its
+/// multiplayer lobby UI with the single local player present.
+struct Session {
+    open: bool,
+    desc: [u8; 80],
+    players: Vec<Player>,
+    next_dpid: u32,
+    queue: VecDeque<QueuedMsg>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session {
+            open: false,
+            desc: [0; 80],
+            players: Vec::new(),
+            next_dpid: 1,
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+static SESSIONS: Mutex<BTreeMap<u32, Session>> = Mutex::new(BTreeMap::new());
+
+fn sessions() -> MutexGuard<'static, BTreeMap<u32, Session>> {
+    SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub mod IDirectPlayLobby3A {
@@ -642,6 +694,14 @@ pub mod directplay {
     const DPERR_UNAVAILABLE: u32 = 0x8877_0154; // MAKE_DPHRESULT(340)
     const DPERR_OUTOFMEMORY: u32 = 0x8877_00C8; // MAKE_DPHRESULT(200)
     pub(super) const DPERR_BUFFERTOOSMALL: u32 = 0x8877_001e; // MAKE_DPHRESULT(30)
+    const DPERR_NOMESSAGES: u32 = 0x8877_00BE; // MAKE_DPHRESULT(190)
+
+    /// `DPSYS_CREATEPLAYERORGROUP`/`DPSYS_DESTROYPLAYERORGROUP`: the system
+    /// messages `CreatePlayer`/`DestroyPlayer` generate. They use
+    /// `DPMSG_CREATEPLAYERORGROUP`, where the embedded DPNAME's
+    /// `lpszShortNameA`/`lpszLongNameA` land at +0x20/+0x24.
+    const DPSYS_CREATEPLAYERORGROUP: u32 = 0x3;
+    const DPSYS_DESTROYPLAYERORGROUP: u32 = 0x5;
 
     /// `DPAID_TotalSize`: chunk carrying a DWORD with the whole blob size.
     pub(super) const DPAID_TOTALSIZE: GUID = GUID::new(
@@ -865,7 +925,17 @@ pub mod directplay {
         ctx.indirect(return_addr)
     }
 
-    dp_stub!(Close, 1, DP_OK);
+    /// Close(this): ends the object's session. The hosted session exists
+    /// only in this object's state, so closing just drops it.
+    #[win32_derive::dllexport]
+    pub fn Close(_ctx: &mut Context, this: u32) -> u32 {
+        if let Some(session) = sessions().get_mut(&this) {
+            session.open = false;
+            session.players.clear();
+        }
+        DP_OK
+    }
+
     dp_stub!(EnumSessions, 6, DP_OK);
 
     /// EnumConnections(this, lpguidApplication, lpEnumCallback, lpContext,
@@ -1020,37 +1090,534 @@ pub mod directplay {
 
     dp_stub!(AddPlayerToGroup, 3);
     dp_stub!(CreateGroup, 6);
-    dp_stub!(CreatePlayer, 7);
+    /// CreatePlayer(this, lpidPlayer, lpPlayerName, hEvent, lpData,
+    /// dwDataSize, dwFlags): allocates a DPID for a new local player and
+    /// records the optional DPNAME plus the opaque player-data blob. The
+    /// object must have an open session; player data persists for
+    /// EnumPlayers/GetPlayerName.
+    #[win32_derive::dllexport]
+    pub fn CreatePlayer(
+        ctx: &mut Context,
+        this: u32,
+        lpidPlayer: u32,
+        lpPlayerName: u32,
+        _hEvent: u32,
+        lpData: u32,
+        dwDataSize: u32,
+        dwFlags: u32,
+    ) -> u32 {
+        if lpidPlayer == 0 || !crate::ddraw::guest_range(ctx, lpidPlayer, 4) {
+            return E_POINTER;
+        }
+        if lpPlayerName != 0 && !crate::ddraw::guest_range(ctx, lpPlayerName, 16) {
+            return DPERR_INVALIDPARAMS;
+        }
+        if dwDataSize != 0 && !crate::ddraw::guest_range(ctx, lpData, dwDataSize) {
+            return DPERR_INVALIDPARAMS;
+        }
+        let name = if lpPlayerName == 0 {
+            Vec::new()
+        } else {
+            let short = ctx.memory.read::<u32>(lpPlayerName + 8);
+            if short != 0 && crate::ddraw::guest_range(ctx, short, 1) {
+                ctx.memory.read_str(short).as_bytes().to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        let data = if dwDataSize == 0 {
+            Vec::new()
+        } else {
+            ctx.memory.bytes[lpData as usize..lpData as usize + dwDataSize as usize].to_vec()
+        };
+        let mut sessions = sessions();
+        let Some(session) = sessions.get_mut(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        if !session.open {
+            return DPERR_NOCONNECTION;
+        }
+        // DPPLAYERID_SYSTEMPLAYER asks for the reserved system-player id.
+        let dpid = if dwFlags == 0x8000_0000 {
+            0
+        } else {
+            let dpid = session.next_dpid;
+            session.next_dpid += 1;
+            dpid
+        };
+        session.players.push(Player {
+            dpid,
+            name: name.clone(),
+            data: data.clone(),
+            flags: dwFlags,
+        });
+        // The server announces each new player to the session's message
+        // queue — this is how the game learns the local player exists.
+        session.queue.push_back(QueuedMsg {
+            to: dpid,
+            dw_type: DPSYS_CREATEPLAYERORGROUP,
+            dpid,
+            name,
+            data,
+        });
+        ctx.memory.write::<u32>(lpidPlayer, dpid);
+        DP_OK
+    }
+
     dp_stub!(DeletePlayerFromGroup, 3);
     dp_stub!(DestroyGroup, 2);
-    dp_stub!(DestroyPlayer, 2);
+    /// DestroyPlayer(this, idPlayer): removes the local player and queues
+    /// the destroy-player system message.
+    #[win32_derive::dllexport]
+    pub fn DestroyPlayer(_ctx: &mut Context, this: u32, idPlayer: u32) -> u32 {
+        let mut sessions = sessions();
+        let Some(session) = sessions.get_mut(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        if !session.open {
+            return DPERR_NOCONNECTION;
+        }
+        if let Some(pos) = session.players.iter().position(|p| p.dpid == idPlayer) {
+            let p = session.players.remove(pos);
+            session.queue.push_back(QueuedMsg {
+                to: idPlayer,
+                dw_type: DPSYS_DESTROYPLAYERORGROUP,
+                dpid: idPlayer,
+                name: p.name,
+                data: p.data,
+            });
+        }
+        DP_OK
+    }
+
     dp_stub!(EnumGroupPlayers, 6);
     dp_stub!(EnumGroups, 5);
-    dp_stub!(EnumPlayers, 5);
+    /// EnumPlayers(this, lpguidInstance, lpEnumPlayersCallback, lpContext,
+    /// dwFlags): invokes the LPDPENUMPLAYERSCALLBACK2 once per local player
+    /// as (dpid, DPPLAYERTYPE_PLAYER, lpName, dwFlags, lpContext), building a
+    /// temporary DPNAME+string per player. No remote players exist.
+    #[win32_derive::dllexport]
+    pub fn EnumPlayers(
+        ctx: &mut Context,
+        this: u32,
+        _lpguidInstance: u32,
+        lpEnumPlayersCallback: u32,
+        lpContext: u32,
+        dwFlags: u32,
+    ) -> u32 {
+        if lpEnumPlayersCallback < 0x1000 {
+            return DPERR_INVALIDPARAMS;
+        }
+        if dwFlags & !0x400 != 0 {
+            // Only DPENUMPLAYERS_ALL/GROUP/LOCAL/REMOTE are meaningful; a
+            // wholly-unknown mask is a caller bug.
+            return DPERR_INVALIDFLAGS;
+        }
+        let players: Vec<(u32, Vec<u8>, u32)> = {
+            let sessions = sessions();
+            let Some(session) = sessions.get(&this) else {
+                return DPERR_NOCONNECTION;
+            };
+            session
+                .players
+                .iter()
+                .map(|p| (p.dpid, p.name.clone(), p.flags))
+                .collect()
+        };
+        if players.is_empty() {
+            return DP_OK;
+        }
+        let callback = ctx.indirect(lpEnumPlayersCallback);
+        for (dpid, name, _flags) in players {
+            let name_len = name.len() as u32 + 1;
+            let Some(base) = kernel32::lock()
+                .process_heap
+                .try_alloc(&mut ctx.memory, 16 + name_len)
+            else {
+                return DPERR_OUTOFMEMORY;
+            };
+            let dpname = base;
+            let name_addr = base + 16;
+            ctx.memory.write::<u32>(dpname, 16);
+            ctx.memory.write::<u32>(dpname + 4, 0);
+            ctx.memory.write::<u32>(dpname + 8, name_addr);
+            ctx.memory.write::<u32>(dpname + 12, 0);
+            ctx.memory.bytes[name_addr as usize..name_addr as usize + name.len()]
+                .copy_from_slice(&name);
+            ctx.memory.write::<u8>(name_addr + name.len() as u32, 0);
+            ctx.call32_x86(callback, vec![dpid, 0, dpname, 0, lpContext]);
+            kernel32::lock().process_heap.free(&mut ctx.memory, base);
+            if ctx.cpu.regs.eax == 0 {
+                return DP_OK;
+            }
+        }
+        DP_OK
+    }
+
     dp_stub!(GetCaps, 3);
     dp_stub!(GetGroupData, 5);
     dp_stub!(GetGroupName, 4);
-    dp_stub!(GetMessageCount, 3);
+    /// GetMessageCount(this, idPlayer, lpdwNumMsgs): the number of queued
+    /// system messages.
+    #[win32_derive::dllexport]
+    pub fn GetMessageCount(ctx: &mut Context, this: u32, _idPlayer: u32, lpdwNumMsgs: u32) -> u32 {
+        if lpdwNumMsgs == 0 || !crate::ddraw::guest_range(ctx, lpdwNumMsgs, 4) {
+            return E_POINTER;
+        }
+        let count = match sessions().get(&this) {
+            Some(s) if s.open => s.queue.len() as u32,
+            _ => 0,
+        };
+        ctx.memory.write::<u32>(lpdwNumMsgs, count);
+        DP_OK
+    }
+
     dp_stub!(GetPlayerAddress, 4);
     dp_stub!(GetPlayerCaps, 4);
-    dp_stub!(GetPlayerData, 5);
-    dp_stub!(GetPlayerName, 4);
-    dp_stub!(GetSessionDesc, 3);
-    dp_stub!(Open, 3);
-    dp_stub!(Receive, 6);
-    dp_stub!(Send, 6);
+    /// GetPlayerData(this, idPlayer, lpData, lpdwDataSize, dwFlags): the
+    /// player's opaque blob, with the usual buffer-size query.
+    #[win32_derive::dllexport]
+    pub fn GetPlayerData(
+        ctx: &mut Context,
+        this: u32,
+        idPlayer: u32,
+        lpData: u32,
+        lpdwDataSize: u32,
+        _dwFlags: u32,
+    ) -> u32 {
+        if lpdwDataSize == 0 || !crate::ddraw::guest_range(ctx, lpdwDataSize, 4) {
+            return E_POINTER;
+        }
+        let sessions = sessions();
+        let Some(session) = sessions.get(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        let Some(player) = session.players.iter().find(|p| p.dpid == idPlayer) else {
+            return DPERR_INVALIDPARAMS;
+        };
+        let required = player.data.len() as u32;
+        if lpData == 0 || ctx.memory.read::<u32>(lpdwDataSize) < required {
+            ctx.memory.write::<u32>(lpdwDataSize, required);
+            return DPERR_BUFFERTOOSMALL;
+        }
+        if !crate::ddraw::guest_range(ctx, lpData, required) {
+            return E_POINTER;
+        }
+        ctx.memory.write::<u32>(lpdwDataSize, required);
+        ctx.memory.bytes[lpData as usize..lpData as usize + required as usize]
+            .copy_from_slice(&player.data);
+        DP_OK
+    }
+    /// GetPlayerName(this, idPlayer, lpData, lpdwDataSize): the standard
+    /// size-query pattern — reports DPERR_BUFFERTOOSMALL with the required
+    /// size for a null or undersized buffer, then writes the DPNAME +
+    /// short-name string + player data into a sufficient one.
+    #[win32_derive::dllexport]
+    pub fn GetPlayerName(
+        ctx: &mut Context,
+        this: u32,
+        idPlayer: u32,
+        lpData: u32,
+        lpdwDataSize: u32,
+    ) -> u32 {
+        if lpdwDataSize == 0 || !crate::ddraw::guest_range(ctx, lpdwDataSize, 4) {
+            return E_POINTER;
+        }
+        let sessions = sessions();
+        let Some(session) = sessions.get(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        let Some(player) = session.players.iter().find(|p| p.dpid == idPlayer) else {
+            return DPERR_INVALIDPARAMS;
+        };
+        let required = 16 + player.name.len() as u32 + 1 + player.data.len() as u32;
+        if lpData == 0 || ctx.memory.read::<u32>(lpdwDataSize) < required {
+            ctx.memory.write::<u32>(lpdwDataSize, required);
+            return DPERR_BUFFERTOOSMALL;
+        }
+        if !crate::ddraw::guest_range(ctx, lpData, required) {
+            return E_POINTER;
+        }
+        ctx.memory.write::<u32>(lpdwDataSize, required);
+        ctx.memory.write::<u32>(lpData, 16);
+        ctx.memory.write::<u32>(lpData + 4, 0);
+        let name_addr = lpData + 16;
+        ctx.memory.write::<u32>(lpData + 8, name_addr);
+        ctx.memory.write::<u32>(lpData + 12, 0);
+        let mut at = name_addr;
+        if !player.name.is_empty() {
+            ctx.memory.bytes[at as usize..at as usize + player.name.len()]
+                .copy_from_slice(&player.name);
+            at += player.name.len() as u32;
+        }
+        ctx.memory.write::<u8>(at, 0);
+        at += 1;
+        if !player.data.is_empty() {
+            ctx.memory.bytes[at as usize..at as usize + player.data.len()]
+                .copy_from_slice(&player.data);
+        }
+        DP_OK
+    }
+
+    /// GetSessionDesc(this, lpSessDesc, lpdwSize): copies the hosted
+    /// DPSESSIONDESC2 into the caller's buffer, honoring the buffer-size
+    /// query protocol. lpdwSize is in/out.
+    #[win32_derive::dllexport]
+    pub fn GetSessionDesc(ctx: &mut Context, this: u32, lpSessDesc: u32, lpdwSize: u32) -> u32 {
+        if lpdwSize == 0 || !crate::ddraw::guest_range(ctx, lpdwSize, 4) {
+            return E_POINTER;
+        }
+        let sessions = sessions();
+        let Some(session) = sessions.get(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        if !session.open {
+            return DPERR_NOCONNECTION;
+        }
+        if lpSessDesc == 0 || ctx.memory.read::<u32>(lpdwSize) < 80 {
+            ctx.memory.write::<u32>(lpdwSize, 80);
+            return DPERR_BUFFERTOOSMALL;
+        }
+        if !crate::ddraw::guest_range(ctx, lpSessDesc, 80) {
+            return E_POINTER;
+        }
+        ctx.memory.write::<u32>(lpdwSize, 80);
+        ctx.memory.bytes[lpSessDesc as usize..lpSessDesc as usize + 80]
+            .copy_from_slice(&session.desc);
+        DP_OK
+    }
+
+    /// Open(this, lpsd, dwFlags): opens a session. DPOPEN_CREATE registers
+    /// the DPSESSIONDESC2 as this object's local session — the API-level
+    /// step that precedes any transport advertising, which does not exist.
+    /// DPOPEN_JOIN needs a session instance GUID from EnumSessions; the
+    /// session list is empty, so there is nothing to join.
+    #[win32_derive::dllexport]
+    pub fn Open(ctx: &mut Context, this: u32, lpsd: u32, dwFlags: u32) -> u32 {
+        const DPOPEN_JOIN: u32 = 0x1;
+        const DPOPEN_CREATE: u32 = 0x2;
+        log::debug!("dplayx Open lpsd={lpsd:#x} flags={dwFlags:#x}");
+        if dwFlags == 0 || dwFlags & !(DPOPEN_JOIN | DPOPEN_CREATE) != 0 {
+            return DPERR_INVALIDFLAGS;
+        }
+        if lpsd == 0 {
+            return E_POINTER;
+        }
+        if !crate::ddraw::guest_range(ctx, lpsd, 80) || ctx.memory.read::<u32>(lpsd) != 80 {
+            return DPERR_INVALIDPARAMS;
+        }
+        let mut sessions = sessions();
+        let session = sessions.entry(this).or_default();
+        if session.open {
+            return DPERR_INVALIDFLAGS;
+        }
+        if dwFlags & DPOPEN_JOIN != 0 {
+            return DPERR_NOCONNECTION;
+        }
+        session
+            .desc
+            .copy_from_slice(&ctx.memory.bytes[lpsd as usize..lpsd as usize + 80]);
+        session.open = true;
+        session.next_dpid = 1;
+        DP_OK
+    }
+
+    /// Receive(this, lpidFrom, lpidTo, dwFlags, lpData, lpdwDataSize): pops
+    /// the next queued system message, serializing it into the caller's
+    /// buffer. `idFrom` is DPID_SYSMSG (0) for system messages, which is the
+    /// path the game dispatches on. A null/undersized buffer reports
+    /// DPERR_BUFFERTOOSMALL with the required size; an empty queue reports
+    /// DPERR_NOMESSAGES.
+    #[win32_derive::dllexport]
+    pub fn Receive(
+        ctx: &mut Context,
+        this: u32,
+        lpidFrom: u32,
+        lpidTo: u32,
+        _dwFlags: u32,
+        lpData: u32,
+        lpdwDataSize: u32,
+    ) -> u32 {
+        if lpidFrom != 0 && !crate::ddraw::guest_range(ctx, lpidFrom, 4) {
+            return E_POINTER;
+        }
+        if lpidTo != 0 && !crate::ddraw::guest_range(ctx, lpidTo, 4) {
+            return E_POINTER;
+        }
+        if lpdwDataSize == 0 || !crate::ddraw::guest_range(ctx, lpdwDataSize, 4) {
+            return E_POINTER;
+        }
+        let mut sessions = sessions();
+        let Some(session) = sessions.get_mut(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        let Some(msg) = session.queue.pop_front() else {
+            return DPERR_NOMESSAGES;
+        };
+        // DPMSG_CREATEPLAYERORGROUP {dwType, dwPlayerType, dpId,
+        // dwCurrentPlayers, lpData, dwDataSize, dpnName, dpIdParent, dwFlags}
+        // then the name string and the player data inline.
+        let name_len = msg.name.len() as u32 + 1;
+        let data_at = 0x30 + name_len;
+        let required = data_at + msg.data.len() as u32;
+        if lpData == 0 || ctx.memory.read::<u32>(lpdwDataSize) < required {
+            session.queue.push_front(msg);
+            ctx.memory.write::<u32>(lpdwDataSize, required);
+            return DPERR_BUFFERTOOSMALL;
+        }
+        if !crate::ddraw::guest_range(ctx, lpData, required) {
+            session.queue.push_front(msg);
+            return E_POINTER;
+        }
+        ctx.memory.write::<u32>(lpdwDataSize, required);
+        if lpidFrom != 0 {
+            ctx.memory.write::<u32>(lpidFrom, 0); // DPID_SYSMSG
+        }
+        if lpidTo != 0 {
+            ctx.memory.write::<u32>(lpidTo, msg.to);
+        }
+        ctx.memory.write::<u32>(lpData, msg.dw_type);
+        ctx.memory.write::<u32>(lpData + 4, 1); // DPPLAYERTYPE_PLAYER
+        ctx.memory.write::<u32>(lpData + 8, msg.dpid);
+        ctx.memory.write::<u32>(
+            lpData + 12,
+            session.players.len().try_into().unwrap_or(u32::MAX),
+        );
+        let lp_data = if msg.data.is_empty() {
+            0
+        } else {
+            lpData + data_at
+        };
+        ctx.memory.write::<u32>(lpData + 16, lp_data);
+        ctx.memory.write::<u32>(lpData + 20, msg.data.len() as u32);
+        ctx.memory.write::<u32>(lpData + 24, 16); // dpnName.dwSize
+        ctx.memory.write::<u32>(lpData + 28, 0);
+        ctx.memory.write::<u32>(lpData + 32, lpData + 0x30); // lpszShortNameA
+        ctx.memory.write::<u32>(lpData + 36, lpData + 0x30); // lpszLongNameA
+        ctx.memory.write::<u32>(lpData + 40, 0); // dpIdParent
+        ctx.memory.write::<u32>(lpData + 44, 0); // dwFlags
+        ctx.memory.bytes[lpData as usize + 0x30..lpData as usize + 0x30 + msg.name.len()]
+            .copy_from_slice(&msg.name);
+        ctx.memory
+            .write::<u8>(lpData + 0x30 + msg.name.len() as u32, 0);
+        if !msg.data.is_empty() {
+            let dst = lpData as usize + data_at as usize;
+            ctx.memory.bytes[dst..dst + msg.data.len()].copy_from_slice(&msg.data);
+        }
+        DP_OK
+    }
+
+    /// Send(this, idFrom, idTo, dwFlags, lpData, dwDataSize): accepts a
+    /// player message for delivery. There are no remote peers and a sender
+    /// never receives its own message, so an open session just succeeds.
+    #[win32_derive::dllexport]
+    pub fn Send(
+        _ctx: &mut Context,
+        this: u32,
+        _idFrom: u32,
+        _idTo: u32,
+        _dwFlags: u32,
+        _lpData: u32,
+        _dwDataSize: u32,
+    ) -> u32 {
+        match sessions().get(&this) {
+            Some(s) if s.open => DP_OK,
+            _ => DPERR_NOCONNECTION,
+        }
+    }
     dp_stub!(SetGroupData, 5);
     dp_stub!(SetGroupName, 4);
-    dp_stub!(SetPlayerData, 5);
+    /// SetPlayerData(this, idPlayer, lpData, dwDataSize, dwFlags): replaces
+    /// the player's opaque blob.
+    #[win32_derive::dllexport]
+    pub fn SetPlayerData(
+        ctx: &mut Context,
+        this: u32,
+        idPlayer: u32,
+        lpData: u32,
+        dwDataSize: u32,
+        _dwFlags: u32,
+    ) -> u32 {
+        if dwDataSize != 0 && !crate::ddraw::guest_range(ctx, lpData, dwDataSize) {
+            return DPERR_INVALIDPARAMS;
+        }
+        let mut sessions = sessions();
+        let Some(session) = sessions.get_mut(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        let Some(player) = session.players.iter_mut().find(|p| p.dpid == idPlayer) else {
+            return DPERR_INVALIDPARAMS;
+        };
+        player.data =
+            ctx.memory.bytes[lpData as usize..lpData as usize + dwDataSize as usize].to_vec();
+        DP_OK
+    }
+
     dp_stub!(SetPlayerName, 4);
-    dp_stub!(SetSessionDesc, 3);
+    /// SetSessionDesc(this, lpSessDesc, dwFlags): updates the stored
+    /// DPSESSIONDESC2 for an open session.
+    #[win32_derive::dllexport]
+    pub fn SetSessionDesc(ctx: &mut Context, this: u32, lpSessDesc: u32, _dwFlags: u32) -> u32 {
+        if lpSessDesc == 0 {
+            return E_POINTER;
+        }
+        if !crate::ddraw::guest_range(ctx, lpSessDesc, 80)
+            || ctx.memory.read::<u32>(lpSessDesc) != 80
+        {
+            return DPERR_INVALIDPARAMS;
+        }
+        let mut sessions = sessions();
+        let Some(session) = sessions.get_mut(&this) else {
+            return DPERR_NOCONNECTION;
+        };
+        if !session.open {
+            return DPERR_NOCONNECTION;
+        }
+        session
+            .desc
+            .copy_from_slice(&ctx.memory.bytes[lpSessDesc as usize..lpSessDesc as usize + 80]);
+        DP_OK
+    }
+
     dp_stub!(AddGroupToGroup, 3);
     dp_stub!(CreateGroupInGroup, 7);
     dp_stub!(DeleteGroupFromGroup, 3);
     dp_stub!(EnumGroupsInGroup, 6);
     dp_stub!(GetGroupConnectionSettings, 5);
-    dp_stub!(SecureOpen, 5);
-    dp_stub!(SendChatMessage, 5);
+    /// SecureOpen(this, lpsd, dwFlags, lpswPassword, lpcKeyInfo): the
+    /// password-protected form of Open; the game only takes this path when a
+    /// password was entered. With no key-management backing it shares Open's
+    /// local-session behavior.
+    #[win32_derive::dllexport]
+    pub fn SecureOpen(
+        ctx: &mut Context,
+        this: u32,
+        lpsd: u32,
+        dwFlags: u32,
+        _lpswPassword: u32,
+        _lpcKeyInfo: u32,
+    ) -> u32 {
+        Open(ctx, this, lpsd, dwFlags)
+    }
+    /// SendChatMessage(this, idPlayer, idTo, dwFlags, lpChatMessage,
+    /// lpdwMessageSize): a chat line to other players; accepted and dropped
+    /// when the session has no remote peers.
+    #[win32_derive::dllexport]
+    pub fn SendChatMessage(
+        _ctx: &mut Context,
+        this: u32,
+        _idPlayer: u32,
+        _idTo: u32,
+        _dwFlags: u32,
+        _lpChatMessage: u32,
+        _lpdwMessageSize: u32,
+    ) -> u32 {
+        match sessions().get(&this) {
+            Some(s) if s.open => DP_OK,
+            _ => DPERR_NOCONNECTION,
+        }
+    }
+
     dp_stub!(SetGroupConnectionSettings, 4);
     dp_stub!(StartSession, 3);
     dp_stub!(GetGroupFlags, 3);
@@ -1059,7 +1626,28 @@ pub mod directplay {
     dp_stub!(GetPlayerFlags, 3);
     dp_stub!(GetGroupOwner, 3);
     dp_stub!(SetGroupOwner, 3);
-    dp_stub!(SendEx, 10);
+    /// SendEx(this, idFrom, idTo, dwFlags, lpData, dwDataSize, dwPriority,
+    /// dwTimeout, lpContext, lpdwMsgID): the extended send; accepted and
+    /// dropped with no remote peers, like Send.
+    #[win32_derive::dllexport]
+    pub fn SendEx(
+        _ctx: &mut Context,
+        this: u32,
+        _idFrom: u32,
+        _idTo: u32,
+        _dwFlags: u32,
+        _lpData: u32,
+        _dwDataSize: u32,
+        _dwPriority: u32,
+        _dwTimeout: u32,
+        _lpContext: u32,
+        _lpdwMsgID: u32,
+    ) -> u32 {
+        match sessions().get(&this) {
+            Some(s) if s.open => DP_OK,
+            _ => DPERR_NOCONNECTION,
+        }
+    }
     dp_stub!(GetMessageQueue, 6);
     dp_stub!(CancelMessage, 3);
     dp_stub!(CancelPriority, 4);
@@ -1070,34 +1658,34 @@ pub mod directplay {
         Release,
         // IDirectPlay2
         AddPlayerToGroup,
-        Close,
+        Close_stdcall,
         CreateGroup,
-        CreatePlayer,
+        CreatePlayer_stdcall,
         DeletePlayerFromGroup,
         DestroyGroup,
-        DestroyPlayer,
+        DestroyPlayer_stdcall,
         EnumGroupPlayers,
         EnumGroups,
-        EnumPlayers,
+        EnumPlayers_stdcall,
         EnumSessions,
         GetCaps,
         GetGroupData,
         GetGroupName,
-        GetMessageCount,
+        GetMessageCount_stdcall,
         GetPlayerAddress,
         GetPlayerCaps,
-        GetPlayerData,
-        GetPlayerName,
-        GetSessionDesc,
+        GetPlayerData_stdcall,
+        GetPlayerName_stdcall,
+        GetSessionDesc_stdcall,
         Initialize,
-        Open,
-        Receive,
-        Send,
+        Open_stdcall,
+        Receive_stdcall,
+        Send_stdcall,
         SetGroupData,
         SetGroupName,
-        SetPlayerData,
+        SetPlayerData_stdcall,
         SetPlayerName,
-        SetSessionDesc,
+        SetSessionDesc_stdcall,
         // IDirectPlay3
         AddGroupToGroup,
         CreateGroupInGroup,
@@ -1106,8 +1694,8 @@ pub mod directplay {
         EnumGroupsInGroup,
         GetGroupConnectionSettings,
         InitializeConnection,
-        SecureOpen,
-        SendChatMessage,
+        SecureOpen_stdcall,
+        SendChatMessage_stdcall,
         SetGroupConnectionSettings,
         StartSession,
         GetGroupFlags,
@@ -1117,7 +1705,7 @@ pub mod directplay {
         // IDirectPlay4
         GetGroupOwner,
         SetGroupOwner,
-        SendEx,
+        SendEx_stdcall,
         GetMessageQueue,
         CancelMessage,
         CancelPriority,
@@ -1531,5 +2119,93 @@ mod tests {
         // INet chunk at 0x283C: {guid, dwDataSize=12} then the string.
         assert_eq!(ctx.memory.read::<u32>(0x283c + 16), 12);
         assert_eq!(&ctx.memory.bytes[0x2850..0x285c], b"127.0.0.1\0\0\0");
+    }
+
+    #[test]
+    fn open_create_hosts_a_local_session() {
+        let mut ctx = context();
+        crate::kernel32::ensure_test_state();
+        {
+            let mut k32 = crate::kernel32::lock();
+            k32.process_heap = crate::heap::Heap::new(0x1000, 0x1000);
+        }
+        let dp = 0x100;
+        // A DPSESSIONDESC2 (dwSize=0x50) for Open(DPOPEN_CREATE).
+        ctx.memory.write::<u32>(0x2000, 80);
+        ctx.memory.write::<u32>(0x2000 + 4, 0); // dwFlags
+        // CreatePlayer before a session is invalid.
+        ctx.memory.write::<u32>(0x2100, 0);
+        assert_eq!(
+            directplay::CreatePlayer(&mut ctx, dp, 0x2100, 0, 0, 0, 0, 0),
+            0x8877_00aa
+        );
+        // Open(DPOPEN_CREATE) registers the session; JOIN has nothing to join.
+        assert_eq!(directplay::Open(&mut ctx, dp, 0x2000, 1), 0x8877_00aa);
+        assert_eq!(directplay::Open(&mut ctx, dp, 0x2000, 2), S_OK);
+        // GetSessionDesc reports the stored 80-byte description.
+        ctx.memory.write::<u32>(0x2200, 80);
+        assert_eq!(
+            directplay::GetSessionDesc(&mut ctx, dp, 0x2300, 0x2200),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2300), 80);
+        // CreatePlayer allocates a DPID and stores the name.
+        ctx.memory.write::<u32>(0x2400, 16); // DPNAME.dwSize
+        ctx.memory.write::<u32>(0x2408, 0x2500); // lpszShortNameA
+        ctx.memory.bytes[0x2500..0x2508].copy_from_slice(b"DriverX\0");
+        assert_eq!(
+            directplay::CreatePlayer(&mut ctx, dp, 0x2100, 0x2400, 0, 0, 0, 0),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2100), 1);
+        // GetPlayerName size query then fetch.
+        ctx.memory.write::<u32>(0x2600, 0);
+        assert_eq!(
+            directplay::GetPlayerName(&mut ctx, dp, 1, 0, 0x2600),
+            0x8877_001e
+        );
+        let need = ctx.memory.read::<u32>(0x2600);
+        assert_eq!(need, 16 + 8);
+        assert_eq!(
+            directplay::GetPlayerName(&mut ctx, dp, 1, 0x2700, 0x2600),
+            S_OK
+        );
+        assert_eq!(&ctx.memory.bytes[0x2710..0x2718], b"DriverX\0");
+        // CreatePlayer queued a DPSYS_CREATEPLAYERORGROUP message: Receive
+        // size-queries it, then delivers {idFrom=0, dwType=3, dpid=1, name}.
+        ctx.memory.write::<u32>(0x2800, 0);
+        assert_eq!(
+            directplay::Receive(&mut ctx, dp, 0x2900, 0x2904, 1, 0, 0x2800),
+            0x8877_001e
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2800), 0x30 + 8);
+        ctx.memory.write::<u32>(0x2800, 0x30 + 8);
+        assert_eq!(
+            directplay::Receive(&mut ctx, dp, 0x2900, 0x2904, 1, 0x2a00, 0x2800),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2900), 0); // DPID_SYSMSG
+        assert_eq!(ctx.memory.read::<u32>(0x2904), 1); // idTo = dpid
+        assert_eq!(ctx.memory.read::<u32>(0x2a00), 3); // dwType
+        assert_eq!(ctx.memory.read::<u32>(0x2a08), 1); // dpId
+        let name = ctx.memory.read::<u32>(0x2a20); // dpnName.lpszShortNameA
+        assert_eq!(ctx.memory.read_str(name), "DriverX");
+        // Queue drained: next Receive reports no messages.
+        assert_eq!(
+            directplay::Receive(&mut ctx, dp, 0x2900, 0x2904, 1, 0x2a00, 0x2800),
+            0x8877_00be
+        );
+        // DestroyPlayer drops it and queues the destroy message.
+        assert_eq!(directplay::DestroyPlayer(&mut ctx, dp, 1), S_OK);
+        assert_eq!(
+            directplay::GetPlayerName(&mut ctx, dp, 1, 0x2700, 0x2600),
+            0x8007_0057
+        );
+        // Close ends the session; CreatePlayer is invalid again.
+        assert_eq!(directplay::Close(&mut ctx, dp), S_OK);
+        assert_eq!(
+            directplay::CreatePlayer(&mut ctx, dp, 0x2100, 0, 0, 0, 0, 0),
+            0x8877_00aa
+        );
     }
 }
