@@ -1153,3 +1153,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   force (e.g. a debug/cheat to zero the health field); the candidate fix
   is locating the registry free path that drops the unlink, not a null
   guard (which would mask the UAF).
+- 2026-09-16 `Unknown Comp Type, aiGoalRegainRail.c` is a benign game
+  diagnostic: What: a win-ride SF checkpoint soak logged `ERROR: Unknown
+  Comp Type, aiGoalRegainRail.c` once (one of only two such Errorf
+  strings in the image, with `aiGoalAvoidPlayer.c`). It is the game's own
+  `Errorf` in the RegainRail goal's subtype dispatch (`0x56b592`
+  handles component subtypes 0,1,3 and logs the rest), not an emulation
+  panic — the run continued, opponents raced, and the player won. It is
+  intermittent (fired once in one soak, not in two reruns) and
+  content/data-bound: an opponent occasionally enters a regain-rail
+  subtype the handler doesn't cover, which retail logs and tolerates.
+  Repro: `THESEUS_RIDE=win` checkpoint SF soak -> one `Unknown Comp
+  Type` line, race unaffected. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)` (doc-only). Next: none —
+  file under known-benign diagnostics alongside the room-count and
+  `datParser` token warnings; not an emulation defect.
