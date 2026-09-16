@@ -556,21 +556,80 @@ pub mod IDirectPlayLobby3A {
     }
 }
 
-/// `IDirectPlay4A` object: a DirectPlay instance with no service providers.
+/// `IDirectPlay4A` object: a DirectPlay instance whose service providers
+/// enumerate but cannot actually connect.
 ///
 /// The game creates this through `CoCreateInstance(CLSID_DirectPlay)` inside
 /// `NETMGR.Initialize()`; without it the manager stores a null interface
-/// pointer and later virtual calls crash the guest. The object answers every
-/// vtable entry the way real DirectPlay does on a machine with no usable
-/// service provider: enumeration entry points succeed with empty results,
-/// and session/provider-dependent methods return the matching DPERR code.
+/// pointer and later virtual calls crash the guest. `EnumConnections` reports
+/// the four providers a retail dplayx install registers under
+/// `HKLM\Software\Microsoft\DirectPlay\Service Providers` so the
+/// multiplayer connection list populates; session/provider-dependent methods
+/// return the matching DPERR code since no transport is actually loaded.
 pub mod directplay {
     use super::*;
 
     const DP_OK: u32 = S_OK;
     const DPERR_NOCONNECTION: u32 = 0x8877_00AA;
-    const DPERR_UNAVAILABLE: u32 = 0x8877_00FA;
-    const DPERR_NOSERVICEPROVIDER: u32 = 0x8877_0410;
+    const DPERR_INVALIDPARAMS: u32 = 0x8007_0057; // E_INVALIDARG
+    const DPERR_INVALIDFLAGS: u32 = 0x8877_0078; // MAKE_DPHRESULT(120)
+    const DPERR_UNAVAILABLE: u32 = 0x8877_0154; // MAKE_DPHRESULT(340)
+    const DPERR_OUTOFMEMORY: u32 = 0x8877_00C8; // MAKE_DPHRESULT(200)
+
+    /// `DPAID_TotalSize`: chunk carrying a DWORD with the whole blob size.
+    pub(super) const DPAID_TOTALSIZE: GUID = GUID::new(
+        0x1318_f560,
+        0x912c,
+        0x11d0,
+        [0x9d, 0xaa, 0x00, 0xa0, 0xc9, 0x0a, 0x43, 0xcb],
+    );
+    /// `DPAID_ServiceProvider`: chunk carrying the service-provider GUID.
+    pub(super) const DPAID_SERVICEPROVIDER: GUID = GUID::new(
+        0x07d9_16c0,
+        0xe0af,
+        0x11cf,
+        [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+
+    /// `DPSPGUID_TCPIP`: "Internet TCP/IP Connection For DirectPlay".
+    pub(super) const DPSPGUID_TCPIP: GUID = GUID::new(
+        0x36e9_5ee0,
+        0x8577,
+        0x11cf,
+        [0x96, 0x0c, 0x00, 0x80, 0xc7, 0x53, 0x4e, 0x82],
+    );
+    /// `DPSPGUID_IPX`: "IPX Connection For DirectPlay".
+    pub(super) const DPSPGUID_IPX: GUID = GUID::new(
+        0x685b_c400,
+        0x9d2c,
+        0x11cf,
+        [0xa9, 0xcd, 0x00, 0xaa, 0x00, 0x68, 0x86, 0xe3],
+    );
+    /// `DPSPGUID_MODEM`: "Modem Connection For DirectPlay".
+    pub(super) const DPSPGUID_MODEM: GUID = GUID::new(
+        0x44ea_a760,
+        0xcb68,
+        0x11cf,
+        [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    /// `DPSPGUID_SERIAL`: "Serial Connection For DirectPlay".
+    pub(super) const DPSPGUID_SERIAL: GUID = GUID::new(
+        0x0f1d_6860,
+        0x88d9,
+        0x11cf,
+        [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+
+    /// The stock `Service Providers` registry contents, in registry order.
+    const SERVICE_PROVIDERS: [(GUID, &str); 4] = [
+        (
+            DPSPGUID_TCPIP,
+            "Internet TCP/IP Connection For DirectPlay\0",
+        ),
+        (DPSPGUID_IPX, "IPX Connection For DirectPlay\0"),
+        (DPSPGUID_MODEM, "Modem Connection For DirectPlay\0"),
+        (DPSPGUID_SERIAL, "Serial Connection For DirectPlay\0"),
+    ];
 
     /// A DirectPlay method that returns `ret` and stdcall-pops `nargs`
     /// parameters (including `this`).
@@ -650,11 +709,7 @@ pub mod directplay {
         let return_addr = ctx.memory.read::<u32>(esp);
         let guid = ctx.memory.read::<u32>(esp.wrapping_add(8));
         log::debug!("dplayx Initialize guid={guid:#x} (ret={return_addr:#x})");
-        ctx.cpu.regs.eax = if guid == 0 {
-            DP_OK
-        } else {
-            DPERR_NOSERVICEPROVIDER
-        };
+        ctx.cpu.regs.eax = if guid == 0 { DP_OK } else { DPERR_UNAVAILABLE };
         ctx.cpu.regs.esp = esp.wrapping_add(3 * 4);
         ctx.indirect(return_addr)
     }
@@ -685,8 +740,157 @@ pub mod directplay {
 
     dp_stub!(Close, 1, DP_OK);
     dp_stub!(EnumSessions, 6, DP_OK);
-    dp_stub!(EnumConnections, 5, DP_OK);
-    dp_stub!(InitializeConnection, 3, DPERR_UNAVAILABLE);
+
+    /// EnumConnections(this, lpguidApplication, lpEnumCallback, lpContext,
+    /// dwFlags): invokes the callback once per registered service provider
+    /// when DPCONNECTION_DIRECTPLAY is set (the backwards-compatible default
+    /// for dwFlags=0). `lpguidSP` is the provider GUID, `lpConnection` the
+    /// provider's compound address blob — the {TotalSize, ServiceProvider}
+    /// chunk pair DPL_CreateCompoundAddress writes — `dwConnectionSize` its
+    /// size, `lpName` a DPNAME carrying the provider description, `dwFlags`
+    /// this call's (normalized) flags, and `lpContext` the caller's context.
+    /// The buffers only have to outlive each callback and are freed once it
+    /// returns; a FALSE result stops the walk. DPCONNECTION_DIRECTPLAYLOBBY
+    /// enumerates nothing: no lobby providers are installed.
+    pub fn EnumConnections(ctx: &mut Context) -> runtime::Cont {
+        const DPCONNECTION_DIRECTPLAY: u32 = 0x1;
+        const DPCONNECTION_DIRECTPLAYLOBBY: u32 = 0x2;
+
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let callback = ctx.memory.read::<u32>(esp.wrapping_add(12));
+        let lp_context = ctx.memory.read::<u32>(esp.wrapping_add(16));
+        let mut flags = ctx.memory.read::<u32>(esp.wrapping_add(20));
+        log::debug!(
+            "dplayx EnumConnections cb={callback:#x} ctx={lp_context:#x} \
+             flags={flags:#x} (ret={return_addr:#x})"
+        );
+        if flags == 0 {
+            flags = DPCONNECTION_DIRECTPLAY;
+        }
+        // A null-page callback would dispatch to a missing block and halt.
+        let mut ret = if flags & (DPCONNECTION_DIRECTPLAY | DPCONNECTION_DIRECTPLAYLOBBY) == 0 {
+            DPERR_INVALIDFLAGS
+        } else if callback < 0x1000 {
+            DPERR_INVALIDPARAMS
+        } else {
+            DP_OK
+        };
+        if ret == DP_OK && flags & DPCONNECTION_DIRECTPLAY != 0 {
+            ret = enum_service_providers(ctx, callback, flags, lp_context);
+        }
+        ctx.cpu.regs.eax = ret;
+        ctx.cpu.regs.esp = esp.wrapping_add(6 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// Invoke `callback` once per stock service provider until it returns
+    /// FALSE. The API promises only that the buffers live for the callback's
+    /// duration — the game copies everything it keeps (guid -> 0x6B2380,
+    /// short name -> 0x6B2DE8, the blob into a fresh heap block) — so one
+    /// scratch allocation serves all four arguments and is freed on return.
+    /// Returns DP_OK or DPERR_OUTOFMEMORY.
+    fn enum_service_providers(
+        ctx: &mut Context,
+        callback: u32,
+        flags: u32,
+        lp_context: u32,
+    ) -> u32 {
+        const ADDRESS_SIZE: u32 = 60;
+        let callback = ctx.indirect(callback);
+        for (guid, name) in SERVICE_PROVIDERS {
+            let Some(base) = kernel32::lock()
+                .process_heap
+                .try_alloc(&mut ctx.memory, 16 + ADDRESS_SIZE + 16 + name.len() as u32)
+            else {
+                return DPERR_OUTOFMEMORY;
+            };
+            let (guid_addr, address, dpname) = (base, base + 16, base + 16 + ADDRESS_SIZE);
+            let name_addr = dpname + 16;
+            ctx.memory.write(guid_addr, guid);
+            ctx.memory.write::<GUID>(address, DPAID_TOTALSIZE);
+            ctx.memory.write::<u32>(address + 16, 4);
+            ctx.memory.write::<u32>(address + 20, ADDRESS_SIZE);
+            ctx.memory
+                .write::<GUID>(address + 24, DPAID_SERVICEPROVIDER);
+            ctx.memory.write::<u32>(address + 40, 16);
+            ctx.memory.write::<GUID>(address + 44, guid);
+            // DPNAME { dwSize, dwFlags=0, lpszShortNameA, lpszLongNameA=0 }
+            ctx.memory.write::<u32>(dpname, 16);
+            ctx.memory.write::<u32>(dpname + 4, 0);
+            ctx.memory.write::<u32>(dpname + 8, name_addr);
+            ctx.memory.write::<u32>(dpname + 12, 0);
+            if let Some(dst) = ctx
+                .memory
+                .bytes
+                .get_mut(name_addr as usize..name_addr as usize + name.len())
+            {
+                dst.copy_from_slice(name.as_bytes());
+            }
+            ctx.call32_x86(
+                callback,
+                vec![guid_addr, address, ADDRESS_SIZE, dpname, flags, lp_context],
+            );
+            let keep_going = ctx.cpu.regs.eax != 0;
+            kernel32::lock().process_heap.free(&mut ctx.memory, base);
+            if !keep_going {
+                break;
+            }
+        }
+        DP_OK
+    }
+    /// InitializeConnection(this, lpConnection, dwFlags): binds the service
+    /// provider named by the compound address's DPAID_ServiceProvider chunk.
+    /// Loading the provider dll is a local operation, so a well-formed
+    /// address naming one of the stock providers succeeds like it does on
+    /// retail; an unknown or missing provider chunk cannot be loaded.
+    pub fn InitializeConnection(ctx: &mut Context) -> runtime::Cont {
+        let esp = ctx.cpu.regs.esp;
+        let return_addr = ctx.memory.read::<u32>(esp);
+        let address = ctx.memory.read::<u32>(esp.wrapping_add(8));
+        log::debug!("dplayx InitializeConnection addr={address:#x} (ret={return_addr:#x})");
+        ctx.cpu.regs.eax = match find_service_provider(ctx, address) {
+            Some(guid) if SERVICE_PROVIDERS.iter().any(|(g, _)| *g == guid) => DP_OK,
+            Some(_) => DPERR_UNAVAILABLE,
+            None => DPERR_INVALIDPARAMS,
+        };
+        ctx.cpu.regs.esp = esp.wrapping_add(4 * 4);
+        ctx.indirect(return_addr)
+    }
+
+    /// Walk a serialized compound address (a sequence of `DPADDRESS`
+    /// {guidDataType, dwDataSize} chunks each followed by dwDataSize bytes,
+    /// starting with a DPAID_TotalSize chunk holding the blob size) and
+    /// return the GUID in its DPAID_ServiceProvider chunk.
+    pub(super) fn find_service_provider(ctx: &mut Context, address: u32) -> Option<GUID> {
+        if !crate::ddraw::guest_range(ctx, address, 24) {
+            return None;
+        }
+        if ctx.memory.read::<GUID>(address) != DPAID_TOTALSIZE {
+            return None;
+        }
+        if ctx.memory.read::<u32>(address + 16) != 4 {
+            return None;
+        }
+        let total = ctx.memory.read::<u32>(address + 20);
+        if total < 24 || !crate::ddraw::guest_range(ctx, address, total) {
+            return None;
+        }
+        let mut offset = 24;
+        while offset + 20 <= total {
+            let chunk = address + offset;
+            let size = ctx.memory.read::<u32>(chunk + 16);
+            if size > total - offset - 20 {
+                return None;
+            }
+            if ctx.memory.read::<GUID>(chunk) == DPAID_SERVICEPROVIDER {
+                return (size == 16).then(|| ctx.memory.read::<GUID>(chunk + 20));
+            }
+            offset += 20 + size;
+        }
+        None
+    }
+
     dp_stub!(AddPlayerToGroup, 3);
     dp_stub!(CreateGroup, 6);
     dp_stub!(CreatePlayer, 7);
@@ -863,7 +1067,7 @@ pub fn ordinal1(_ctx: &mut Context, _lpGuid: u32, _lplpDirectPlay: u32, _pUnkOut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runtime::{BlockCache, CPU, Context, Memory};
+    use runtime::{BlockCache, CPU, Cont, Context, Memory};
 
     fn context() -> Context {
         Context {
@@ -1017,5 +1221,139 @@ mod tests {
         call_raw(&mut ctx, directplay::Release, &[obj]);
         assert_eq!(ctx.cpu.regs.eax, 0);
         assert!(!objects().contains_key(&obj));
+    }
+
+    /// Guest callback standing in for the game's `LPDPENUMCONNECTIONSCALLBACK`:
+    /// records each provider's GUID data1, blob size, flags, context, the SP
+    /// GUID parsed back out of the blob, and the DPNAME's short-name string.
+    fn record_connection(ctx: &mut Context) -> Cont {
+        let esp = ctx.cpu.regs.esp;
+        let n = ctx.memory.read::<u32>(0x3000);
+        let guid = ctx.memory.read::<u32>(esp + 4);
+        let conn = ctx.memory.read::<u32>(esp + 8);
+        ctx.memory
+            .write::<u32>(0x3004 + n * 4, ctx.memory.read::<u32>(guid));
+        ctx.memory
+            .write::<u32>(0x3100 + n * 4, ctx.memory.read::<u32>(esp + 12));
+        ctx.memory
+            .write::<u32>(0x3200 + n * 4, ctx.memory.read::<u32>(esp + 20));
+        ctx.memory
+            .write::<u32>(0x3300 + n * 4, ctx.memory.read::<u32>(esp + 24));
+        let sp = directplay::find_service_provider(ctx, conn)
+            .map(|g| g.data1)
+            .unwrap_or(0);
+        ctx.memory.write::<u32>(0x3400 + n * 4, sp);
+        let name = ctx.memory.read::<u32>(esp + 16);
+        let short = ctx.memory.read::<u32>(name + 8);
+        ctx.memory
+            .write::<u32>(0x3500 + n * 4, ctx.memory.read::<u32>(short));
+        ctx.memory.write::<u32>(0x3000, n + 1);
+        // stop after the second provider to exercise the FALSE break
+        ctx.cpu.regs.eax = (n + 1 != 2) as u32;
+        ctx.ret32(24)
+    }
+
+    #[test]
+    fn enum_connections_reports_stock_providers() {
+        let mut ctx = context();
+        crate::kernel32::ensure_test_state();
+        {
+            let mut k32 = crate::kernel32::lock();
+            k32.process_heap = crate::heap::Heap::new(0x1000, 0x1000);
+        }
+        ctx.blocks = Box::leak(vec![(0x2000u32, record_connection as ContFn)].into_boxed_slice());
+
+        // EnumConnections(this, app, cb, ctx, flags=1): two of the four stock
+        // providers arrive before the callback's FALSE stops the walk.
+        call_raw(
+            &mut ctx,
+            directplay::EnumConnections,
+            &[0x100, 0, 0x2000, 0xbeef, 1],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u32>(0x3000), 2);
+        assert_eq!(ctx.memory.read::<u32>(0x3004), 0x36e9_5ee0); // TCPIP
+        assert_eq!(ctx.memory.read::<u32>(0x3008), 0x685b_c400); // IPX
+        for i in 0..2u32 {
+            // 60-byte compound address whose SP chunk holds the same GUID.
+            assert_eq!(ctx.memory.read::<u32>(0x3100 + i * 4), 60);
+            assert_eq!(ctx.memory.read::<u32>(0x3200 + i * 4), 1);
+            assert_eq!(ctx.memory.read::<u32>(0x3300 + i * 4), 0xbeef);
+            assert_eq!(
+                ctx.memory.read::<u32>(0x3400 + i * 4),
+                ctx.memory.read::<u32>(0x3004 + i * 4)
+            );
+            // First four bytes of the DPNAME short-name string ("Inte"/"IPX ").
+            assert_ne!(ctx.memory.read::<u32>(0x3500 + i * 4), 0);
+        }
+        assert_eq!(&ctx.memory.bytes[0x3500..0x3504], b"Inte");
+        assert_eq!(&ctx.memory.bytes[0x3504..0x3508], b"IPX ");
+
+        // flags=0 means the same thing as DPCONNECTION_DIRECTPLAY.
+        ctx.memory.write::<u32>(0x3000, 0);
+        call_raw(
+            &mut ctx,
+            directplay::EnumConnections,
+            &[0x100, 0, 0x2000, 0xbeef, 0],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+        assert_eq!(ctx.memory.read::<u32>(0x3000), 2);
+    }
+
+    #[test]
+    fn enum_connections_validates_flags_and_callback() {
+        let mut ctx = context();
+        crate::kernel32::ensure_test_state();
+        {
+            let mut k32 = crate::kernel32::lock();
+            k32.process_heap = crate::heap::Heap::new(0x1000, 0x1000);
+        }
+
+        call_raw(&mut ctx, directplay::EnumConnections, &[0x100, 0, 0, 0, 1]);
+        assert_eq!(ctx.cpu.regs.eax, 0x8007_0057); // E_INVALIDARG
+        call_raw(
+            &mut ctx,
+            directplay::EnumConnections,
+            &[0x100, 0, 0x2000, 0, 4],
+        );
+        assert_eq!(ctx.cpu.regs.eax, 0x8877_0078); // DPERR_INVALIDFLAGS
+    }
+
+    #[test]
+    fn initialize_connection_accepts_a_stock_provider_address() {
+        let mut ctx = context();
+        crate::kernel32::ensure_test_state();
+        {
+            let mut k32 = crate::kernel32::lock();
+            k32.process_heap = crate::heap::Heap::new(0x1000, 0x1000);
+        }
+        // {TotalSize:4=60, ServiceProvider:16=TCP/IP} at 0x2000.
+        write_guid(&mut ctx, 0x2000, &directplay::DPAID_TOTALSIZE);
+        ctx.memory.write::<u32>(0x2010, 4);
+        ctx.memory.write::<u32>(0x2014, 60);
+        write_guid(&mut ctx, 0x2018, &directplay::DPAID_SERVICEPROVIDER);
+        ctx.memory.write::<u32>(0x2028, 16);
+        write_guid(&mut ctx, 0x202c, &directplay::DPSPGUID_TCPIP);
+        call_raw(
+            &mut ctx,
+            directplay::InitializeConnection,
+            &[0x100, 0x2000, 0],
+        );
+        assert_eq!(ctx.cpu.regs.eax, S_OK);
+
+        // An unknown provider cannot be loaded; a malformed blob is invalid.
+        write_guid(&mut ctx, 0x202c, &IID_IUnknown);
+        call_raw(
+            &mut ctx,
+            directplay::InitializeConnection,
+            &[0x100, 0x2000, 0],
+        );
+        assert_eq!(ctx.cpu.regs.eax, 0x8877_0154); // DPERR_UNAVAILABLE
+        call_raw(
+            &mut ctx,
+            directplay::InitializeConnection,
+            &[0x100, 0x2004, 0],
+        );
+        assert_eq!(ctx.cpu.regs.eax, 0x8007_0057); // E_INVALIDARG
     }
 }

@@ -1400,3 +1400,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: replay is fully verified (record + playback +
   results-screen reachable); the `.rpl` save is unreachable dead code —
   remaining backlog is environmental/external content.
+- 2026-09-16 DirectPlay provider enumeration populates the multiplayer
+  connection list: What: `EnumConnections` was a DP_OK stub that never
+  invoked the game's callback (`0x5723C0`), so the SESSIONS screen's
+  connection radios were empty. It now reports the four stock providers a
+  retail dplayx registers (TCP/IP, IPX, Modem, Serial — the exact GUIDs in
+  the game's `0x5B64xx` match table), each with a compound-address blob
+  ({DPAID_TotalSize,DPAID_ServiceProvider} chunks, 60 bytes) and a DPNAME
+  name. The screen now lists MSN GAMING ZONE/IPX/TCP/IP/SERIAL CABLE/MODEM;
+  `InitializeConnection` parses the blob's SP chunk, accepts the four known
+  GUIDs (game logs `DPLAY: Initializing using IPX Connection For
+  DirectPlay`), and rejects unknown/malformed blobs. Also fixed the
+  mislabeled `DPERR_UNAVAILABLE` constant (0x00FA is DPERR_USERCANCEL;
+  0x0154 is real — the game compares against it). Repro: headless run +
+  `THESEUS_INJECT_VKEY=0x28,0x28,0x0d` + `winapi::dplayx=debug` on /tmp/mm2g
+  -> `EnumConnections cb=0x5723c0`, `InitializeConnection addr=...` DP_OK,
+  populated radios in the frame dump. Change:
+  `win32/winapi/src/dplayx.rs`, `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next: session
+  create/join (Open/CreatePlayer/EnumPlayers) needs a transport; probe what
+  HOST/JOIN clicks call to scope a local-session emulation, else the
+  backlog stays environmental/external.
