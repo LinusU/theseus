@@ -1557,3 +1557,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: soak sweep for warnings on less-traveled paths
   (crash course, results, damage states).
+- 2026-09-17 race-record save path verified by content diff: What: the
+  records table `players/london/amateur.dat` in the scratch install
+  differs from the pristine `game/` copy (263 bytes, md5 `b92d..` vs
+  `2285..`) and its mtime (Sep 16 20:02) falls inside a Theseus RIDE
+  session that reached results — so finishing a race writes the
+  leaderboard `.dat` under Theseus. The records screen's read side was
+  already traced: `0x40dbd0` enumerates `players\<city>\<name>.rec`
+  (sprintf `0x5c280c`) per player for RACE RECORDS. Attempts to watch a
+  fresh write live were inconclusive: `RIDE=win` parks the player on the
+  SF checkpoint finish without ending the race (the plant-ahead skips
+  physically entering the last checkpoint trigger), and a London circuit
+  leader laps too slowly to finish inside the run window — RIDE reaches
+  results reliably only on courses it has before. Repro: `md5`/`stat` on
+  `players/london/amateur.dat` across `game/` and the scratch copy.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: crash-course/results soak at warn level; physical
+  input stays open (needs AX trust).
