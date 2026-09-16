@@ -1588,3 +1588,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   frames. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
   files, whitespace)`. Next: ambient city systems (cable cars/subways/
   drawbridge motion); long stress soak.
+- 2026-09-17 ambient city life verified in-race; roam parked-spawn quirk:
+  What: a London roam spawned the cab PARKED at the curb in front of
+  Covent Garden station (authentic MM2 cruise spawn — the game drops you
+  at a roadside parking spot, not mid-lane). Across flips 1800/2100/2700
+  the ambient road traffic visibly repositions — turquoise `va_*` sedans,
+  vans, and a truck drive the lanes and queue — and a sidewalk pedestrian
+  moved between frames, so aiMap ambient traffic + pedestrians flow on
+  the road network in-race. The player car stayed at (-540,-688): the
+  parked spawn faces the building at an angle, so a blind throttle hold
+  just grinds it into the wall — a spawn-geometry quirk, not an input
+  defect (the SF roam spawned on-road and drove fine; brake/reverse is
+  separately proven). Repro: `62,73@25s` London roam + `RPL_PROBE` +
+  `0x26@80s+30s` on /tmp/mm2g -> `GAMETYPE: roam`, traffic motion across
+  frames. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)`. Next: long stress soak; remaining items are
+  environmental (physical input needs AX trust) or external content.
