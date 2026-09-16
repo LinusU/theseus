@@ -1168,3 +1168,36 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files, whitespace)` (doc-only). Next: none —
   file under known-benign diagnostics alongside the room-count and
   `datParser` token warnings; not an emulation defect.
+- 2026-09-16 Enter crash reproduced headless — deferred-registry UAF
+  mechanism pinned: What: the post-race/in-race `jmp to null ptr` is now
+  reproducible headless (3/3 runs; two with byte-identical guest
+  addresses) via a RIDE run + GO DRIVE click + Enter spam. Mechanism
+  (fully traced): the scheduler's secondary node list
+  (`[embedded+0x18]`, drained by `x5a11b0` on overflow) held a ~0xC0-byte
+  object (`0x6243edc`) instead of a >=0xCC callback node — the slot was
+  previously a texture buffer (memcpy pixel writes), ran through the
+  heap freelist (`x5769xx`), then was reused as a live entry self-linked
+  at +0/+4. An entry's owner field `+0xC` pointed at it, so `x59ff10`
+  treated it as a node and `x5a11b0` inserted it into the secondary
+  list; `x5a0650` then read `element+0xC8`, which is out-of-bounds for a
+  ~0xC0-byte object, picking up an adjacent param block's `+8` — a
+  DirectSound COM object `0x12f6438` (vtable `0x102c`, `+0x30`=0) — and
+  `x5a27b0` called `[+0x30]` = 0. So this is a use-after-free /
+  dangling callback-owner reference: a node was freed while a scheduled
+  entry still referenced it (`entry+0xC`), and its slot was reused. The
+  ownership/list/heap code is faithful generated guest code and the
+  heap region is the game's own `VirtualAlloc`, so the defect is in the
+  guest's object-lifetime ordering, not shared Theseus handling — it
+  reads as a latent MM2 UAF that the null page surfaces where retail's
+  heap would keep the freed node valid long enough for the OOB read to
+  hit benign data. Repro: `THESEUS_RIDE` + checkpoint-SF clicks
+  (`62,133@25000;490,220@33000;480,240@35000;535,447@43000;530,440@
+  45000;520,450@50000;520,450@53000;520,450@56000`) + `0x0d` every 5 s
+  from 60–180 s -> `jmp to null ptr`. Change: `runtime/src/memory.rs`
+  (added `THESEUS_WATCH_MEMVAL` value-watch diagnostic),
+  `win32/winapi/src/ddraw/ddraw.rs` (added `THESEUS_RIDE=dnf` lose-the-
+  race mode to the RIDE harness), `doc/mm2-progress.md`. Check: `check.sh:
+  OK (fmt 2 files, clippy+test runtime winapi, build mm2, whitespace)`.
+  Next: find the exact free-without-unlink / dangling-owner site
+  (entry whose `+0xC` outlives its node) to confirm a Theseus-visible
+  divergence vs an authentic latent bug; no null guard — that masks it.

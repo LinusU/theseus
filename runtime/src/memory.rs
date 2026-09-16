@@ -14,6 +14,11 @@ pub struct Memory<'a> {
     /// address together with the source call site. Set from the
     /// `THESEUS_WATCH_MEM` environment variable (hex or decimal).
     pub watch: u32,
+    /// When nonzero, `write` logs each write whose value equals this u32
+    /// together with the source call site and destination address — for
+    /// chasing which site links a given pointer into a guest structure.
+    /// Set from `THESEUS_WATCH_MEMVAL` (hex or decimal).
+    pub watch_val: u32,
     /// Defensive sink for out-of-bounds `[]` indexing so guests do not
     /// panic the host.
     dummy: [u8; 1],
@@ -38,12 +43,27 @@ fn watch_addr_from_env() -> u32 {
     }
 }
 
+/// THESEUS_WATCH_MEMVAL selects a written *value* to log (for chasing which
+/// site links a given pointer into a guest structure, when
+/// THESEUS_WATCH_MEM only covers the destination address).
+fn watch_val_from_env() -> u32 {
+    let Ok(var) = std::env::var("THESEUS_WATCH_MEMVAL") else {
+        return 0;
+    };
+    let var = var.trim();
+    match var.strip_prefix("0x").or_else(|| var.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
+        None => var.parse::<u32>().unwrap_or(0),
+    }
+}
+
 impl<'a> Memory<'a> {
     pub fn new(bytes: &'static mut [u8]) -> Self {
         Memory {
             bytes,
             null_page: true,
             watch: watch_addr_from_env(),
+            watch_val: watch_val_from_env(),
             dummy: [0],
         }
     }
@@ -55,6 +75,7 @@ impl<'a> Memory<'a> {
             },
             null_page: self.null_page,
             watch: self.watch,
+            watch_val: self.watch_val,
             dummy: [0],
         }
     }
@@ -119,6 +140,18 @@ impl<'a> Memory<'a> {
                 self.watch,
                 size,
                 &self.bytes[start..end],
+                std::panic::Location::caller()
+            );
+        }
+        if ok
+            && self.watch_val != 0
+            && size == 4
+            && u32::from_le_bytes(self.bytes[start..end].try_into().unwrap()) == self.watch_val
+        {
+            log::warn!(
+                "watchval {:#x} written to {:#x} (caller {})",
+                self.watch_val,
+                start,
                 std::panic::Location::caller()
             );
         }

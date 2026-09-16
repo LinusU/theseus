@@ -610,13 +610,15 @@ impl Surface {
         // every checkpoint the leader passed through, in order. With
         // THESEUS_RIDE=win the player is instead planted a few metres ahead
         // of the leader's travel direction, so it reaches every checkpoint
-        // and the finish line first. The car list head is the global at
-        // 0x6B1F60 (node+0x14 = car, node+0x2C = next; the head node's car is
-        // the player). A car's body is at car+0xB8 and its position vec3 at
-        // body+0x90; the checkpoint proximity test accepts any car within
-        // 75 m.
+        // and the finish line first. THESEUS_RIDE=dnf holds the player ~120 m
+        // short of the live route end, so the leader crosses the finish while
+        // the player is still mid-race and the run ends in GAME OVER. The car
+        // list head is the global at 0x6B1F60 (node+0x14 = car, node+0x2C =
+        // next; the head node's car is the player). A car's body is at
+        // car+0xB8 and its position vec3 at body+0x90; the checkpoint
+        // proximity test accepts any car within 75 m.
         if let Ok(mode) = std::env::var("THESEUS_RIDE") {
-            ride_leader(mem, flip_n, mode == "win");
+            ride_leader(mem, flip_n, &mode);
         }
         log::debug!(
             "flip[{flip_n}]: front={:#x} back={:#x} back.pixels={:#x} {}x{}",
@@ -717,7 +719,9 @@ fn car_pos(mem: &Memory, car: u32) -> Option<[f32; 3]> {
 /// [0x6B1DF0+0x68] (count u16 at +0x6C, stride 0x9794); each opponent object
 /// references its car at a field discovered once by scanning for a pointer to
 /// a car-shaped object (car+0xB8 = body, body+0x90 = world position).
-fn ride_leader(mem: &mut Memory, flip_n: u64, win: bool) {
+fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
+    let win = mode == "win";
+    let dnf = mode == "dnf";
     use std::sync::{LazyLock, Mutex};
     static STATE: LazyLock<Mutex<RideState>> = LazyLock::new(Mutex::default);
     let head = mem.read::<u32>(0x6b1f60);
@@ -887,8 +891,18 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, win: bool) {
     }
     // Walk the player forward along the route one point per flip; unlike a
     // fixed trail-behind, this keeps the player moving through checkpoints
-    // even after the leader parks at the finish.
-    let Some(&pos) = state.route.get(state.pi) else {
+    // even after the leader parks at the finish. In dnf mode the walk index
+    // is clamped ~60 samples (≈120 m at one sample per 2 m travelled) short
+    // of the live route end: while the leader moves the route keeps growing
+    // so the player keeps racing, but once the leader parks at the finish the
+    // player stalls outside the 75 m checkpoint radius and the leader's
+    // finish ends the player's race in GAME OVER.
+    let cap = if dnf {
+        state.route.len().saturating_sub(60)
+    } else {
+        usize::MAX
+    };
+    let Some(&pos) = state.route.get(state.pi.min(cap)) else {
         if dump {
             log::warn!(
                 "RIDE[{flip_n}] no-route opps={} opp_cnt={opp_cnt} \
