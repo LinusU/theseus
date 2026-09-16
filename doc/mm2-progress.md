@@ -1525,3 +1525,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
   Next: in-race SFX wav; missing-sample doc correction (3 names, all
   authentic); soak sweep.
+- 2026-09-17 missing-sample list is 3 names, all authentic content
+  quirks: What: besides `aud\aud22\UIreplay.22k`, the sound init warns
+  on `impacts\caroncobble.22k` (archive ships `surfaces\caroncobble.
+  22k.wav` — the request's subdir is genuinely wrong) and
+  `surfaces\skidflagstone.22k` (archive ships `skidflagstone1.22k.wav` —
+  the requested name lacks the digit). The agesound create path
+  (`0x50de70`) builds one `aud\<bank>\<name><ext>` string via sprintf
+  from the bank's subdir + the CSV row's literal name and warns once on
+  failure; the only fallback is the with/without-extension retry in the
+  sibling builder (`0x50e4xx`), so retail logs the same three misses.
+  `doc/mm2.md`'s "the one sample" note updated to list all three.
+  Repro: `Could not create ...` warns in any run +
+  `strings -a mm2aud.ar | grep <name>` shows only the differently-named
+  members. Change: `doc/mm2.md`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)`. Next: in-race SFX wav;
+  soak sweep for warnings on less-traveled paths.

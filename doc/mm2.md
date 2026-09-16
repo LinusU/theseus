@@ -251,8 +251,13 @@ Warnings that really are content or game-side:
 - `.CHK` checksum caches next to the `.AR` archives, which the loader looks
   for but does not require (including the game's own `MM2AUD.CHKHK`
   name-mangling bug).
-- `aud\aud22\UIreplay.22k`: the one sample the game asks for that the
-  archive does not contain.
+- Three `aud\aud22\` samples the game asks for that the archive does not
+  contain under the requested name: `UIreplay.22k`,
+  `impacts\caroncobble.22k` (ships as `surfaces\caroncobble.22k.wav`),
+  and `surfaces\skidflagstone.22k` (ships as `skidflagstone1.22k.wav`).
+  The agesound create path (`0x50de05`..) builds one
+  `aud\<bank>\<name><ext>` string per request and warns once on failure —
+  no variant/subdir fallback — so retail logs the same three misses.
 - `nodeGetBitmap` misses for `ulock_amvpcab`, `vpcab_desc`, and
   `ama_rank_desc`: those bitmaps are absent from `mm2tex.ar`, but the game
   then draws the panel text itself with `DrawTextA` into a DirectDraw
