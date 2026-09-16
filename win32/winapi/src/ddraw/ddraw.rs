@@ -670,6 +670,9 @@ struct RideState {
     start: Option<[f32; 3]>,
     /// Full per-car path history, used to splice a new leader's path in.
     paths: std::collections::HashMap<u32, Vec<[f32; 3]>>,
+    /// Last flip each car's path grew; a car not seen moving recently is
+    /// stalled and should not be picked as the route leader.
+    moved_at: std::collections::HashMap<u32, u64>,
     /// Merged leading-edge route the player walks through.
     route: Vec<[f32; 3]>,
     /// Player's index into `route`; advances one point per flip.
@@ -766,10 +769,12 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
             );
         }
     }
-    // Sample every opponent's position and pick the one furthest from the
-    // start point (the pack leader). Only candidates that have moved at all
-    // are eligible, so parked cars never win over a mover.
-    let mut best: Option<(u32, f32)> = None;
+    // Sample every opponent's position and pick the leader. A parked or
+    // crashed car can sit far from the start without racing, so displacement
+    // alone follows a stalled car off-course; prefer the car that has
+    // traveled the longest path AND is still moving (its path grew within the
+    // last ~240 flips), which keeps the route advancing toward the finish.
+    let mut best: Option<(u32, usize)> = None;
     for &opp in &opps {
         let Some(field) = state.car_field else { break };
         let car = mem.read::<u32>(opp.wrapping_add(field));
@@ -779,17 +784,26 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
         if car == player_car {
             continue;
         }
-        let path = state.paths.entry(car).or_default();
-        if path.last().is_none_or(|l| dist2(*l, pos) > 4.0) {
-            path.push(pos);
-        }
-        let Some(start) = state.start else {
-            state.start = Some(pos);
-            continue;
+        let grew = {
+            let path = state.paths.entry(car).or_default();
+            let grew = path.last().is_none_or(|l| dist2(*l, pos) > 4.0);
+            if grew {
+                path.push(pos);
+            }
+            (grew, path.len())
         };
-        let d2 = dist2(start, pos);
-        if d2 > 25.0 && best.is_none_or(|(_, s)| d2 > s) {
-            best = Some((car, d2));
+        if state.start.is_none() {
+            state.start = Some(pos);
+        }
+        if grew.0 {
+            state.moved_at.insert(car, flip_n);
+        }
+        let moving = state
+            .moved_at
+            .get(&car)
+            .is_some_and(|&t| flip_n.saturating_sub(t) < 240);
+        if moving && grew.1 > 12 && best.is_none_or(|(_, s)| grew.1 > s) {
+            best = Some((car, grew.1));
         }
     }
     // Win mode: plant the player a few metres ahead of the leader along its
@@ -884,6 +898,7 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
         );
         state.route.clear();
         state.paths.clear();
+        state.moved_at.clear();
         state.start = None;
         state.leader = None;
         state.pi = 0;
