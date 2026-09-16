@@ -1421,3 +1421,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   create/join (Open/CreatePlayer/EnumPlayers) needs a transport; probe what
   HOST/JOIN clicks call to scope a local-session emulation, else the
   backlog stays environmental/external.
+- 2026-09-16 IDirectPlayLobby3A::CreateCompoundAddress serializes provider
+  address elements: What: the game's connect path (`x570180` =
+  netmgr->ConnectProvider) CoCreates the lobby, builds a
+  DPCOMPOUNDADDRESSELEMENT array ({DPAID_ServiceProvider,16,&spGUID} plus a
+  provider chunk — DPAID_INet host string for TCP/IP, DPAID_Modem/DPAID_Phone
+  for modem, DPAID_ComPort for serial — verified byte-for-byte against the
+  GUID table at `0x5B6320..0x5B639C`), calls CreateCompoundAddress(NULL) for
+  a DPERR_BUFFERTOOSMALL size query, retries with the buffer, then calls
+  `InitializeConnection` on the DP object directly (not lobby Connect). The
+  stub returned E_FAIL so TCP/IP/Modem/Serial connects died at the size
+  query; now the serializer emits the {TotalSize,…} chunk stream like
+  DPL_CreateCompoundAddress (ANSI interface rejects the *W chunk GUIDs),
+  and InitializeConnection accepts the resulting blob. Repro: unit test
+  `create_compound_address_serializes_elements` covers the size query,
+  undersized buffer, and blob layout. Reaching it in-game needs a
+  non-IPX/Modem radio pick, which the custom sessions list does not accept
+  from injected clicks (host/join paths verified only through the IPX
+  auto-init). Change: `win32/winapi/src/dplayx.rs`, `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: Open/SecureOpen+CreatePlayer for an actual session
+  (needs a session object model — no transport, would be local-only);
+  sessions list already polls EnumSessions -> empty.

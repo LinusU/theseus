@@ -492,23 +492,89 @@ pub mod IDirectPlayLobby3A {
         E_FAIL
     }
 
+    /// CreateCompoundAddress(this, lpElements, dwElementCount, lpAddress,
+    /// lpdwAddressSize): serializes a DPCOMPOUNDADDRESSELEMENT array into a
+    /// compound-address blob — a DPAID_TotalSize chunk then one
+    /// {guidDataType, dwDataSize, data} chunk per element, matching
+    /// DPL_CreateCompoundAddress. A null lpAddress or undersized buffer
+    /// reports DPERR_BUFFERTOOSMALL with the required size, the size-query
+    /// protocol the game relies on. This is the ANSI interface, so the wide
+    /// (PhoneW/ModemW/INetW) chunk types are invalid here.
     #[win32_derive::dllexport]
     pub fn CreateCompoundAddress(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _lpElements: u32,
-        _dwElementCount: u32,
-        _lpAddress: u32,
+        lpElements: u32,
+        dwElementCount: u32,
+        lpAddress: u32,
         lpdwAddressSize: u32,
     ) -> u32 {
-        if lpdwAddressSize != 0
-            && crate::Ptr::<u32>::new(lpdwAddressSize)
-                .write(&mut _ctx.memory, 0)
-                .is_none()
+        use directplay::*;
+        const ELEM: u32 = 24; // {GUID guidDataType; DWORD dwDataSize; LPVOID lpData}
+        if lpElements == 0 || dwElementCount == 0 || dwElementCount > 64 || lpdwAddressSize == 0 {
+            return DPERR_INVALIDPARAMS;
+        }
+        if !crate::ddraw::guest_range(ctx, lpElements, dwElementCount * ELEM)
+            || !crate::ddraw::guest_range(ctx, lpdwAddressSize, 4)
         {
             return E_POINTER;
         }
-        E_FAIL
+        // Serialized data size per chunk type.
+        let mut chunks: Vec<(u32 /*element base*/, u32 /*data size*/)> =
+            Vec::with_capacity(dwElementCount as usize);
+        let mut total: u32 = 24; // TotalSize chunk header + DWORD
+        for i in 0..dwElementCount {
+            let elem = lpElements + i * ELEM;
+            let kind = ctx.memory.read::<GUID>(elem);
+            let declared = ctx.memory.read::<u32>(elem + 16);
+            let data_size = if kind == DPAID_SERVICEPROVIDER || kind == DPAID_LOBBYPROVIDER {
+                16
+            } else if kind == DPAID_PHONE || kind == DPAID_MODEM || kind == DPAID_INET {
+                declared
+            } else if kind == DPAID_PHONEW || kind == DPAID_MODEMW || kind == DPAID_INETW {
+                return DPERR_INVALIDFLAGS;
+            } else if kind == DPAID_INETPORT {
+                2
+            } else if kind == DPAID_COMPORT {
+                20
+            } else {
+                continue; // unknown chunk types are skipped
+            };
+            let Some(t) = total.checked_add(20).and_then(|t| t.checked_add(data_size)) else {
+                return DPERR_INVALIDPARAMS;
+            };
+            total = t;
+            chunks.push((elem, data_size));
+        }
+        if lpAddress == 0 || ctx.memory.read::<u32>(lpdwAddressSize) < total {
+            ctx.memory.write::<u32>(lpdwAddressSize, total);
+            return DPERR_BUFFERTOOSMALL;
+        }
+        if !crate::ddraw::guest_range(ctx, lpAddress, total) {
+            return E_POINTER;
+        }
+        ctx.memory.write::<u32>(lpdwAddressSize, total);
+        ctx.memory.write::<GUID>(lpAddress, DPAID_TOTALSIZE);
+        ctx.memory.write::<u32>(lpAddress + 16, 4);
+        ctx.memory.write::<u32>(lpAddress + 20, total);
+        let mut at = lpAddress + 24;
+        for (elem, data_size) in chunks {
+            let kind = ctx.memory.read::<GUID>(elem);
+            let src = ctx.memory.read::<u32>(elem + 20);
+            ctx.memory.write::<GUID>(at, kind);
+            ctx.memory.write::<u32>(at + 16, data_size);
+            let (src_lo, dst_lo) = (src as usize, at as usize + 20);
+            if src_lo + data_size as usize > ctx.memory.bytes.len()
+                || dst_lo + data_size as usize > ctx.memory.bytes.len()
+            {
+                return E_POINTER;
+            }
+            ctx.memory
+                .bytes
+                .copy_within(src_lo..src_lo + data_size as usize, dst_lo);
+            at += 20 + data_size;
+        }
+        DP_OK
     }
 
     #[win32_derive::dllexport]
@@ -569,12 +635,13 @@ pub mod IDirectPlayLobby3A {
 pub mod directplay {
     use super::*;
 
-    const DP_OK: u32 = S_OK;
+    pub(super) const DP_OK: u32 = S_OK;
     const DPERR_NOCONNECTION: u32 = 0x8877_00AA;
-    const DPERR_INVALIDPARAMS: u32 = 0x8007_0057; // E_INVALIDARG
-    const DPERR_INVALIDFLAGS: u32 = 0x8877_0078; // MAKE_DPHRESULT(120)
+    pub(super) const DPERR_INVALIDPARAMS: u32 = 0x8007_0057; // E_INVALIDARG
+    pub(super) const DPERR_INVALIDFLAGS: u32 = 0x8877_0078; // MAKE_DPHRESULT(120)
     const DPERR_UNAVAILABLE: u32 = 0x8877_0154; // MAKE_DPHRESULT(340)
     const DPERR_OUTOFMEMORY: u32 = 0x8877_00C8; // MAKE_DPHRESULT(200)
+    pub(super) const DPERR_BUFFERTOOSMALL: u32 = 0x8877_001e; // MAKE_DPHRESULT(30)
 
     /// `DPAID_TotalSize`: chunk carrying a DWORD with the whole blob size.
     pub(super) const DPAID_TOTALSIZE: GUID = GUID::new(
@@ -586,6 +653,66 @@ pub mod directplay {
     /// `DPAID_ServiceProvider`: chunk carrying the service-provider GUID.
     pub(super) const DPAID_SERVICEPROVIDER: GUID = GUID::new(
         0x07d9_16c0,
+        0xe0af,
+        0x11cf,
+        [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    /// `DPAID_LobbyProvider`: chunk carrying a lobby-provider GUID.
+    pub(super) const DPAID_LOBBYPROVIDER: GUID = GUID::new(
+        0x59b9_5640,
+        0x9667,
+        0x11d0,
+        [0xa7, 0x7d, 0x00, 0x00, 0xf8, 0x03, 0xab, 0xfc],
+    );
+    /// `DPAID_Phone`/`DPAID_Modem`/`DPAID_INet`: ANSI string chunks.
+    pub(super) const DPAID_PHONE: GUID = GUID::new(
+        0x78ec_89a0,
+        0xe0af,
+        0x11cf,
+        [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    pub(super) const DPAID_MODEM: GUID = GUID::new(
+        0xf6dc_c200,
+        0xa2fe,
+        0x11d0,
+        [0x9c, 0x4f, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    pub(super) const DPAID_INET: GUID = GUID::new(
+        0xc4a5_4da0,
+        0xe0af,
+        0x11cf,
+        [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    /// `DPAID_PhoneW`/`DPAID_ModemW`/`DPAID_INetW`: the wide string chunks,
+    /// invalid on the ANSI interface.
+    pub(super) const DPAID_PHONEW: GUID = GUID::new(
+        0xba5a_7a70,
+        0x9dbf,
+        0x11d0,
+        [0x9c, 0xc1, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    pub(super) const DPAID_MODEMW: GUID = GUID::new(
+        0x01fd_92e0,
+        0xa2ff,
+        0x11d0,
+        [0x9c, 0x4f, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    pub(super) const DPAID_INETW: GUID = GUID::new(
+        0xe632_32a0,
+        0x9dbf,
+        0x11d0,
+        [0x9c, 0xc1, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
+    );
+    /// `DPAID_INetPort`: a 2-byte port chunk.
+    pub(super) const DPAID_INETPORT: GUID = GUID::new(
+        0xe452_4541,
+        0x8ea5,
+        0x11d1,
+        [0x8a, 0x96, 0x00, 0x60, 0x97, 0xb0, 0x14, 0x11],
+    );
+    /// `DPAID_ComPort`: a 20-byte DPCOMPORTADDRESS chunk.
+    pub(super) const DPAID_COMPORT: GUID = GUID::new(
+        0xf2f0_ce00,
         0xe0af,
         0x11cf,
         [0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e],
@@ -1355,5 +1482,54 @@ mod tests {
             &[0x100, 0x2004, 0],
         );
         assert_eq!(ctx.cpu.regs.eax, 0x8007_0057); // E_INVALIDARG
+    }
+
+    #[test]
+    fn create_compound_address_serializes_elements() {
+        let mut ctx = context();
+        crate::kernel32::ensure_test_state();
+        {
+            let mut k32 = crate::kernel32::lock();
+            k32.process_heap = crate::heap::Heap::new(0x1000, 0x1000);
+        }
+        use directplay::*;
+        // Two elements at 0x2000: {ServiceProvider, 16, &0x2400(TCPIP)},
+        // {INet, 12, &0x2500("127.0.0.1\0")}.
+        write_guid(&mut ctx, 0x2000, &DPAID_SERVICEPROVIDER);
+        ctx.memory.write::<u32>(0x2010, 16);
+        ctx.memory.write::<u32>(0x2014, 0x2400);
+        write_guid(&mut ctx, 0x2018, &DPAID_INET);
+        ctx.memory.write::<u32>(0x2028, 12);
+        ctx.memory.write::<u32>(0x202c, 0x2500);
+        write_guid(&mut ctx, 0x2400, &DPSPGUID_TCPIP);
+        ctx.memory.bytes[0x2500..0x250c].copy_from_slice(b"127.0.0.1\0\0\0");
+
+        // Size query: null buffer reports the required size.
+        ctx.memory.write::<u32>(0x3000, 0);
+        assert_eq!(
+            IDirectPlayLobby3A::CreateCompoundAddress(&mut ctx, 0x100, 0x2000, 2, 0, 0x3000),
+            0x8877_001e // DPERR_BUFFERTOOSMALL
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x3000), 24 + 36 + 32);
+        // Undersized buffer reports the same.
+        ctx.memory.write::<u32>(0x3000, 10);
+        assert_eq!(
+            IDirectPlayLobby3A::CreateCompoundAddress(&mut ctx, 0x100, 0x2000, 2, 0x2800, 0x3000),
+            0x8877_001e
+        );
+        // Full buffer serializes: {TotalSize:4=92, ServiceProvider:16=TCPIP,
+        // INet:12="127.0.0.1\0"}.
+        assert_eq!(
+            IDirectPlayLobby3A::CreateCompoundAddress(&mut ctx, 0x100, 0x2000, 2, 0x2800, 0x3000),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2800 + 20), 92); // TotalSize data
+        assert_eq!(
+            directplay::find_service_provider(&mut ctx, 0x2800),
+            Some(DPSPGUID_TCPIP)
+        );
+        // INet chunk at 0x283C: {guid, dwDataSize=12} then the string.
+        assert_eq!(ctx.memory.read::<u32>(0x283c + 16), 12);
+        assert_eq!(&ctx.memory.bytes[0x2850..0x285c], b"127.0.0.1\0\0\0");
     }
 }
