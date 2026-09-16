@@ -1282,3 +1282,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   REPLAY click (event 0x10) or the screen-4 0xA autosave to verify a
   `.rpl` write + playback; the RIDE=win race is route-timing sensitive
   (two runs stalled `no-route` before results).
+- 2026-09-16 replay PLAYBACK verified end-to-end: What: poking the
+  manager's start-request byte `+0x1A=1` mid-race (new
+  `THESEUS_RPL_PLAY=<flip>` poke) drives the full replay path — the next
+  Update calls `x406ea0`, sets `+0x18` playing, reopens `c:\debug.log` in
+  read mode (`strm flag=1`), and walks the `0x5DFD28` input ring
+  (`cur` 0x13->0x26b, `cnt` 1->12) while `x4a0da0` applies each frame to
+  the registered child. The player car snapped back to the race spawn
+  `(-1164,65,-403)` and re-drove the recorded run
+  (`-1245,-1657,-1939,-1711` vs recorded `-1219,-1618,-1950,-1735`)
+  with zero live input — deterministic input-replay works under Theseus.
+  So the subsystem is functional both directions; only its UI wiring is
+  dead: the results-screen ctor builds widgets for events
+  0xA/0xB/0xD/0xE only (the 4 drawn buttons RESTART/NEXT/RACEMENU/EXIT)
+  and no widget emits 0x10, so `SaveReplay`/playback-start is
+  unreachable — an authentic cut feature, not an emulation gap. Repro:
+  `THESEUS_RPL_PLAY=1900` + `0x26@105000+40000` hold + checkpoint-SF
+  clicks on /tmp/mm2g -> `RPL-PLAY[1900] poked`, `f18=1`, car re-drives
+  its recorded line. Change: `win32/winapi/src/ddraw/ddraw.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: optional `.rpl`
+  save-path exercise (needs the event-0x10 path — no reachable trigger);
+  replay item otherwise closed.

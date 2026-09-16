@@ -651,6 +651,38 @@ impl Surface {
                     mem.read::<u8>(0x6a2d00),
                     mem.read::<u32>(mgr + 0x8),
                 );
+                // Player car position (same layout as ride_leader's walk:
+                // head node 0x6B1F60 -> +0x14 car -> +0xB8 body -> +0x90 pos).
+                let head = mem.read::<u32>(0x6b1f60);
+                if head != 0 {
+                    let car = mem.read::<u32>(head + 0x14);
+                    let body = if car != 0 {
+                        mem.read::<u32>(car + 0xb8)
+                    } else {
+                        0
+                    };
+                    if body != 0 {
+                        let x = mem.read::<f32>(body + 0x90);
+                        let y = mem.read::<f32>(body + 0x94);
+                        let z = mem.read::<f32>(body + 0x98);
+                        log::warn!("RPL[{flip_n}] car={car:#x} pos=({x:.0},{y:.0},{z:.0})");
+                    }
+                }
+            }
+        }
+        // THESEUS_RPL_PLAY=<flip> pokes the manager's start-playback request
+        // byte (+0x1A) once, as if the unreachable results-screen REPLAY
+        // action had fired: the next Update enters +0x18 playback, reopens
+        // the debug stream for reading, and replays the recorded input ring
+        // through the registered child. If the car then drives itself with
+        // no input, replay playback works end to end.
+        if let Ok(at) = std::env::var("THESEUS_RPL_PLAY")
+            && flip_n == at.parse::<u64>().unwrap_or(u64::MAX)
+        {
+            let mgr = mem.read::<u32>(0x626228);
+            if mgr != 0 {
+                mem.write::<u8>(mgr + 0x1a, 1);
+                log::warn!("RPL-PLAY[{flip_n}] +0x1A=1 poked on {mgr:#x}");
             }
         }
         log::debug!(
