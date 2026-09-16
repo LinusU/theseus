@@ -685,6 +685,39 @@ impl Surface {
                 log::warn!("RPL-PLAY[{flip_n}] +0x1A=1 poked on {mgr:#x}");
             }
         }
+        // THESEUS_RPL_EVENT=<flip> posts the results screen's REPLAY action
+        // (event 0x10) into the menu's pending-event field the same way a
+        // button click would: the active screen is the results class when
+        // [[0x6AF10C]+0x34] has vtable 0x5AFB44, its event source is
+        // [screen+0x1C], and [src+0x74] is the pending event. The handler
+        // gates on [[src+0xBC]+0x44]==0 (replay-available flag) and then
+        // runs sprintf("%slast.rpl") + SaveReplay("last") + set +0x1A, so
+        // one poke exercises the whole save+playback path the shipped UI
+        // can no longer reach.
+        if std::env::var("THESEUS_RPL_EVENT").is_ok() && flip_n.is_multiple_of(240) {
+            let screen = mem.read::<u32>(mem.read::<u32>(0x6af10c) + 0x34);
+            if screen != 0 && mem.read::<u32>(screen) == 0x5afb44 {
+                let src = mem.read::<u32>(screen + 0x1c);
+                let gate = if src != 0 {
+                    let sub = mem.read::<u32>(src + 0xbc);
+                    if sub != 0 {
+                        mem.read::<u32>(sub + 0x44)
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                };
+                log::warn!(
+                    "RPL-EVT[{flip_n}] screen={screen:#x} src={src:#x} gate={gate:#x} ev={:#x}",
+                    mem.read::<u32>(src + 0x74)
+                );
+                if gate == 0 && mem.read::<u32>(src + 0x74) == 0 {
+                    mem.write::<u32>(src + 0x74, 0x10);
+                    log::warn!("RPL-EVT[{flip_n}] posted event 0x10 (REPLAY)");
+                }
+            }
+        }
         log::debug!(
             "flip[{flip_n}]: front={:#x} back={:#x} back.pixels={:#x} {}x{}",
             self.addr,
@@ -927,18 +960,23 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
                 }
             }
             _ => {
-                let last = *state.route.last().unwrap_or(&player_pos);
+                // Anchor the splice at the player's current position, not the
+                // route end: the new leader's path continues from wherever it
+                // passed nearest the player, so the merged route still covers
+                // the checkpoints ahead of the player in order.
                 let j = lpath
                     .iter()
                     .enumerate()
                     .min_by(|(_, a), (_, b)| {
-                        dist2(**a, last)
-                            .partial_cmp(&dist2(**b, last))
+                        dist2(**a, player_pos)
+                            .partial_cmp(&dist2(**b, player_pos))
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 let tail: Vec<[f32; 3]> = lpath[j..].to_vec();
+                let pi = state.pi;
+                state.route.truncate(pi);
                 if dump {
                     log::warn!(
                         "RIDE[{flip_n}] splice leader={leader:#x} \
@@ -983,7 +1021,35 @@ fn ride_leader(mem: &mut Memory, flip_n: u64, mode: &str) {
         usize::MAX
     };
     let Some(&pos) = state.route.get(state.pi.min(cap)) else {
-        if dump {
+        // The leader has parked (route exhausted). Its final position sits
+        // just short of or exactly on the finish trigger — keep stepping the
+        // player a couple of metres per flip along the leader's final
+        // direction so the player rolls through the finish line instead of
+        // stalling on the last recorded sample.
+        if !dnf && state.route.len() >= 2 && state.pi - state.route.len() < 40 {
+            let a = state.route[state.route.len() - 2];
+            let b = *state.route.last().unwrap();
+            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let len = d[0].hypot(d[1]).hypot(d[2]).max(0.001);
+            let step = 2.0 * (state.pi - state.route.len() + 1) as f32;
+            let pos = [
+                b[0] + d[0] / len * step,
+                b[1] + d[1] / len * step,
+                b[2] + d[2] / len * step,
+            ];
+            state.pi += 1;
+            mem.write::<f32>(player_body + 0x90, pos[0]);
+            mem.write::<f32>(player_body + 0x94, pos[1]);
+            mem.write::<f32>(player_body + 0x98, pos[2]);
+            if dump {
+                log::warn!(
+                    "RIDE[{flip_n}] overrun pos=({:.0},{:.0},{:.0})",
+                    pos[0],
+                    pos[1],
+                    pos[2]
+                );
+            }
+        } else if dump {
             log::warn!(
                 "RIDE[{flip_n}] no-route opps={} opp_cnt={opp_cnt} \
                  pi={} route={} player_car={player_car:#x} \

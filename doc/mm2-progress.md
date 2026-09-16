@@ -1304,3 +1304,29 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`. Next: optional `.rpl`
   save-path exercise (needs the event-0x10 path — no reachable trigger);
   replay item otherwise closed.
+- 2026-09-16 RIDE harness splice/overrun + results-screen event probe:
+  What: two `THESEUS_RIDE` route-walk fixes for reaching EVENT RESULTS —
+  on a leader change the splice now anchors at the player's position and
+  truncates the stale tail (was anchored at the route end, which let a
+  fresh leader's `lpath[j..]` skip checkpoints the player still needed,
+  stranding it at CHECK 5/7), and when the route is exhausted the player
+  keeps stepping ~2 m/flip along the leader's final heading for 40 flips
+  so it rolls through a finish line instead of freezing on the last
+  sample (was `no-route` stall). Also added `THESEUS_RPL_EVENT=1`, which
+  posts event 0x10 (REPLAY) into the results-screen menu's pending-event
+  field `[[[0x6AF10C]+0x34]+0x1C]+0x74` whenever the active screen's
+  vtable is `0x5AFB44` and its `+0x44` gate is clear — the same path a
+  button click would take. In five scripted checkpoint/blitz runs the
+  EVENT RESULTS screen never appeared (the AI leaders pile up and park
+  mid-course in the SF checkpoint race, so the route never reaches the
+  finish; a blitz loss shows the GAME OVER menu, not results), so the
+  0x10 path stays unexercised — but record+playback are already proven
+  and the save path is dead code in the shipped UI either way. Repro:
+  `THESEUS_RIDE=1`+`THESEUS_RPL_EVENT=1` checkpoint-SF runs on /tmp/mm2g
+  -> `overrun` lines fire, player reaches the leaders' park area, race
+  does not end. Change: `win32/winapi/src/ddraw/ddraw.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: replay item closed;
+  the AI mid-course pile-up in the SF checkpoint race (all six leaders
+  stop ~(-1700,-800) around CHECK 5/7) may be a real gameplay blocker
+  worth probing, or ride-induced interference — undecided.
