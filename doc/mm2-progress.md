@@ -1490,3 +1490,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
   Next: unverified menu paths (RACE RECORDS, DRIVER'S STATS),
   brake/reverse, NIGHT lighting.
+- 2026-09-17 brake/reverse verified — sustained backward motion under a
+  pure Down-hold: What: the archive's "brake/reverse unverified" item was
+  a wedged-car artifact. A clean SF roam that holds ONLY Down (0x28) from
+  the standstill spawn moves the car ~700 m backward over ~24 s — spawn
+  (40,153) -> (24,178) -> (-94,294) -> (-221,417) -> (-107,587) ->
+  (-6,717), the reverse of the Up-hold direction on the same road; the
+  two `Reset!!!`s are the car reversing off the Embarcadero edge into the
+  bay and being put back, after which it keeps reversing. A stationary
+  car cannot cover ground under a brake-only input, so Down -> reverse
+  (auto-reverse at standstill) works end to end. The earlier Up-hold leg
+  of the same run confirmed braking: the car drove 85 m forward then
+  stopped under a wall before the reset. Repro: `THESEUS_RPL_PROBE=1`
+  headless + `0x28@15000,0x0d@17500` + `62,73@25000;490,220@33000;
+  480,240@35000;535,447@43000;530,440@45000` + `0x28@80000+30000` on
+  /tmp/mm2g -> `GAMETYPE: roam`, car= positions marching -x/+z. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
+  Next: NIGHT time-of-day lighting; in-race SFX; long soak warn sweep.
