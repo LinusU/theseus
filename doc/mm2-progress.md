@@ -1462,6 +1462,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   for DriverX 1`; frame shows MULTIPLAYER LOBBY with DRIVERX/LONDON CAB in
   PLAYERS and `DRIVERX HAS JOINED`. Change: `win32/winapi/src/dplayx.rs`,
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files, clippy+test
-  winapi, build mm2, whitespace)`. Next: GO DRIVE from the lobby (what
-  session/teardown the race-start path calls) and the JOIN path (SecureOpen
-  vs provider variants); no transport means remote play stays impossible.
+  winapi, build mm2, whitespace)`. Verified after: clicking GO DRIVE
+  (~530,445) in the lobby runs the race-start protocol — `Sending
+  guaranteed mesg of type 515/532/505` (accepted via SendEx) ->
+  `GAMETYPE: blitz0` -> `Loading level 'london'` -> full MC load ->
+  `Just before GameLoop` -> in-race London Cab on a blitz course
+  (PLACE 1/1, CHECK counter, countdown, checkpoint gantry, minimap) with
+  no panic and no missing.txt; race-start broadcasts 502/527/510/503
+  post-GameLoop. JOIN calls `EnumSessions` -> honest empty list ->
+  `StopSessionsAsynch done.` (no remote sessions exist). Next: remote
+  play needs a real transport (IPX/UDP emulation) — out of scope; the
+  single-process multiplayer surface is otherwise closed.
