@@ -1473,3 +1473,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `StopSessionsAsynch done.` (no remote sessions exist). Next: remote
   play needs a real transport (IPX/UDP emulation) — out of scope; the
   single-process multiplayer surface is otherwise closed.
+- 2026-09-17 SF checkpoint AI "pile-up" resolved — it's the finish park:
+  What: a plain (no-RIDE) SF checkpoint race under the opponent-position
+  probe shows all 6 opponents racing the course and converging on a
+  tight ~15 m cluster at ~(-1766,-822) around flip 1560-1680, then
+  sitting perfectly parked through flip 5640+ while the player's race
+  runs on — the same finish-and-park pattern verified for London, not
+  a mid-course stall. The earlier "leaders pile up mid-course" read was
+  the post-finish park plus the RIDE gate-registration limitation; the
+  leader's recorded path does reach the finish (a prior SF checkpoint
+  ride finished 2nd, and OPPONENT FINISHED banners were seen mid-race).
+  Repro: `THESEUS_RPL_PROBE=1` headless + `0x28@15000,0x0d@17500` +
+  `62,133@25000;490,220@33000;480,240@35000;535,447@43000;530,440@45000`
+  on /tmp/mm2g -> `GAMETYPE: race0`, `Loading level 'sf'`, opps frozen
+  at (-1776,-822)..(-1762,-827) flip ~1680 onward. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, whitespace)`.
+  Next: unverified menu paths (RACE RECORDS, DRIVER'S STATS),
+  brake/reverse, NIGHT lighting.
