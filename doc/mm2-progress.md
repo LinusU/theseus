@@ -1237,3 +1237,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   (fmt 1 files, build mm2, whitespace)`. Next: the deferred-registry
   blocker is closed; resume the backlog (replay record probe, DirectPlay
   providers, live race capture, ICD comparison).
+- 2026-09-16 tc gather hangs forever on an in-code `--extern`: What: the
+  first `sched_demote` retranslate never finished — `scan_gaps_for_prologues`
+  re-adds every `55 8b ec`/`55 89 e5` byte pattern found in an uncovered gap
+  each round without checking `blocks`/`invalid`, and an `Extern` block
+  counts in `blocks` but not `covered_ranges`, so the prologue byte at
+  0x5a11b0 stayed in a gap forever and the scan loop spun re-adding then
+  re-skipping it. (The earlier "translate is just slow" was this same hang —
+  a debug build sat in `covered_ranges` sorting for 85+ min; a fast build
+  reached 127 min.) Any extern or permanently-invalid prologue address in
+  the code section triggers it. Fix: `tc/src/gather/mod.rs`
+  `scan_gaps_for_prologues` now skips candidate addresses already in
+  `blocks` or `invalid`. With the guard the full translate completes in
+  ~22 s (fast profile); the canonical output wires `call 0x5a11b0` to
+  `Cont(crate::externs::sched_demote)` and decodes the shared body from
+  `0x5a11f1`. Repro: `target/fast/tc --extern 5a11b0=sched_demote ...`
+  previously never returned; now `generated in out/mm2` in 22 s and a
+  headless RIDE+Enter run on the canonical build is clean. Change:
+  `tc/src/gather/mod.rs`, `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 1 files, clippy+test tc, translate, build mm2, whitespace)`. Next:
+  none — both fixes verified on the canonical pipeline.

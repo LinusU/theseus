@@ -456,6 +456,14 @@ impl<'a> Traverse<'a> {
                 );
                 if prologue {
                     let addr = gap.start + i as u32;
+                    // Non-Instrs blocks (externs, stdcall shims) occupy
+                    // `blocks` without covering the range, so a prologue at
+                    // such an address stays in a gap forever; re-adding it
+                    // every round would spin the scan loop. The same holds
+                    // for addresses already proven invalid.
+                    if self.blocks.contains_key(&addr) || self.queue.invalid.contains(&addr) {
+                        continue;
+                    }
                     self.queue.add_candidate(self.module.local_addr(addr));
                 }
             }
