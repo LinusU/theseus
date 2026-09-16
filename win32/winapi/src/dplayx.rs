@@ -1203,16 +1203,14 @@ pub mod directplay {
         _lpguidInstance: u32,
         lpEnumPlayersCallback: u32,
         lpContext: u32,
-        dwFlags: u32,
+        _dwFlags: u32,
     ) -> u32 {
         if lpEnumPlayersCallback < 0x1000 {
             return DPERR_INVALIDPARAMS;
         }
-        if dwFlags & !0x400 != 0 {
-            // Only DPENUMPLAYERS_ALL/GROUP/LOCAL/REMOTE are meaningful; a
-            // wholly-unknown mask is a caller bug.
-            return DPERR_INVALIDFLAGS;
-        }
+        // dwFlags only filters which players to enumerate (LOCAL/REMOTE/
+        // GROUP/ALL); with no transport every player is local, so the flag
+        // doesn't reduce the set — accept it all.
         let players: Vec<(u32, Vec<u8>, u32)> = {
             let sessions = sessions();
             let Some(session) = sessions.get(&this) else {
