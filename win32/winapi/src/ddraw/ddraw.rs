@@ -668,6 +668,45 @@ impl Surface {
                         log::warn!("RPL[{flip_n}] car={car:#x} pos=({x:.0},{y:.0},{z:.0})");
                     }
                 }
+                // Opponent car positions from the aiMap array (base
+                // [0x6B1DF0+0x68], count u16 at +0x6C, stride 0x9794) — a
+                // race where every opponent's position freezes while the
+                // timer runs means a mid-course AI stall.
+                use std::sync::{LazyLock, Mutex};
+                static CAR_FIELD: LazyLock<Mutex<Option<u32>>> = LazyLock::new(Mutex::default);
+                let opp_base = mem.read::<u32>(0x6b1df0 + 0x68);
+                let opp_cnt = mem.read::<u16>(0x6b1df0 + 0x6c) as u32;
+                if opp_base != 0 && opp_cnt > 0 {
+                    let opps: Vec<u32> = (0..opp_cnt.min(16))
+                        .map(|i| opp_base.wrapping_add(i * 0x9794))
+                        .filter(|&o| plausible_ptr(o))
+                        .collect();
+                    let mut cf = CAR_FIELD.lock().unwrap_or_else(|e| e.into_inner());
+                    if cf.is_none() {
+                        let mut best_score = 0usize;
+                        for f in (0x10..0x9794).step_by(4) {
+                            let n = opps
+                                .iter()
+                                .map(|&o| mem.read::<u32>(o.wrapping_add(f)))
+                                .filter(|&c| car_pos(mem, c).is_some())
+                                .count();
+                            if n > best_score {
+                                best_score = n;
+                                *cf = Some(f);
+                            }
+                        }
+                    }
+                    if let Some(f) = *cf {
+                        let poss: Vec<String> = opps
+                            .iter()
+                            .filter_map(|&o| {
+                                car_pos(mem, mem.read::<u32>(o.wrapping_add(f)))
+                                    .map(|p| format!("({:.0},{:.0},{:.0})", p[0], p[1], p[2]))
+                            })
+                            .collect();
+                        log::warn!("RPL[{flip_n}] opps[{}] {poss:?}", poss.len());
+                    }
+                }
             }
         }
         // THESEUS_RPL_PLAY=<flip> pokes the manager's start-playback request

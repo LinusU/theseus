@@ -1330,3 +1330,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   the AI mid-course pile-up in the SF checkpoint race (all six leaders
   stop ~(-1700,-800) around CHECK 5/7) may be a real gameplay blocker
   worth probing, or ride-induced interference — undecided.
+- 2026-09-16 AI opponents finish + park; player must finish for results:
+  What: added an opponent-position dump to `THESEUS_RPL_PROBE` (walks the
+  aiMap array `[0x6B1DF0+0x68]`, stride `0x9794`, car field auto-scanned
+  to `+0x2CC`). A plain London CHECKPOINT race (no ride, player parked)
+  showed all 4 opponents racing `(-416,-150) -> (347,105)` over ~40 s of
+  race time then freezing at `(346,108),(342,100),(342,106),(346,116)`
+  while the player's race keeps running (PLACE 5/5, CHECK 0/6, timer
+  counting to 03:01). Cross-referencing the archive's `OPPONENT N
+  FINISHED` mid-race banners: the AI completes the course and parks; the
+  race stays open waiting for the player to finish — correct behavior,
+  not an AI stall. The earlier `no-route`/`CHECK 5/7` ride stalls are a
+  probe limitation: the leader's recorded path ends at its post-finish
+  park and the player's own checkpoint sequence needs every gate hit,
+  which the path walk doesn't always cover. Repro: `THESEUS_RPL_PROBE=1`
+  + RACES->CHECKPOINT(62,130)+SELECT VEHICLE+GO DRIVE on /tmp/mm2g ->
+  `opps[4]` positions freeze at the park cluster. Change:
+  `win32/winapi/src/ddraw/ddraw.rs`, `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: replay item fully closed; a player finish needs
+  the ride to cover the checkpoint gates (their positions aren't the
+  leader's line) or a human driver — remaining backlog is
+  environmental/external.
