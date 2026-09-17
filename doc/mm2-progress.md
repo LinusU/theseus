@@ -46,9 +46,9 @@ User-requested priority backlog, in order. Open items outrank every audit:
    the near plane like real D3D, and a latched `drew_since_clear` flag
    that skipped every color Clear in-race is fixed — the frame-start
    clear now lands, so the sky renders sky-grey instead of black.
-   Remaining: a live capture on a display while a human drives —
-   activation verified (frontmost=mm2) but physical key delivery still
-   needs AX trust/a human.
+   Remaining: a live capture on a display while a human drives.
+   Activation, focus, clicks, and physical key delivery are all verified
+   on real hardware since 2026-09-17 (AX trust granted to the host).
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
@@ -1644,3 +1644,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   files, whitespace)`. Next: remaining items are environmental
   (physical input needs AX trust) or external content; a long soak adds
   only marginal signal at this point.
+- 2026-09-17 physical key delivery verified — last input item closed:
+  What: with Accessibility permission now granted to the host
+  (`AXIsProcessTrusted`=true), real CGEvent posts reach the guest.
+  `out/mm2/probe-input.sh 70` on the windowed build: `frontmost=mm2` at
+  all 17 samples, window "Midtown Madness 2" @400,193 640x512, the
+  activation sequence on both edges, and `/tmp/probe-key` posts
+  (arrows/Return/Space/Esc) produced exactly 10 WM_KEYDOWN + 10 WM_KEYUP
+  guest messages while `/tmp/probe-click 720 449` produced
+  WM_LBUTTONDOWN/UP — the first real-hardware confirmation of key
+  delivery, closing the item left open since 2026-09-14. Repro:
+  `out/mm2/probe-input.sh 70` + `/tmp/probe-key 125 126 123 124 36`,
+  `125 125 36 27 53`, `/tmp/probe-click 720 449` mid-run ->
+  `frontmost=mm2` x17, `10 WM_KEYDOWN`. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: every
+  physical-input item is closed; remaining backlog is external content,
+  DirectPlay remote transport (out of scope), or fresh blocker hunts.
