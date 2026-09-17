@@ -903,3 +903,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
   physical input still needs probe-input.sh with a human; remaining
   in-race cost is band-0 render + join stragglers.
+- 2026-09-17 NEON 4-wide span kernel for the dominant draw path: What:
+  on aarch64, `render_band` (now `render_band_sel(cmd, m, slot, simd)`)
+  routes spans through `neon::FastSpan::run` when the draw is RGB565 +
+  16-bit z + tex*diffuse modulate, no specular, and either no blend or
+  the (SRCALPHA,INVSRCALPHA)/(ONE,ONE) pairs MM2 programs — dithering is
+  vectorized too (Bayer row rotated by px&3). The kernel does 4-lane
+  barycentric/UV/diffuse/z interpolation, vector z compare and alpha
+  test, per-lane scalar texture/zbuf/rt accesses (NEON has no gather),
+  then hands the 0-3 px tail to the scalar loop. First version missed
+  every in-race draw because MM2 leaves DITHERENABLE on and
+  ALPHABLENDENABLE=1 with ONE/ONE — both are now handled, and a
+  temporary gate counter confirmed ~292M fast-path triangles in a
+  150s run. Repro: same London roam; in-race ~45-55 flips/s -> ~50-60
+  flips/s, frame dump clean. Equivalence is proven by
+  `simd_span_kernel_matches_scalar_bit_for_bit` (400 randomized
+  draws, full-memory byte compare) and
+  `neon_div255_matches_integer_divide` (exhaustive). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`. Next: scalar
+  trims or guest-side profile if the rasterizer share has dropped.
