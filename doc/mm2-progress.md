@@ -152,6 +152,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 mip/filter pick and fog factor hoisted out of the pixel
+  loop: What: `rho` (the texel-space derivative driving the mip level
+  and min/mag choice) is per-pixel only when a vertex w varies — a
+  uniform w makes it a triangle constant, and it is fully dead when no
+  mip chain exists and the min/mag filters agree. `mip_pick` now runs
+  once per triangle for both cases, and the linear-fog factor is
+  computed once per row when w is uniform (w_sum never moves along the
+  span). Repro: `cargo test -p winapi` (265) passes; London roam
+  in-race ~74-80 flips/s, same as baseline — in-race HWTNL geometry
+  has non-uniform w so the win lands mostly on RHW/menu/HUD draws and
+  unmipped textures. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: SIMD span kernel for the full per-pixel path
+  (non-uniform w, bilinear, mip select, z-test) — `render_band` is
+  ~62% of the main thread inside `Clear->flush_raster`.
 - 2026-09-17 span attributes sampled one pixel ahead of coverage: What:
   the stepped attribute accumulators (w_sum, U/V numerators, affine
   u/v, diffuse channels) were advanced before the loop body read them,

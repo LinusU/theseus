@@ -3575,6 +3575,37 @@ fn shade2(flat: bool, a: u32, b: u32, w0: f32, w1: f32) -> u32 {
         | lerp(0).min(255)
 }
 
+/// Map a texel-space derivative magnitude to the (addr, w, h) of the mip
+/// level it selects and the linear-filter flag: rho > 1 minifies (the
+/// MINFILTER choice), anything smaller magnifies. Levels past the filled
+/// chain clamp to the last uploaded mip.
+fn mip_pick(t: &RastTargets, base: (u32, u32, u32), rho: f32) -> (u32, u32, u32, bool) {
+    let (taddr, tw, th) = if rho > 0.0 && !t.tex_mips.is_empty() {
+        let lvl = rho.max(1e-9).log2().round().max(0.0) as usize;
+        if lvl == 0 {
+            base
+        } else {
+            t.tex_mips
+                .get(lvl - 1)
+                .copied()
+                .or_else(|| t.tex_mips.last().copied())
+                .unwrap_or(base)
+        }
+    } else {
+        base
+    };
+    (
+        taddr,
+        tw,
+        th,
+        if rho > 1.0 {
+            t.min_filter == 2
+        } else {
+            t.mag_filter == 2
+        },
+    )
+}
+
 static WARNED_TSS_OPS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static WARNED_TSS_ARGS: LazyLock<Mutex<HashSet<u32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -4968,6 +4999,40 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
         } else {
             0.0
         };
+        // rho collapses to a per-triangle constant when the vertex w is
+        // uniform (w_sum == a.w at every pixel, so the u,v terms in rho
+        // cancel and the all-zero-w case is always affine). It is fully
+        // dead when it can change no outcome — no mip chain and the
+        // min/mag filters agree. Pick the mip level and filter once per
+        // triangle instead of per pixel.
+        let uniform_w = a.w == b.w && b.w == c.w;
+        let tri_tex: Option<(u32, u32, u32, bool)> = if t.tex_addr != 0 {
+            if t.tex_mips.is_empty() && t.min_filter == t.mag_filter {
+                Some(mip_pick(t, base_level, 0.0))
+            } else if uniform_w {
+                let rho = uv_grad.map_or(0.0, |(du, dv, duw, dvw, _dw)| {
+                    let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
+                    if const_w != 0.0 {
+                        (duw.0 * const_w * tw)
+                            .abs()
+                            .max((dvw.0 * const_w * th).abs())
+                            .max((duw.1 * const_w * tw).abs())
+                            .max((dvw.1 * const_w * th).abs())
+                    } else {
+                        (du.0 * tw)
+                            .abs()
+                            .max((dv.0 * th).abs())
+                            .max((du.1 * tw).abs())
+                            .max((dv.1 * th).abs())
+                    }
+                });
+                Some(mip_pick(t, base_level, rho))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let dch = |d: u32| {
             (
                 ((d >> 16) & 0xff) as f32,
@@ -5055,6 +5120,14 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
             let mut dfg = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
             let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
             let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
+            // Under a uniform vertex w the row's w_sum never moves, so the
+            // linear-fog factor is a row constant; other w keeps the
+            // per-pixel evaluation.
+            let fog_f = if t.fog_linear && a.w == b.w && b.w == c.w && wsum != 0.0 {
+                Some(((t.fog_end - 1.0 / wsum) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0))
+            } else {
+                None
+            };
             for px in px_lo..=px_hi {
                 // Barycentric weights using sub-triangle areas. The
                 // stepped accumulators hold this pixel's value on loop
@@ -5170,45 +5243,32 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 let texel = if t.tex_addr != 0 {
                     // rho is the texel-space UV derivative magnitude, needed
                     // both to pick the mip level and to choose between the
-                    // magnification and minification filters.
-                    let rho = if let Some((du, dv, duw, dvw, dw)) = uv_grad {
-                        let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
-                        if persp {
-                            let iw = if const_w != 0.0 { const_w } else { 1.0 / w_sum };
-                            ((duw.0 - u * dw.0) * iw * tw)
-                                .abs()
-                                .max(((dvw.0 - v * dw.0) * iw * th).abs())
-                                .max(((duw.1 - u * dw.1) * iw * tw).abs())
-                                .max(((dvw.1 - v * dw.1) * iw * th).abs())
-                        } else {
-                            (du.0 * tw)
-                                .abs()
-                                .max((dv.0 * th).abs())
-                                .max((du.1 * tw).abs())
-                                .max((dv.1 * th).abs())
+                    // magnification and minification filters. A uniform
+                    // vertex w makes it a per-triangle constant (tri_tex).
+                    let (taddr, tw, th, linear) = match tri_tex {
+                        Some(sel) => sel,
+                        None => {
+                            let rho = if let Some((du, dv, duw, dvw, dw)) = uv_grad {
+                                let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
+                                if persp {
+                                    let iw = if const_w != 0.0 { const_w } else { 1.0 / w_sum };
+                                    ((duw.0 - u * dw.0) * iw * tw)
+                                        .abs()
+                                        .max(((dvw.0 - v * dw.0) * iw * th).abs())
+                                        .max(((duw.1 - u * dw.1) * iw * tw).abs())
+                                        .max(((dvw.1 - v * dw.1) * iw * th).abs())
+                                } else {
+                                    (du.0 * tw)
+                                        .abs()
+                                        .max((dv.0 * th).abs())
+                                        .max((du.1 * tw).abs())
+                                        .max((dv.1 * th).abs())
+                                }
+                            } else {
+                                0.0
+                            };
+                            mip_pick(t, base_level, rho)
                         }
-                    } else {
-                        0.0
-                    };
-                    let (taddr, tw, th) = if rho > 0.0 && !t.tex_mips.is_empty() {
-                        let lvl = rho.max(1e-9).log2().round().max(0.0) as usize;
-                        if lvl == 0 {
-                            base_level
-                        } else {
-                            t.tex_mips
-                                .get(lvl - 1)
-                                .copied()
-                                .or_else(|| t.tex_mips.last().copied())
-                                .unwrap_or(base_level)
-                        }
-                    } else {
-                        base_level
-                    };
-                    // rho > 1 is minifying (MINFILTER), <= 1 magnifying.
-                    let linear = if rho > 1.0 {
-                        t.min_filter == 2
-                    } else {
-                        t.mag_filter == 2
                     };
                     if linear {
                         sample_texel_linear(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
@@ -5246,8 +5306,9 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 // FOGSTART keep full color, objects past FOGEND become fog.
                 let mut rgb = (r, g, bl);
                 if t.fog_linear && w_sum != 0.0 {
-                    let dist = 1.0 / w_sum;
-                    let f = ((t.fog_end - dist) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0);
+                    let f = fog_f.unwrap_or_else(|| {
+                        ((t.fog_end - 1.0 / w_sum) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0)
+                    });
                     let mix = |c: u8, fc: u8| (c as f32 * f + fc as f32 * (1.0 - f)) as u8;
                     rgb = (
                         mix(rgb.0, t.fog_rgb.0),
