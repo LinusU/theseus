@@ -4510,6 +4510,10 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
     let (zbuf_addr, zbuf_mask, zstride, stride) =
         (cmd.zbuf_addr, cmd.zbuf_mask, cmd.zstride, cmd.stride);
     let probe = ENV_KNOBS.probe;
+    // Per-pixel debug accounting accumulates locally and publishes once per
+    // band so the hot loop does no atomic traffic.
+    let mut written = 0u32;
+    let mut last = 0u32;
     for [a, b, c] in &cmd.tri_verts {
         let (a, b, c) = (*a, *b, *c);
 
@@ -4818,11 +4822,11 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
 
                 // An alpha-tested-out fragment leaves color and depth alone.
                 if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
-                    if !cmd.probe_hit.load(Ordering::Relaxed)
+                    if let Some((x, y, w, h)) = probe
+                        && !cmd.probe_hit.load(Ordering::Relaxed)
                         && !cmd.probe_miss.load(Ordering::Relaxed)
-                        && probe.is_some_and(|(x, y, w, h)| {
-                            (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
-                        })
+                        && (x..=x + w).contains(&px)
+                        && (y..=y + h).contains(&py)
                     {
                         cmd.probe_miss.store(true, Ordering::Relaxed);
                         log::warn!(
@@ -4850,11 +4854,11 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
                     let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
                     let cur = depth_read(m, zaddr, t.zbuf_bpp);
                     if !z_passes(t.zfunc, z, cur & zbuf_mask) {
-                        if !cmd.probe_hit.load(Ordering::Relaxed)
+                        if let Some((x, y, w, h)) = probe
+                            && !cmd.probe_hit.load(Ordering::Relaxed)
                             && !cmd.probe_miss.load(Ordering::Relaxed)
-                            && probe.is_some_and(|(x, y, w, h)| {
-                                (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
-                            })
+                            && (x..=x + w).contains(&px)
+                            && (y..=y + h).contains(&py)
                         {
                             cmd.probe_miss.store(true, Ordering::Relaxed);
                             log::warn!(
@@ -4885,12 +4889,12 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
                     color
                 };
                 depth_write(m, pixel_addr, 2, color as u32);
-                cmd.pixels_written.fetch_add(1, Ordering::Relaxed);
-                cmd.last_color.store(color as u32, Ordering::Relaxed);
-                if !cmd.probe_hit.load(Ordering::Relaxed)
-                    && probe.is_some_and(|(x, y, w, h)| {
-                        (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
-                    })
+                written += 1;
+                last = color as u32;
+                if let Some((x, y, w, h)) = probe
+                    && !cmd.probe_hit.load(Ordering::Relaxed)
+                    && (x..=x + w).contains(&px)
+                    && (y..=y + h).contains(&py)
                 {
                     cmd.probe_hit.store(true, Ordering::Relaxed);
                     log::warn!(
@@ -5116,9 +5120,13 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
                 color
             };
             depth_write(m, pixel_addr, 2, color as u32);
-            cmd.pixels_written.fetch_add(1, Ordering::Relaxed);
-            cmd.last_color.store(color as u32, Ordering::Relaxed);
+            written += 1;
+            last = color as u32;
         }
+    }
+    if written != 0 {
+        cmd.pixels_written.fetch_add(written, Ordering::Relaxed);
+        cmd.last_color.store(last, Ordering::Relaxed);
     }
 }
 

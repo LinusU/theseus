@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 per-pixel debug atomics -> per-band accumulation: What: the
+  triangle/segment span loops ran `pixels_written.fetch_add`,
+  `last_color.store`, and two probe-flag loads per covered pixel — a
+  contended cache line shared by all band workers. They now accumulate
+  locally and publish once per band; the probe sites gate on
+  `probe.is_some()` first so production runs touch no atomics. Repro:
+  London roam headless -> in-race ~24/s -> ~30/s; frame dump renders
+  correctly. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: ~27% of main-thread samples still park on the
+  band-join (4P+4E stragglers) — a persistent pool or finer static
+  striping is the lever; k=4/8 measured worse/equal to k=6.
 - 2026-09-17 deferred band-parallel rasterizer: What: draws now snapshot
   verts+state into a `DrawCmd` queue in D3DState; `flush_raster` drains it
   by splitting each command's scanlines into contiguous bands across
