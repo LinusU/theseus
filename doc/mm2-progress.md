@@ -1732,3 +1732,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   showcase + LOCKED dialog frames. Change: `doc/mm2-progress.md`.
   Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: fresh blocker
   hunts or external items remain.
+- 2026-09-17 OS window-close path verified live: What: clicking the SDL
+  window's real macOS close button (AX-driven `AXCloseButton` click via
+  System Events) delivered `SDL_WINDOWEVENT_CLOSE` ->
+  `Message::Close` -> guest `WM_CLOSE` (0x10); the game's wndproc
+  posted `WM_QUIT` (0x12) and ran its own shutdown sequence
+  (`gfxPacket::FreeAllVertexBuffers`, `Max files open at once: 2`)
+  before the process exited — no QUIT? dialog on this path (that widget
+  flow is the in-game X only), and no host kill. Repro: windowed run +
+  `osascript ... click AXCloseButton` mid-run -> `message: 0x10` then
+  `message: 0x12` in the wm trace, `mm2 exited`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: fresh blocker hunts or external items remain.
