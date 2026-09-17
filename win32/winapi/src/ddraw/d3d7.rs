@@ -32,6 +32,8 @@ pub(crate) struct EnvKnobs {
     probe: Option<(i32, i32, i32, i32)>,
     no_ztest: bool,
     line_debug: bool,
+    /// THESEUS_NO_STREAM=1 falls back to drain-at-flush batching.
+    no_stream: bool,
     /// Scanline-band workers for the deferred raster queue; <= 1 renders
     /// every draw inline exactly as before.
     pub(crate) par_threads: usize,
@@ -51,6 +53,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
         ))
     }),
     no_ztest: std::env::var("THESEUS_NO_ZTEST").is_ok(),
+    no_stream: std::env::var("THESEUS_NO_STREAM").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
     par_threads: std::env::var("THESEUS_PAR_RASTER")
         .ok()
@@ -501,12 +504,8 @@ pub struct D3DState {
     seen_stages: RefCell<std::collections::HashSet<u32>>,
     state_blocks: RefCell<std::collections::HashSet<u32>>,
     next_state_block: std::cell::Cell<u32>,
-    /// Draw calls deferred for band-parallel rasterization. Emptied by
-    /// `flush_raster` before any host-side surface read or write, and at
-    /// every flip; only ever touched on the guest thread.
-    raster_queue: RefCell<Vec<DrawCmd>>,
-    /// Unique render-target and texture pixel spans of the draws in
-    /// `raster_queue`, kept deduplicated so the render-to-texture overlap
+    /// Unique render-target and texture pixel spans of the draws in the
+    /// raster queue, kept deduplicated so the render-to-texture overlap
     /// check at enqueue is O(unique spans) with no allocation instead of
     /// O(queued draws) with two Vec builds each. Cleared with the queue.
     raster_rt_spans: RefCell<Vec<std::ops::Range<u32>>>,
@@ -3255,6 +3254,31 @@ impl<'a> PixMem<'a> {
             b.store((v >> (i * 8)) as u8, Ordering::Relaxed);
         }
     }
+
+    /// Read the four consecutive u16 lanes at `at`; `None` when the
+    /// 8-byte window is out of range (callers fall back to per-lane
+    /// reads, which return zero per out-of-range lane).
+    #[inline]
+    fn rd16x4(&self, at: u32) -> Option<[u16; 4]> {
+        let s = self.b.get(at as usize..at as usize + 8)?;
+        // SAFETY: a read needs no synchronization; see rd16.
+        Some(unsafe { (s.as_ptr() as *const [u16; 4]).read_unaligned() })
+    }
+
+    /// Write four consecutive u16 lanes; `false` when the 8-byte window
+    /// is out of range (callers fall back to per-lane writes, which drop
+    /// each out-of-range lane like `wr`).
+    #[inline]
+    fn wr16x4(&self, at: u32, v: [u16; 4]) -> bool {
+        let Some(s) = self.b.get(at as usize..at as usize + 8) else {
+            return false;
+        };
+        // SAFETY: see wr; the band split keeps each row single-writer.
+        unsafe {
+            (s.as_ptr() as *mut [u16; 4]).write_unaligned(v);
+        }
+        true
+    }
 }
 
 /// Read a depth element of `bpp` bytes (1..=4) as a little-endian u32.
@@ -3677,6 +3701,33 @@ mod neon {
         if matches!(mode, 1..=3) && vminvq_u32(inr) == u32::MAX {
             return t4;
         }
+        // Closed-form remaps for power-of-two sizes — the only sizes MM2
+        // uploads — matching `addr_index_remapped` exactly and avoiding
+        // the call (which spills every live NEON register).
+        if n.is_power_of_two() {
+            match mode {
+                // WRAP: index mod n is the low bits.
+                1 => return vandq_s32(t4, vdupq_n_s32(n as i32 - 1)),
+                // CLAMP: pin to the edge texel.
+                3 => {
+                    return vmaxq_s32(vminq_s32(t4, vdupq_n_s32(n as i32 - 1)), vdupq_n_s32(0));
+                }
+                // MIRROR: period = t >> log2(n) (arithmetic shift is
+                // floor-divide, matching the scalar); odd periods sample
+                // the reflected index min(n - m, n - 1).
+                2 => {
+                    let p = vshlq_s32(t4, vdupq_n_s32(-(n.trailing_zeros() as i32)));
+                    let m = vandq_s32(t4, vdupq_n_s32(n as i32 - 1));
+                    let flip = vminq_s32(
+                        vsubq_s32(vdupq_n_s32(n as i32), m),
+                        vdupq_n_s32(n as i32 - 1),
+                    );
+                    let even = vceqq_s32(vandq_s32(p, vdupq_n_s32(1)), vdupq_n_s32(0));
+                    return vbslq_s32(even, m, flip);
+                }
+                _ => {}
+            }
+        }
         let mut a = [0i32; 4];
         unsafe { vst1q_s32(a.as_mut_ptr(), t4) };
         let a = a.map(|t| addr_index(t, n, mode) as i32);
@@ -3954,15 +4005,23 @@ mod neon {
                     );
 
                     unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
-                    let mut zcur = [0u32; 4];
                     if self.need_zcur {
-                        for (i, zc) in zcur.iter_mut().enumerate() {
-                            if zin_a[i] != 0 {
-                                *zc = depth_read(m, zrow + (px + i as i32) as u32 * 2, 2);
+                        // The four lanes are consecutive u16s: one 8-byte
+                        // load replaces four bounds-checked reads. Lanes
+                        // with `zin == 0` read dead bytes that `pass`
+                        // masks out below (they never compare or write).
+                        if let Some(w) = m.rd16x4(zrow + px as u32 * 2) {
+                            zcur_v = unsafe { vmovl_u16(vld1_u16(w.as_ptr())) };
+                        } else {
+                            let mut zcur = [0u32; 4];
+                            for (i, zc) in zcur.iter_mut().enumerate() {
+                                if zin_a[i] != 0 {
+                                    *zc = depth_read(m, zrow + (px + i as i32) as u32 * 2, 2);
+                                }
                             }
+                            zcur_v = unsafe { vld1q_u32(zcur.as_ptr()) };
                         }
                     }
-                    zcur_v = unsafe { vld1q_u32(zcur.as_ptr()) };
                     let zcurm = vandq_u32(zcur_v, zmask32);
                     let zpass = match t.zfunc {
                         1 => vdupq_n_u32(0),
@@ -4203,13 +4262,21 @@ mod neon {
                 // `pass` discards. ONE/ONE is the same s*fa + d*fb
                 // shape with both factors 1.
                 if t.alpha_blend != 0 {
-                    let mut da = [0u16; 4];
-                    for (i, d) in da.iter_mut().enumerate() {
-                        if pass_a[i] != 0 {
-                            *d = depth_read(m, rtrow + (px + i as i32) as u32 * 2, 2) as u16;
+                    // Four consecutive u16s, same as the zcur gather:
+                    // failed lanes read dead bytes that `pass` discards.
+                    let dch = match m.rd16x4(rtrow + px as u32 * 2) {
+                        Some(w) => unsafe { vld1_u16(w.as_ptr()) },
+                        None => {
+                            let mut da = [0u16; 4];
+                            for (i, d) in da.iter_mut().enumerate() {
+                                if pass_a[i] != 0 {
+                                    *d =
+                                        depth_read(m, rtrow + (px + i as i32) as u32 * 2, 2) as u16;
+                                }
+                            }
+                            unsafe { vld1_u16(da.as_ptr()) }
                         }
-                    }
-                    let dch = unsafe { vld1_u16(da.as_ptr()) };
+                    };
                     let (sa_n, inv) = if t.src_blend == 5 {
                         let sa_n = vdivq_f32(vcvtq_f32_u32(vmovl_u16(sa)), vdupq_n_f32(255.0));
                         (sa_n, vsubq_f32(one4, sa_n))
@@ -4257,17 +4324,40 @@ mod neon {
                 unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                 let mut nw = 0u32;
                 let mut lc = *last;
-                for i in 0..4 {
-                    if pass_a[i] == 0 {
-                        continue;
+                // Interior chunks are all-pass: one 8-byte store per
+                // buffer replaces four bounds-checked writes. Windows
+                // that fall off the buffer end take the per-lane loop,
+                // which drops each out-of-range lane like `wr`.
+                let full = vminvq_u32(pass) == u32::MAX;
+                if zwrite_on {
+                    if full && vminvq_u32(zin) == u32::MAX {
+                        let mut za = [0u16; 4];
+                        unsafe { vst1_u16(za.as_mut_ptr(), vmovn_u32(zfin)) };
+                        if !m.wr16x4(zrow + px as u32 * 2, za) {
+                            for (i, &zf) in zf_a.iter().enumerate() {
+                                depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf);
+                            }
+                        }
+                    } else {
+                        for i in 0..4 {
+                            if pass_a[i] != 0 && zin_a[i] != 0 {
+                                depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf_a[i]);
+                            }
+                        }
                     }
-                    let pxx = px + i as i32;
-                    if zin_a[i] != 0 && zwrite_on {
-                        depth_write(m, zrow + pxx as u32 * 2, 2, zf_a[i]);
+                }
+                if full && m.wr16x4(rtrow + px as u32 * 2, col_a) {
+                    nw = 4;
+                    lc = col_a[3] as u32;
+                } else {
+                    for i in 0..4 {
+                        if pass_a[i] == 0 {
+                            continue;
+                        }
+                        depth_write(m, rtrow + (px + i as i32) as u32 * 2, 2, col_a[i] as u32);
+                        nw += 1;
+                        lc = col_a[i] as u32;
                     }
-                    depth_write(m, rtrow + pxx as u32 * 2, 2, col_a[i] as u32);
-                    nw += 1;
-                    lc = col_a[i] as u32;
                 }
                 *written += nw;
                 *last = lc;
@@ -5288,7 +5378,19 @@ fn rasterize(
             }
         }
     }
-    d3d_state().raster_queue.borrow_mut().push(cmd);
+    // Push and wake the pool so workers stream the draw while the guest
+    // keeps executing. THESEUS_NO_STREAM leaves workers parked until a
+    // flush, which is the old drain-at-flush batching.
+    let pool = raster_pool();
+    {
+        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        sh.bytes = ctx.memory.bytes.as_ptr() as usize;
+        sh.nbytes = ctx.memory.bytes.len();
+        sh.cmds.push(Box::new(cmd));
+        if !ENV_KNOBS.no_stream {
+            pool.go.notify_all();
+        }
+    }
 }
 
 /// Pixel span of a surface (saturating at the 4GB edge).
@@ -5342,34 +5444,57 @@ pub(crate) const MAX_BANDS: usize = 16;
 /// the same contract the raster publish uses for its slices.
 type BandJob = unsafe fn(usize, usize);
 
-/// A persistent raster pool. The first parallel flush spawns k-1 workers
-/// that park on `go` between drains instead of paying a pthread spawn
-/// per flush. Single-producer: only the emulation thread calls
-/// `flush_raster`/`run_bands`, and the published slices stay valid until
-/// `pending` hits zero because the drain waits for it.
+/// A persistent raster pool and streaming scheduler. `rasterize` pushes
+/// commands onto `sh.cmds` and wakes workers, so queued draws render
+/// while the guest keeps executing; `flush_raster` waits for the queue
+/// to drain fully. Within a queue batch there are no cross-command
+/// hazards — the enqueue overlap check flushes whenever a texture span
+/// meets a queued render target — so the only ordering rule is that
+/// each residue class's commands render in submission order. A worker
+/// owns one class at a time (`cls_owner`), walks its `cls_done` cursor
+/// forward, and keeps going as long as commands arrive — there is no
+/// batch barrier, so the pool overlaps guest execution continuously.
+/// Single-producer: only the emulation thread enqueues and flushes.
 struct RasterPool {
     sh: Mutex<PoolShared>,
+    /// Wakes parked workers on a push or a published band job.
     go: Condvar,
+    /// Signals a drained raster queue (`items_done` hit the target) or a
+    /// finished band job (`pending` hit zero).
     done: Condvar,
-    /// Next unclaimed residue class for the current drain.
-    next_slot: AtomicU32,
     /// Spawned worker count (bands 1..=nworkers; the caller is band 0).
     nworkers: usize,
-    /// Per-worker wall time of the previous drain (index = worker id);
-    /// diagnostic for THESEUS_FLUSH_PROF.
+    /// Per-worker wall time of the previous claim run (index = worker
+    /// id); diagnostic for THESEUS_FLUSH_PROF.
     band_ns: [AtomicU64; MAX_BANDS],
 }
 
+/// `cls_owner` value for the `flush_raster` caller; workers use their
+/// band number (1..=nworkers) and 0 means free.
+const MAIN_OWNER: u8 = u8::MAX;
+
 struct PoolShared {
+    /// Band-job epoch; a worker runs a published job once per epoch.
     epoch: u64,
-    cmds: usize,
-    ncmds: usize,
-    bytes: usize,
-    nbytes: usize,
-    pending: usize,
-    /// Set for a generic band job, None for a raster claim.
     job_fn: Option<BandJob>,
     job_ctx: usize,
+    /// Workers that have not yet finished the current job.
+    pending: usize,
+    /// The deferred raster queue. Commands stay boxed so a worker's raw
+    /// pointer stays valid while the Vec grows under it.
+    #[allow(clippy::vec_box)]
+    cmds: Vec<Box<DrawCmd>>,
+    /// Per-residue-class claim cursor: the index of the next queued
+    /// command to render for that class (== commands already claimed).
+    cls_done: [u32; PLAN_MOD],
+    /// Per-class owner: 0 is free, otherwise the claimant's id (band
+    /// 1..=nworkers, or MAIN_OWNER for the flush caller).
+    cls_owner: [u8; PLAN_MOD],
+    /// Completed (class, command) work items for the current queue.
+    items_done: usize,
+    /// Published guest-memory view for the raster workers.
+    bytes: usize,
+    nbytes: usize,
 }
 
 fn raster_pool() -> &'static RasterPool {
@@ -5378,17 +5503,18 @@ fn raster_pool() -> &'static RasterPool {
         let pool: &'static RasterPool = Box::leak(Box::new(RasterPool {
             sh: Mutex::new(PoolShared {
                 epoch: 0,
-                cmds: 0,
-                ncmds: 0,
-                bytes: 0,
-                nbytes: 0,
-                pending: 0,
                 job_fn: None,
                 job_ctx: 0,
+                pending: 0,
+                cmds: Vec::new(),
+                cls_done: [0; PLAN_MOD],
+                cls_owner: [0; PLAN_MOD],
+                items_done: 0,
+                bytes: 0,
+                nbytes: 0,
             }),
             go: Condvar::new(),
             done: Condvar::new(),
-            next_slot: AtomicU32::new(0),
             nworkers: k - 1,
             band_ns: Default::default(),
         }));
@@ -5400,58 +5526,111 @@ fn raster_pool() -> &'static RasterPool {
     *POOL
 }
 
-/// One pool worker: waits for an epoch bump, runs either the published
-/// band job or claims raster residue classes, then reports done.
-fn band_worker(pool: &'static RasterPool, band: i32) {
-    let mut seen = 0u64;
-    loop {
-        let (cmd_ptr, ncmds, byte_ptr, nbytes, job_fn, job_ctx) = {
-            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-            while sh.epoch == seen {
-                sh = pool.go.wait(sh).unwrap_or_else(|e| e.into_inner());
-            }
-            seen = sh.epoch;
-            (
-                sh.cmds, sh.ncmds, sh.bytes, sh.nbytes, sh.job_fn, sh.job_ctx,
-            )
-        };
-        let t0 = std::time::Instant::now();
-        if let Some(f) = job_fn {
-            // SAFETY: the publisher stays in `run_bands` until `pending`
-            // reaches zero, so ctx outlives this call.
-            unsafe { f(job_ctx, band as usize) };
-        } else {
-            // SAFETY: the flush that published these stays in
-            // `flush_raster` until `pending` reaches zero, so the slices
-            // outlive this pass.
-            let cmds = unsafe { std::slice::from_raw_parts(cmd_ptr as *const DrawCmd, ncmds) };
-            let bytes = unsafe { std::slice::from_raw_parts(byte_ptr as *const AtomicU8, nbytes) };
-            let m = PixMem {
-                b: bytes,
-                al2: bytes.as_ptr() as usize & 1 == 0,
-            };
-            claim_slots(pool, cmds, m);
+/// The raster workers' view of guest memory, rebuilt per claim from the
+/// slice the last enqueue or flush published.
+fn pool_mem(sh: &PoolShared) -> PixMem<'static> {
+    // SAFETY: the published slice is the guest memory image; it outlives
+    // every render because a flush waits for `items_done` to cover the
+    // queue before the publisher may drop or reuse that memory.
+    let bytes = unsafe { std::slice::from_raw_parts(sh.bytes as *const AtomicU8, sh.nbytes) };
+    PixMem {
+        b: bytes,
+        al2: sh.bytes & 1 == 0,
+    }
+}
+
+/// Claim a free residue class that still has queued commands. The
+/// caller owns the class until it releases it — ownership is what
+/// serializes a class's commands even though classes interleave.
+fn claim_class(sh: &mut PoolShared, id: u8) -> Option<u32> {
+    let qlen = sh.cmds.len() as u32;
+    for off in 0..PLAN_MOD as u32 {
+        let s = (id as u32 + off) % PLAN_MOD as u32;
+        if sh.cls_owner[s as usize] == 0 && sh.cls_done[s as usize] < qlen {
+            sh.cls_owner[s as usize] = id;
+            return Some(s);
         }
-        pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    None
+}
+
+/// Render every queued command's residue class `s` in submission order
+/// until caught up — commands that arrive mid-class are picked up too.
+/// Releases the class at the queue end, or early when a band job is
+/// waiting on this worker (`seen` tracks job epochs; the flush caller
+/// passes `None` and never yields to jobs).
+fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<&mut u64>) {
+    loop {
+        let ptr = {
+            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.cls_owner[s as usize] != id {
+                // A completed flush reset the cursors; a new owner may
+                // already hold this class — do not touch it.
+                return;
+            }
+            let job_waiting = sh.job_fn.is_some() && seen.as_ref().is_some_and(|v| **v < sh.epoch);
+            let i = sh.cls_done[s as usize];
+            if job_waiting || i as usize >= sh.cmds.len() {
+                sh.cls_owner[s as usize] = 0;
+                return;
+            }
+            sh.cls_done[s as usize] = i + 1;
+            // SAFETY: the boxed command stays in `sh.cmds` until a flush
+            // observes `items_done == len * PLAN_MOD`, which is at least
+            // this item's completion bump below.
+            sh.cmds[i as usize].as_ref() as *const DrawCmd
+        };
+        // SAFETY: `ptr` is live per the comment above; each row is
+        // rendered by exactly one claimant (the class owner), so the
+        // parallel result matches the serial draw order.
+        render_band(unsafe { &*ptr }, m, s as i32);
         let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        sh.pending -= 1;
-        if sh.pending == 0 {
-            pool.done.notify_one();
+        sh.items_done += 1;
+        if sh.items_done == sh.cmds.len() * PLAN_MOD {
+            pool.done.notify_all();
         }
     }
 }
 
-/// Claim residue classes until the cursor is exhausted and render each
-/// claimed class's scanlines across every queued command.
-fn claim_slots(pool: &'static RasterPool, cmds: &[DrawCmd], m: PixMem) {
+/// One pool worker: takes either the published band job or a free raster
+/// class, preferring the job since its publisher blocks on it.
+fn band_worker(pool: &'static RasterPool, band: i32) {
+    let mut seen = 0u64;
     loop {
-        let s = pool.next_slot.fetch_add(1, Ordering::Relaxed);
-        if s as usize >= PLAN_MOD {
-            return;
+        enum W {
+            Job(BandJob, usize),
+            Class(u32, PixMem<'static>),
         }
-        for cmd in cmds {
-            render_band(cmd, m, s as i32);
+        let w = {
+            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(f) = sh.job_fn
+                    && seen < sh.epoch
+                {
+                    seen = sh.epoch;
+                    break W::Job(f, sh.job_ctx);
+                }
+                if let Some(s) = claim_class(&mut sh, band as u8) {
+                    break W::Class(s, pool_mem(&sh));
+                }
+                sh = pool.go.wait(sh).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match w {
+            W::Job(f, ctx) => {
+                // SAFETY: the publisher stays in `run_bands` until
+                // `pending` reaches zero, so ctx outlives this call.
+                unsafe { f(ctx, band as usize) };
+                let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+                sh.pending -= 1;
+                if sh.pending == 0 {
+                    pool.done.notify_one();
+                }
+            }
+            W::Class(s, m) => run_class(pool, band as u8, s, m, Some(&mut seen)),
         }
+        pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -5486,67 +5665,96 @@ pub(crate) fn run_bands(job: BandJob, ctx: usize) {
 /// host-side surface read or write and at every flip, the points where
 /// the guest could observe or mutate the render targets.
 pub(crate) fn flush_raster(mem: &mut Memory) {
-    let mut cmds = Vec::new();
-    std::mem::swap(&mut cmds, &mut d3d_state().raster_queue.borrow_mut());
-    d3d_state().raster_rt_spans.borrow_mut().clear();
-    d3d_state().raster_tex_spans.borrow_mut().clear();
-    if cmds.is_empty() {
-        return;
-    }
     let m = PixMem::new(mem.bytes);
     let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS) as i32;
     if k <= 1 {
+        // The serial path enqueues nothing; drain defensively.
+        let cmds = {
+            let pool = raster_pool();
+            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            let c = std::mem::take(&mut sh.cmds);
+            sh.cls_done = [0; PLAN_MOD];
+            sh.cls_owner = [0; PLAN_MOD];
+            sh.items_done = 0;
+            c
+        };
+        d3d_state().raster_rt_spans.borrow_mut().clear();
+        d3d_state().raster_tex_spans.borrow_mut().clear();
         for cmd in &cmds {
             render_band(cmd, m, -1);
         }
-    } else {
-        let pool = raster_pool();
-        pool.next_slot.store(0, Ordering::Relaxed);
-        {
-            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-            sh.cmds = cmds.as_ptr() as usize;
-            sh.ncmds = cmds.len();
-            sh.bytes = m.b.as_ptr() as usize;
-            sh.nbytes = m.b.len();
-            sh.job_fn = None;
-            sh.pending = pool.nworkers;
-            sh.epoch += 1;
+        for cmd in &cmds {
+            finish_draw(cmd);
         }
-        pool.go.notify_all();
-        let t0 = std::time::Instant::now();
-        claim_slots(pool, &cmds, m);
-        let t_band = t0.elapsed();
-        pool.band_ns[0].store(t_band.as_nanos() as u64, Ordering::Relaxed);
+        return;
+    }
+    let pool = raster_pool();
+    {
         let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        while sh.pending != 0 {
-            sh = pool.done.wait(sh).unwrap_or_else(|e| e.into_inner());
+        sh.bytes = m.b.as_ptr() as usize;
+        sh.nbytes = m.b.len();
+        // Wake every parked worker — anything still queued is claimable
+        // now. Notified under the lock so a waiter's recheck sees it.
+        pool.go.notify_all();
+    }
+    let t0 = std::time::Instant::now();
+    // Backlog at flush entry, for THESEUS_FLUSH_PROF diagnostics:
+    // queued commands still needing at least one class rendered.
+    let qlen_at_flush = {
+        let sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        (sh.cmds.len() * PLAN_MOD - sh.items_done) / PLAN_MOD
+    };
+    // Work the queue as an extra claimant until it drains; new commands
+    // cannot arrive mid-flush (the guest thread is this thread).
+    loop {
+        while let Some(s) = {
+            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            claim_class(&mut sh, MAIN_OWNER)
+        } {
+            run_class(pool, MAIN_OWNER, s, m, None);
         }
-        // THESEUS_FLUSH_PROF reports where drain time goes: the caller's
-        // claim loop vs the join wait for the other workers.
-        if std::env::var("THESEUS_FLUSH_PROF").is_ok() {
-            static N: AtomicU32 = AtomicU32::new(0);
-            static BAND_NS: AtomicU32 = AtomicU32::new(0);
-            static JOIN_NS: AtomicU32 = AtomicU32::new(0);
-            let band = BAND_NS.fetch_add(t_band.as_nanos() as u32, Ordering::Relaxed)
-                + t_band.as_nanos() as u32;
-            let join = JOIN_NS.fetch_add(t0.elapsed().as_nanos() as u32, Ordering::Relaxed)
-                + t0.elapsed().as_nanos() as u32;
-            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_multiple_of(300) {
-                let times: Vec<u64> = pool.band_ns[..k as usize]
-                    .iter()
-                    .map(|a| a.load(Ordering::Relaxed) / 1000)
-                    .collect();
-                log::warn!(
-                    "flushprof n={n} work={:.0}us join={:.0}us/flush workers={times:?}us",
-                    band as f32 / 300.0 / 1000.0,
-                    join as f32 / 300.0 / 1000.0,
-                );
-                BAND_NS.store(0, Ordering::Relaxed);
-                JOIN_NS.store(0, Ordering::Relaxed);
-            }
+        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.items_done == sh.cmds.len() * PLAN_MOD {
+            break;
+        }
+        sh = pool.done.wait(sh).unwrap_or_else(|e| e.into_inner());
+    }
+    let t_flush = t0.elapsed();
+    pool.band_ns[0].store(t_flush.as_nanos() as u64, Ordering::Relaxed);
+    // THESEUS_FLUSH_PROF reports where drain time goes: the caller's
+    // claim loop vs the join wait for the other workers.
+    if std::env::var("THESEUS_FLUSH_PROF").is_ok() {
+        static N: AtomicU32 = AtomicU32::new(0);
+        static FLUSH_NS: AtomicU32 = AtomicU32::new(0);
+        static QLEN: AtomicU32 = AtomicU32::new(0);
+        let fl = FLUSH_NS.fetch_add(t_flush.as_nanos() as u32, Ordering::Relaxed)
+            + t_flush.as_nanos() as u32;
+        let ql = QLEN.fetch_add(qlen_at_flush as u32, Ordering::Relaxed) + qlen_at_flush as u32;
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(300) {
+            let times: Vec<u64> = pool.band_ns[..k as usize]
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed) / 1000)
+                .collect();
+            log::warn!(
+                "flushprof n={n} flush={:.0}us qlen={:.1} workers={times:?}us",
+                fl as f32 / 300.0 / 1000.0,
+                ql as f32 / 300.0,
+            );
+            FLUSH_NS.store(0, Ordering::Relaxed);
+            QLEN.store(0, Ordering::Relaxed);
         }
     }
+    let cmds = {
+        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        let c = std::mem::take(&mut sh.cmds);
+        sh.cls_done = [0; PLAN_MOD];
+        sh.cls_owner = [0; PLAN_MOD];
+        sh.items_done = 0;
+        c
+    };
+    d3d_state().raster_rt_spans.borrow_mut().clear();
+    d3d_state().raster_tex_spans.borrow_mut().clear();
     for cmd in &cmds {
         finish_draw(cmd);
     }
@@ -7532,6 +7740,151 @@ mod tests {
             let mut out = [0u16; 4];
             unsafe { vst1_u16(out.as_mut_ptr(), v) };
             assert_eq!(out[0] as u32, p / 255, "div255 {p}");
+        }
+    }
+
+    #[test]
+    fn raster_pool_drains_queued_draws_bit_for_bit() {
+        // The streaming scheduler's parallel per-class drain must produce
+        // the same image as the serial pass for a queue of draws, and
+        // the enqueue path must tolerate workers draining mid-push. The
+        // queue is process-global — keep this the only test that uses it.
+        const TEX: u32 = 0x2_0000;
+        const ZBUF: u32 = 0x10_0000;
+        const RT: u32 = 0x18_0000;
+        const RW: u32 = 320;
+        const RH: u32 = 240;
+        struct R(u64);
+        impl R {
+            fn u(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn f(&mut self, lo: f32, hi: f32) -> f32 {
+                lo + (hi - lo) * (self.u() as f64 / (u64::MAX >> 33) as f64) as f32
+            }
+        }
+        let mut r = R(0x9e3779b97f4a7c15);
+        let fill_seed = r.0;
+        let fill = |mem: &mut Memory| {
+            let mut fr = R(fill_seed);
+            for a in (0x1_0000u32..0x20_0000).step_by(4) {
+                mem.write::<u32>(a, (fr.u() >> 1) as u32);
+            }
+        };
+        let mut mem_a = Memory::leak_new(0x20_0000);
+        fill(&mut mem_a);
+        let mut mem_b = Memory::leak_new(0x20_0000);
+        fill(&mut mem_b);
+        let mut cmds = Vec::new();
+        for _ in 0..16 {
+            let mut t = raster_targets();
+            t.rt_addr = RT;
+            t.rt_width = RW;
+            t.rt_height = RH;
+            t.tex_addr = if !r.u().is_multiple_of(4) { TEX } else { 0 };
+            t.tex_width = 64;
+            t.tex_height = 64;
+            t.tex_bpp = 2;
+            t.mag_filter = 1 + (r.u() % 2) as u32;
+            t.min_filter = 1 + (r.u() % 2) as u32;
+            t.zbuf_addr = if !r.u().is_multiple_of(5) { ZBUF } else { 0 };
+            t.zbuf_width = RW;
+            t.zbuf_height = RH;
+            t.zbuf_bpp = 2;
+            t.zbuf_mask = 0xffff;
+            t.zenable = 1;
+            t.zwrite = (r.u() % 2) as u32;
+            t.zfunc = (1 + r.u() % 8) as u32;
+            t.alpha_test = (r.u() % 2) as u32;
+            t.alpha_func = (1 + r.u() % 8) as u32;
+            t.alpha_ref = (r.u() % 256) as u32;
+            t.alpha_blend = (r.u() % 2) as u32;
+            let (sb, db) = if r.u().is_multiple_of(2) {
+                (5, 6)
+            } else {
+                (2, 2)
+            };
+            t.src_blend = sb;
+            t.dst_blend = db;
+            t.dither = r.u().is_multiple_of(2);
+            t.flat_shade = r.u().is_multiple_of(4);
+            t.fog_linear = r.u().is_multiple_of(3);
+            t.fog_rgb = (r.u() as u8, r.u() as u8, r.u() as u8);
+            t.fog_start = r.f(0.0, 3.0);
+            t.fog_end = t.fog_start + r.f(0.5, 6.0);
+            t.addr_u = 1 + (r.u() % 3) as u32;
+            t.addr_v = 1 + (r.u() % 3) as u32;
+            let v = |r: &mut R| {
+                let (u, v) = (r.f(-2.0, 4.0), r.f(-2.0, 4.0));
+                RhwVertex {
+                    x: r.f(-8.0, RW as f32 + 8.0),
+                    y: r.f(-4.0, RH as f32 + 4.0),
+                    z: r.f(0.0, 1.0),
+                    w: 1.0,
+                    diffuse: (r.u() >> 1) as u32,
+                    specular: 0,
+                    u,
+                    v,
+                    u_w: u,
+                    v_w: v,
+                }
+            };
+            let mut tris = Vec::new();
+            for _ in 0..2 + r.u() % 12 {
+                tris.push([v(&mut r), v(&mut r), v(&mut r)]);
+            }
+            let zb = t.zbuf_addr;
+            cmds.push(DrawCmd {
+                this: 0,
+                prim: 4,
+                fvf: 0x1c4,
+                vcount: 3,
+                t: Box::new(t),
+                zbuf_addr: zb,
+                zbuf_mask: 0xffff,
+                zstride: RW * 2,
+                stride: RW * 2,
+                tri_verts: tris,
+                seg_verts: Vec::new(),
+                pixels_written: AtomicU32::new(0),
+                last_color: AtomicU32::new(0),
+                probe_hit: AtomicBool::new(false),
+                probe_miss: AtomicBool::new(false),
+            });
+        }
+        // Serial reference render into the second image.
+        for c in &cmds {
+            render_band_sel(c, PixMem::new(&mem_b.bytes[..]), -1, true);
+        }
+        // Push one at a time so workers drain mid-push — the streaming
+        // overlap is the point under test — then flush the tail.
+        let pool = raster_pool();
+        for c in cmds {
+            {
+                let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+                sh.bytes = mem_a.bytes.as_ptr() as usize;
+                sh.nbytes = mem_a.bytes.len();
+                sh.cmds.push(Box::new(c));
+                pool.go.notify_all();
+            }
+            std::thread::yield_now();
+        }
+        flush_raster(&mut mem_a);
+        if mem_a.bytes[..] != mem_b.bytes[..] {
+            let diffs: Vec<usize> = mem_a
+                .bytes
+                .iter()
+                .zip(mem_b.bytes.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i)
+                .take(40)
+                .collect();
+            panic!("pool drain differs: first diffs at {diffs:x?}");
         }
     }
 

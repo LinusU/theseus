@@ -989,3 +989,38 @@ Suspects worth a look when the backlog is otherwise blocked:
   `addr_index_remapped` calls (2.2k leaf); `THESEUS_PAR_RASTER=8` is
   slightly worse than the default 6 (48.8 vs 51.4) — E-core workers
   stretch the join tail.
+- 2026-09-17 vectorized contiguous depth/color IO + pow2 remap: What:
+  `PixMem::rd16x4`/`wr16x4` do one-bounds-check 8-byte unaligned
+  loads/stores; the z-buffer read, alpha-blend dst read, and the
+  rt/depth write tail now use them when all four lanes pass in-bounds
+  (per-lane scalar fallback otherwise); `remap_axis` resolves WRAP
+  (low bits), CLAMP (vector min/max), and MIRROR (pow2 period + parity
+  fold) in NEON for power-of-two sizes so `addr_index_remapped` calls
+  drop to the non-pow2 tail. Repro: `raster_mm2_shape_bench` -> serial
+  113.13 ms/iter, slotted 143.79 ms/iter (-28%/-23% vs the gather-only
+  build; -31%/-26% vs the ~164/195 baseline). Focused d3d7 tests pass
+  (27), `simd_span_kernel_matches_scalar_bit_for_bit` bit-exact over
+  400 states. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next: the batch drain barrier still serializes
+  guest-vs-raster.
+- 2026-09-17 streaming raster scheduler: What: the raster queue moved
+  into the pool (`Vec<Box<DrawCmd>>`); `rasterize` pushes and wakes
+  workers, which render while the guest keeps executing. Per-class
+  `cls_done`/`cls_owner` cursors serialize each residue class in
+  submission order (ownership is rechecked per item so a flush reset
+  can't double-claim), `items_done` counts (class,cmd) completions for
+  the flush barrier, and band jobs still preempt via the epoch path.
+  `THESEUS_NO_STREAM=1` restores drain-at-flush batching. Repro: London
+  roam, `THESEUS_FLUSH_PROF=1`: in-race flush tail 5.4ms->2.8ms with a
+  ~245/450-cmd backlog at flush entry (par8: 2.5ms, ~188 backlog);
+  in-race flips/s ~flat (46.5 vs 47.5 batch, 48.5 at par8 — the frame
+  is now guest/host-bound, not raster-bound). Repro command:
+  `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_FLUSH_PROF=1
+  THESEUS_RPL_PROBE=1 THESEUS_INJECT_VKEY="0x28@15000,0x0d@17500"
+  THESEUS_INJECT_CLICK="62,73@25000;535,447@43000;530,440@45000"
+  ./target/fast/mm2 /tmp/mm2g`. Menu flip-500 dumps byte-identical
+  stream on/off; new `raster_pool_drains_queued_draws_bit_for_bit`
+  enqueues mid-drain and compares full memory vs serial. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next: raster
+  is off the critical path — investigate the ~46% guest `call32_x86`
+  and the per-flip `to_rgba` conversion.
