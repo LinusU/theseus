@@ -1246,7 +1246,7 @@ pub mod IDirect3DDevice7 {
                     return;
                 };
                 let k = if total >= 128 * 1024 {
-                    ENV_KNOBS.par_threads.max(1)
+                    ENV_KNOBS.par_threads.clamp(1, MAX_BANDS)
                 } else {
                     1
                 };
@@ -1254,12 +1254,32 @@ pub mod IDirect3DDevice7 {
                     write(buf);
                 } else {
                     // Split on the element pitch so pattern phases line up.
-                    let per = total.div_ceil(k) / (bpp as usize) * (bpp as usize);
-                    std::thread::scope(|s| {
-                        for chunk in buf.chunks_mut(per.max(bpp as usize)) {
-                            s.spawn(|| write(chunk));
+                    let per =
+                        (total.div_ceil(k) / (bpp as usize) * (bpp as usize)).max(bpp as usize);
+                    struct FillCtx<'x> {
+                        buf: *mut u8,
+                        total: usize,
+                        per: usize,
+                        write: &'x (dyn Fn(&mut [u8]) + Send + Sync),
+                    }
+                    unsafe fn fill_band(ctx: usize, band: usize) {
+                        let c = unsafe { &*(ctx as *const FillCtx) };
+                        let start = band * c.per;
+                        if start < c.total {
+                            let n = c.per.min(c.total - start);
+                            // SAFETY: bands write disjoint chunks.
+                            let chunk =
+                                unsafe { std::slice::from_raw_parts_mut(c.buf.add(start), n) };
+                            (c.write)(chunk);
                         }
-                    });
+                    }
+                    let fc = FillCtx {
+                        buf: buf.as_mut_ptr(),
+                        total,
+                        per,
+                        write,
+                    };
+                    run_bands(fill_band, &fc as *const FillCtx as usize);
                 }
                 return;
             }
@@ -4515,19 +4535,27 @@ fn finish_draw(cmd: &DrawCmd) {
 /// still rendered by exactly one worker for the whole drain, which keeps
 /// the output identical to the serial order no matter who claims what.
 const PLAN_MOD: usize = 32;
-const MAX_BANDS: usize = 16;
+pub(crate) const MAX_BANDS: usize = 16;
+
+/// A generic band job published to the pool instead of a raster claim:
+/// workers run `f(ctx, band)` for band in 1..=nworkers while the caller
+/// runs band 0. The ctx pointer must stay valid until `pending` drains —
+/// the same contract the raster publish uses for its slices.
+type BandJob = unsafe fn(usize, usize);
 
 /// A persistent raster pool. The first parallel flush spawns k-1 workers
 /// that park on `go` between drains instead of paying a pthread spawn
 /// per flush. Single-producer: only the emulation thread calls
-/// `flush_raster`, and the published slices stay valid until `pending`
-/// hits zero because the drain waits for it.
+/// `flush_raster`/`run_bands`, and the published slices stay valid until
+/// `pending` hits zero because the drain waits for it.
 struct RasterPool {
     sh: Mutex<PoolShared>,
     go: Condvar,
     done: Condvar,
     /// Next unclaimed residue class for the current drain.
     next_slot: AtomicU32,
+    /// Spawned worker count (bands 1..=nworkers; the caller is band 0).
+    nworkers: usize,
     /// Per-worker wall time of the previous drain (index = worker id);
     /// diagnostic for THESEUS_FLUSH_PROF.
     band_ns: [AtomicU64; MAX_BANDS],
@@ -4540,6 +4568,9 @@ struct PoolShared {
     bytes: usize,
     nbytes: usize,
     pending: usize,
+    /// Set for a generic band job, None for a raster claim.
+    job_fn: Option<BandJob>,
+    job_ctx: usize,
 }
 
 fn raster_pool() -> &'static RasterPool {
@@ -4553,10 +4584,13 @@ fn raster_pool() -> &'static RasterPool {
                 bytes: 0,
                 nbytes: 0,
                 pending: 0,
+                job_fn: None,
+                job_ctx: 0,
             }),
             go: Condvar::new(),
             done: Condvar::new(),
             next_slot: AtomicU32::new(0),
+            nworkers: k - 1,
             band_ns: Default::default(),
         }));
         for band in 1..k {
@@ -4567,30 +4601,38 @@ fn raster_pool() -> &'static RasterPool {
     *POOL
 }
 
-/// One pool worker: waits for an epoch bump, then claims residue classes
-/// off the shared cursor and renders each class's rows for every queued
-/// command until none are left, then reports done.
+/// One pool worker: waits for an epoch bump, runs either the published
+/// band job or claims raster residue classes, then reports done.
 fn band_worker(pool: &'static RasterPool, band: i32) {
     let mut seen = 0u64;
     loop {
-        let (cmd_ptr, ncmds, byte_ptr, nbytes) = {
+        let (cmd_ptr, ncmds, byte_ptr, nbytes, job_fn, job_ctx) = {
             let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
             while sh.epoch == seen {
                 sh = pool.go.wait(sh).unwrap_or_else(|e| e.into_inner());
             }
             seen = sh.epoch;
-            (sh.cmds, sh.ncmds, sh.bytes, sh.nbytes)
-        };
-        // SAFETY: the flush that published these stays in `flush_raster`
-        // until `pending` reaches zero, so the slices outlive this pass.
-        let cmds = unsafe { std::slice::from_raw_parts(cmd_ptr as *const DrawCmd, ncmds) };
-        let bytes = unsafe { std::slice::from_raw_parts(byte_ptr as *const AtomicU8, nbytes) };
-        let m = PixMem {
-            b: bytes,
-            al2: bytes.as_ptr() as usize & 1 == 0,
+            (
+                sh.cmds, sh.ncmds, sh.bytes, sh.nbytes, sh.job_fn, sh.job_ctx,
+            )
         };
         let t0 = std::time::Instant::now();
-        claim_slots(pool, cmds, m);
+        if let Some(f) = job_fn {
+            // SAFETY: the publisher stays in `run_bands` until `pending`
+            // reaches zero, so ctx outlives this call.
+            unsafe { f(job_ctx, band as usize) };
+        } else {
+            // SAFETY: the flush that published these stays in
+            // `flush_raster` until `pending` reaches zero, so the slices
+            // outlive this pass.
+            let cmds = unsafe { std::slice::from_raw_parts(cmd_ptr as *const DrawCmd, ncmds) };
+            let bytes = unsafe { std::slice::from_raw_parts(byte_ptr as *const AtomicU8, nbytes) };
+            let m = PixMem {
+                b: bytes,
+                al2: bytes.as_ptr() as usize & 1 == 0,
+            };
+            claim_slots(pool, cmds, m);
+        }
         pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
         sh.pending -= 1;
@@ -4612,6 +4654,29 @@ fn claim_slots(pool: &'static RasterPool, cmds: &[DrawCmd], m: PixMem) {
             render_band(cmd, m, s as i32);
         }
     }
+}
+
+/// Run `job` on the pool's workers (bands 1..=nworkers) plus the caller
+/// (band 0), then join. Replaces the per-call `thread::scope` the bulk
+/// fill/conversion paths used to pay for each frame.
+pub(crate) fn run_bands(job: BandJob, ctx: usize) {
+    let pool = raster_pool();
+    {
+        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        sh.job_fn = Some(job);
+        sh.job_ctx = ctx;
+        sh.pending = pool.nworkers;
+        sh.epoch += 1;
+    }
+    pool.go.notify_all();
+    // SAFETY: ctx outlives this call — the join below waits for every
+    // worker to report done before returning.
+    unsafe { job(ctx, 0) };
+    let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+    while sh.pending != 0 {
+        sh = pool.done.wait(sh).unwrap_or_else(|e| e.into_inner());
+    }
+    sh.job_fn = None;
 }
 
 /// Drain the deferred raster queue: every worker (including the caller)
@@ -4644,7 +4709,8 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
             sh.ncmds = cmds.len();
             sh.bytes = m.b.as_ptr() as usize;
             sh.nbytes = m.b.len();
-            sh.pending = (k - 1) as usize;
+            sh.job_fn = None;
+            sh.pending = pool.nworkers;
             sh.epoch += 1;
         }
         pool.go.notify_all();
@@ -4817,6 +4883,9 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
 
         for py in (first..max_y).step_by(row_step) {
             let py_f = py as f32 + 0.5;
+            // Row bases hoisted out of the pixel loop.
+            let zrow = zbuf_addr.wrapping_add(py as u32 * zstride);
+            let rtrow = t.rt_addr.wrapping_add(py as u32 * stride);
 
             // Scanline bounds from the triangle/edge crossings.
             let mut span_lo = f32::INFINITY;
@@ -4900,7 +4969,7 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                     && (t.zwrite != 0 || t.zfunc < 8);
                 let (z, zaddr, zcur) = if z_in {
                     let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
-                    let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
+                    let zaddr = zrow + px as u32 * t.zbuf_bpp;
                     // A NEVER func fails without looking at the buffer, so
                     // its read is dead too.
                     let cur = if t.zfunc == 1 {
@@ -5101,7 +5170,7 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                     depth_write(m, zaddr, t.zbuf_bpp, (zcur & !zbuf_mask) | z);
                 }
 
-                let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
+                let pixel_addr = rtrow + px as u32 * 2;
                 let color = if t.alpha_blend != 0 {
                     let dst = depth_read(m, pixel_addr, 2) as u16;
                     blend_565(dst, color, sa, t.src_blend, t.dst_blend)

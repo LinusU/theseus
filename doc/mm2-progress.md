@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 generic band jobs on the raster pool: What: the two
+  remaining per-frame `thread::scope` sites — Clear's whole-surface
+  fill and `to_rgba`'s 565->RGBA conversion (~12 pthread spawns per
+  frame) — now run through the pool via `run_bands(job, ctx)`: a
+  `BandJob = unsafe fn(usize, usize)` published alongside the raster
+  slices under the same epoch/pending contract, so each band writes
+  disjoint chunks. Repro: London roam -> in-race ~45/s (saves the
+  ~0.5-1ms/frame of spawn+join churn; this scene stays fill-bound).
+  Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `win32/winapi/src/ddraw/ddraw.rs`. Check: `check.sh: OK (fmt 2 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: ~45/s plateau; the
+  remaining levers are SIMD span shading or guest-side emulation time.
 - 2026-09-17 halfword pixel accesses + dead-depth skips: What: (a)
   `PixMem` gains an `al2` flag (buffer base is 2-aligned) so `rd16`,
   `rd(..,2)`, and `wr(..,2)` use one aligned `u16` access instead of

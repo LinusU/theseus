@@ -479,7 +479,9 @@ impl Surface {
                 // uniform pixel map — split rows across the band-worker
                 // count. Small texture uploads stay serial.
                 let k = if pixels.len() >= 128 * 1024 {
-                    crate::ddraw::d3d7::ENV_KNOBS.par_threads.max(1)
+                    crate::ddraw::d3d7::ENV_KNOBS
+                        .par_threads
+                        .clamp(1, crate::ddraw::d3d7::MAX_BANDS)
                 } else {
                     1
                 };
@@ -489,14 +491,43 @@ impl Surface {
                     conv(pixels, &mut out[..]);
                 } else {
                     let rows_per = h.div_ceil(k);
-                    std::thread::scope(|s| {
-                        for (sc, dc) in pixels
-                            .chunks(srow * rows_per)
-                            .zip(out[..].chunks_mut(drow * rows_per))
-                        {
-                            s.spawn(|| conv(sc, dc));
+                    struct ConvCtx<'x> {
+                        src: *const u8,
+                        dst: *mut u8,
+                        h: usize,
+                        rows_per: usize,
+                        srow: usize,
+                        drow: usize,
+                        conv: &'x (dyn Fn(&[u8], &mut [u8]) + Send + Sync),
+                    }
+                    unsafe fn conv_band(ctx: usize, band: usize) {
+                        let c = unsafe { &*(ctx as *const ConvCtx) };
+                        let row0 = band * c.rows_per;
+                        if row0 < c.h {
+                            let rows = c.rows_per.min(c.h - row0);
+                            // SAFETY: bands touch disjoint row ranges.
+                            let sc = unsafe {
+                                std::slice::from_raw_parts(c.src.add(row0 * c.srow), rows * c.srow)
+                            };
+                            let dc = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    c.dst.add(row0 * c.drow),
+                                    rows * c.drow,
+                                )
+                            };
+                            (c.conv)(sc, dc);
                         }
-                    });
+                    }
+                    let cc = ConvCtx {
+                        src: pixels.as_ptr(),
+                        dst: out[..].as_mut_ptr(),
+                        h,
+                        rows_per,
+                        srow,
+                        drow,
+                        conv: &conv,
+                    };
+                    crate::ddraw::d3d7::run_bands(conv_band, &cc as *const ConvCtx as usize);
                 }
                 &out[..]
             }
