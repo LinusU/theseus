@@ -395,7 +395,11 @@ impl Surface {
         match self.target {
             // Writes to the primary surface go straight to the screen.
             Target::Window(_) => self.present(mem),
-            Target::Texture(_) => self.update_texture(mem, &None),
+            // A texture-target surface's host copy is only ever shown
+            // through the flip/present of the window chain it backs, and
+            // that path re-uploads the texture itself — converting the
+            // pixels here would be work no observer can see.
+            Target::Texture(_) => {}
         }
     }
 

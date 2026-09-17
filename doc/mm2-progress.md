@@ -463,3 +463,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   hunts; remaining open items are rasterizer throughput (~0.65x
   real-time windowed), DirectPlay remote transport (out of scope), and
   external content.
+- 2026-09-17 dead per-blit texture uploads were ~2/3 of frame time:
+  What: `IDirectDrawSurface7::BltFast` unlocked the dst after every
+  blit, and `Surface::unlock` on a texture-target surface ran
+  `update_texture` — a full 640x480 `to_rgba` convert + 1.2MB
+  `set_pixels` on EVERY blit, ~21x/frame on the offscreen composition
+  surface whose host texture is never rendered (only `flip`'s
+  unconditional back-buffer upload is observable). The Texture arm is
+  now a no-op. Repro: `sample` of a headless blitz ->
+  `BltFast->update_texture->to_rgba` = 66% of samples; RPL flip cadence
+  ~48/s in-race -> ~160/s (3.3x), menus ~40/s -> ~460/s. Rasterize
+  still draws to the rt and frames present (READY countdown, HUD,
+  minimap verified in dumps). Change: `win32/winapi/src/ddraw/ddraw.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: re-profile in-race — rasterize is now the
+  dominant cost; recheck windowed pacing for real-time play.
