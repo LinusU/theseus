@@ -1754,3 +1754,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   then activation seq on restore, game alive. Change:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: fresh blocker hunts or external items remain.
+- 2026-09-17 in-race host memory is flat over a 5-minute soak: What: a
+  headless SF roam (RACES -> CRUISE, 4-minute Up-hold through traffic +
+  peds) sampled RSS every 15 s: 117 MB at menu -> ~169 MB during level
+  load -> settled 160,080 KB and stayed byte-flat from t=105 s through
+  t=300 s. Zero growth across ~3.5 min of in-race frames on the
+  strided-draw path (~4.6k guest-heap allocs/frame) — no host-side leak
+  in the COM/surface/lighting objects or the guest heap. Repro:
+  `ps -o rss` every 15 s during a `0x26@90000+240000` hold on /tmp/mm2g
+  -> `160080KB` x16 samples. Change: `doc/mm2-progress.md`. Check:
+  `check.sh: OK (fmt 0 files, whitespace)`. Next: wall-clock pacing
+  check on a real display (headless free-runs ~4x); fresh hunts
+  otherwise.
