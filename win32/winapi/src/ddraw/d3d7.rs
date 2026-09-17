@@ -554,7 +554,14 @@ fn mat_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for row in 0..4 {
         for col in 0..4 {
-            out[row * 4 + col] = (0..4).map(|k| a[row * 4 + k] * b[k * 4 + col]).sum();
+            // Same left-associated sum as a (0..4).map().sum() fold —
+            // written out so the compiler sees plain fmas instead of
+            // an iterator fold.
+            out[row * 4 + col] = 0.0
+                + a[row * 4] * b[col]
+                + a[row * 4 + 1] * b[4 + col]
+                + a[row * 4 + 2] * b[8 + col]
+                + a[row * 4 + 3] * b[12 + col];
         }
     }
     out
@@ -5554,7 +5561,14 @@ fn rasterize(
             );
             return;
         }
-        verts.extend((0..dwIndexCount).map(|i| ctx.memory.read::<u16>(lpwIndices + i * 2) as u32));
+        // guest_range proved the whole stream in-bounds — slice it once
+        // rather than paying a checked Memory::read per index.
+        let s = lpwIndices as usize;
+        let raw = &ctx.memory.bytes[s..s + index_bytes as usize];
+        verts.extend(
+            raw.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32),
+        );
     } else {
         // The implicit index stream runs to dwVertexCount, so validate the
         // vertex range before materializing it; an unchecked count would
@@ -5573,10 +5587,8 @@ fn rasterize(
     // Vertex fetches are driven by the index stream, so bound the checked
     // range by the largest index actually used rather than the declared
     // vertex count; a null or out-of-range lpvVertices skips the draw.
-    let vert_bytes = verts
-        .iter()
-        .max()
-        .map_or(0u64, |max| (*max as u64 + 1) * vsize as u64);
+    let count = verts.iter().max().map_or(0, |m| *m + 1);
+    let vert_bytes = count as u64 * vsize as u64;
     let Ok(vert_bytes) = u32::try_from(vert_bytes) else {
         return;
     };
@@ -5598,7 +5610,6 @@ fn rasterize(
             );
         }
     }
-    let count = verts.iter().max().map_or(0, |m| *m + 1);
     let triangles = &mut sc.tris;
     let segments = &mut sc.segs;
     triangles.clear();

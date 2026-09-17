@@ -1134,6 +1134,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 enqueue-path trims: index slice, dedup max scan, scalar
+  mat_mul: What: (a) the index stream did a checked `Memory::read<u16>`
+  per index even though `guest_range` already proved it in-bounds — now
+  one slice fetch + `chunks_exact` parse. (b) `verts.iter().max()` ran
+  twice (vert_bytes bound and vertex count) — computed once. (c)
+  `mat_mul`'s `(0..4).map().sum()` fold (~150 main-thread samples) is
+  written as four explicit fma terms with the same left-assoc order.
+  Repro: same London roam command -> in-race ~92 flips/s vs ~86-88
+  before; in-race frame dump identical (UNDERGROUND STATION street,
+  cab, minimap). Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: guest call32_x86 (~60-70%) dominates; TriSetup
+  pool reallocs (cap 64 vs ~200+ in-flight draws) and clip_poly_near /
+  tri_verts vertex copies remain on the API side.
 - 2026-09-18 lit-vertex invariants hoisted + spin-loop poll retune:
   What: (a) `build_lighting` now normalizes each light's view-space
   direction once per draw (the directional case — MM2's only kind —
