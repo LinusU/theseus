@@ -3854,12 +3854,12 @@ mod neon {
                                     let rp = vmaxnmq_f32(
                                         vmaxnmq_f32(
                                             vmaxnmq_f32(
-                                                t1(dw0, duw0, uu, twv),
-                                                t1(dw0, dvw0, vv, thv),
+                                                t1(duw0, dw0, uu, twv),
+                                                t1(dvw0, dw0, vv, thv),
                                             ),
-                                            t1(dw1, duw1, uu, twv),
+                                            t1(duw1, dw1, uu, twv),
                                         ),
-                                        t1(dw1, dvw1, vv, thv),
+                                        t1(dvw1, dw1, vv, thv),
                                     );
                                     vbslq_f32(persp_m, rp, vdupq_n_f32(self.rho_aff))
                                 }
@@ -5388,6 +5388,28 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     let mut written = 0u32;
     let mut last = 0u32;
     for [a, b, c] in &cmd.tri_verts {
+        // Row-range test first: every claimed residue class walks the
+        // whole tri list, and ~31/32 of visits miss this tri's rows —
+        // keep that path a couple of min/max ops rather than the full
+        // area/cull/bbox prologue.
+        let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
+        let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
+        let min_y = min_y.min(t.rt_height as i32).max(0);
+        let max_y = max_y.min(t.rt_height as i32);
+        // First row >= min_y in this residue class: `(slot-min_y) mod
+        // PLAN_MOD` is a mask because PLAN_MOD is a power of two. When
+        // the class has no scanline in range, the gradient setup below
+        // is skipped entirely.
+        let first = if slot < 0 {
+            min_y
+        } else {
+            min_y + ((slot - min_y) & (PLAN_MOD as i32 - 1))
+        };
+        if first >= max_y {
+            continue;
+        }
+        let row_step = if slot < 0 { 1 } else { PLAN_MOD };
+
         // Triangle area in screen space; in the y-down convention a positive
         // signed area is the clockwise (front) face.
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -5409,25 +5431,6 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         let max_x = a.x.max(b.x).max(c.x).ceil() as i32;
         let min_x = min_x.min(t.rt_width as i32).max(0);
         let max_x = max_x.min(t.rt_width as i32);
-
-        let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
-        let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
-        let min_y = min_y.min(t.rt_height as i32).max(0);
-        let max_y = max_y.min(t.rt_height as i32);
-
-        // First row >= min_y in this residue class: `(slot-min_y) mod
-        // PLAN_MOD` is a mask because PLAN_MOD is a power of two. When
-        // the class has no scanline in range, the gradient setup below
-        // is skipped entirely.
-        let first = if slot < 0 {
-            min_y
-        } else {
-            min_y + ((slot - min_y) & (PLAN_MOD as i32 - 1))
-        };
-        if first >= max_y {
-            continue;
-        }
-        let row_step = if slot < 0 { 1 } else { PLAN_MOD };
 
         // The covered pixels on each scanline form a contiguous span, so
         // bound it by the edge intercepts and walk the barycentric edge
@@ -7014,6 +7017,126 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark"]
+    fn raster_mm2_shape_bench() {
+        // MM2-shaped workload: a 640x480 RGB565+z16 target under the
+        // dominant in-race state (tex*diffuse, dither, ONE/ONE blend),
+        // dominated by ~1-4-row sliver tris plus some large polys.
+        struct R(u64);
+        impl R {
+            fn u(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn f(&mut self, lo: f32, hi: f32) -> f32 {
+                // u() yields the top 31 bits; normalize by its own range
+                // (u64::MAX >> 33 == 2^31 - 1) so the sample spans [0,1].
+                lo + (hi - lo) * (self.u() as f64 / (u64::MAX >> 33) as f64) as f32
+            }
+        }
+        let mut r = R(0x9e3779b97f4a7c15);
+        const TEX: u32 = 0x2_0000;
+        const ZBUF: u32 = 0x10_0000;
+        const RT: u32 = 0x18_0000;
+        const RW: u32 = 640;
+        const RH: u32 = 480;
+        let mut memory = Memory::leak_new(0x40_0000);
+        for a in (0x1_0000u32..0x40_0000).step_by(4) {
+            memory.write::<u32>(a, r.u() as u32);
+        }
+        let mut t = raster_targets();
+        t.rt_addr = RT;
+        t.rt_width = RW;
+        t.rt_height = RH;
+        t.tex_addr = TEX;
+        t.tex_width = 64;
+        t.tex_height = 64;
+        t.tex_bpp = 2;
+        t.zbuf_addr = ZBUF;
+        t.zbuf_width = RW;
+        t.zbuf_height = RH;
+        t.zbuf_bpp = 2;
+        t.zbuf_mask = 0xffff;
+        t.zenable = 1;
+        t.zwrite = 1;
+        t.zfunc = 8;
+        t.alpha_blend = 0;
+        t.dither = false;
+        let v = |r: &mut R, cx: f32, cy: f32, w2: f32, h2: f32| {
+            let (u, v) = (r.f(0.0, 1.0), r.f(0.0, 1.0));
+            RhwVertex {
+                x: cx + r.f(-w2, w2),
+                y: cy + r.f(-h2, h2),
+                z: r.f(0.0, 1.0),
+                w: 1.0,
+                diffuse: (r.u() >> 1) as u32,
+                specular: 0,
+                u,
+                v,
+                u_w: u,
+                v_w: v,
+            }
+        };
+        let mut tris = Vec::new();
+        for _ in 0..60000 {
+            let (w2, h2) = if r.u().is_multiple_of(4) {
+                (r.f(40.0, 200.0), r.f(8.0, 60.0))
+            } else {
+                (r.f(4.0, 30.0), r.f(0.5, 3.0))
+            };
+            let (cx, cy) = (r.f(0.0, RW as f32), r.f(0.0, RH as f32));
+            tris.push([
+                v(&mut r, cx, cy, w2, h2),
+                v(&mut r, cx, cy, w2, h2),
+                v(&mut r, cx, cy, w2, h2),
+            ]);
+        }
+        let cmd = DrawCmd {
+            this: 0,
+            prim: 4,
+            fvf: 0x1c4,
+            vcount: 3,
+            t: Box::new(t),
+            zbuf_addr: ZBUF,
+            zbuf_mask: 0xffff,
+            zstride: RW * 2,
+            stride: RW * 2,
+            tri_verts: tris,
+            seg_verts: Vec::new(),
+            pixels_written: AtomicU32::new(0),
+            last_color: AtomicU32::new(0),
+            probe_hit: AtomicBool::new(false),
+            probe_miss: AtomicBool::new(false),
+        };
+        let iters = 8;
+        // warmup
+        render_band_sel(&cmd, PixMem::new(&memory.bytes[..]), -1, true);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            render_band_sel(&cmd, PixMem::new(&memory.bytes[..]), -1, true);
+        }
+        let el = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!(
+            "raster_mm2_shape_bench: serial {el:.2} ms/iter ({} px)",
+            cmd.pixels_written.load(Ordering::Relaxed) / iters
+        );
+        // The slotted path is what the parallel pool actually runs: each
+        // residue class walks the whole tri list, so the per-visit cost
+        // matters as much as covered pixels.
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            for s in 0..32 {
+                render_band_sel(&cmd, PixMem::new(&memory.bytes[..]), s, true);
+            }
+        }
+        let el = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!("raster_mm2_shape_bench: slotted {el:.2} ms/iter");
+    }
+
+    #[test]
     fn simd_span_kernel_matches_scalar_bit_for_bit() {
         // The NEON 4-wide span kernel must be bit-identical to the scalar
         // loop: render the same randomized fast-path draws through both
@@ -7030,7 +7153,9 @@ mod tests {
                 self.0 >> 33
             }
             fn f(&mut self, lo: f32, hi: f32) -> f32 {
-                lo + (hi - lo) * (self.u() as f64 / u64::MAX as f64) as f32
+                // u() yields the top 31 bits; normalize by its own range
+                // (u64::MAX >> 33 == 2^31 - 1) so the sample spans [0,1].
+                lo + (hi - lo) * (self.u() as f64 / (u64::MAX >> 33) as f64) as f32
             }
         }
         let mut r = R(0x243f6a8885a308d3);
@@ -7140,7 +7265,68 @@ mod tests {
             let mut memory2 = Memory::leak_new(0x8_0000);
             fill(&mut memory2);
             let cmd2 = DrawCmd { t: cmd.t, ..cmd };
+            // `..cmd` moves the atomics, which still hold the scalar run's
+            // counts — reset them so the SIMD run's counters are alone.
+            cmd2.pixels_written.store(0, Ordering::Relaxed);
+            cmd2.last_color.store(0, Ordering::Relaxed);
             render_band_sel(&cmd2, PixMem::new(&memory2.bytes[..]), -1, true);
+            if scalar_bytes[..] != memory2.bytes[..] {
+                let t = &cmd2.t;
+                let diffs: Vec<usize> = scalar_bytes
+                    .iter()
+                    .zip(memory2.bytes.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, _)| i)
+                    .take(40)
+                    .collect();
+                eprintln!(
+                    "case {case}: {} diffs; first={diffs:?}; state: tex={:#x} fmt={} tw={} th={} mips={} mf={}/{} zb={:#x} zm={:#x} zbpp={} zw={} zf={} abl={} sb={} db={} atest={} afunc={} aref={} dith={} flat={} fog={}",
+                    scalar_bytes
+                        .iter()
+                        .zip(memory2.bytes.iter())
+                        .filter(|(a, b)| a != b)
+                        .count(),
+                    t.tex_addr,
+                    t.tex_fmt,
+                    t.tex_width,
+                    t.tex_height,
+                    t.tex_mips.len(),
+                    t.min_filter,
+                    t.mag_filter,
+                    cmd2.zbuf_addr,
+                    cmd2.zbuf_mask,
+                    t.zbuf_bpp,
+                    t.zwrite,
+                    t.zfunc,
+                    t.alpha_blend,
+                    t.src_blend,
+                    t.dst_blend,
+                    t.alpha_test,
+                    t.alpha_func,
+                    t.alpha_ref,
+                    t.dither,
+                    t.flat_shade,
+                    t.fog_linear,
+                );
+                for &d in &diffs[..diffs.len().min(10)] {
+                    let loc = if (0x6_0000..0x6_0000 + RW * RH * 2).contains(&(d as u32)) {
+                        format!(
+                            "px=({},{})",
+                            (d as u32 - 0x6_0000) / 2 % RW,
+                            (d as u32 - 0x6_0000) / 2 / RW
+                        )
+                    } else if (0x4_0000..0x6_0000).contains(&(d as u32)) {
+                        "zbuf".to_string()
+                    } else {
+                        "tex/other".to_string()
+                    };
+                    eprintln!(
+                        "  off {d:#x}: scalar={:#04x} simd={:#04x} ({loc})",
+                        scalar_bytes[d], memory2.bytes[d],
+                    );
+                }
+            }
             assert_eq!(
                 scalar_bytes, memory2.bytes,
                 "simd/scalar mismatch in case {case}"

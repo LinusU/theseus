@@ -939,3 +939,33 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: profile shows workers ~47% parked at flush joins
   and ~45% of main in guest `call32_x86` — remaining raster share is
   per-tri setup and the join structure itself.
+- 2026-09-17 equivalence test was vacuous; fixed rho bug it hid:
+  What: the shared `R::f()` in `simd_span_kernel_matches_scalar_bit_
+  for_bit` divided a 31-bit LCG output by `u64::MAX`, so every float
+  coordinate sampled `lo` — all random triangles were degenerate
+  off-screen points and the "400 cases bit-for-bit" compared empty
+  frames. With the normalization fixed the test actually renders
+  (~1.5k px in case 0 alone) and immediately exposed a real kernel
+  bug: the perspective `rho` for per-lane mip/filter selection had
+  `dw`/`duw` swapped — `|dw - u*duw|` instead of `|duw - u*dw|` —
+  wrong mip level and wrong point-vs-linear choice on any draw with
+  non-uniform vertex w plus mips or a linear filter (uniform-w draws
+  take the per-tri `tri_tex` shortcut, which is why MM2 frames still
+  verified clean). Fixed the argument order; the test now passes
+  with real coverage, and a counter reset (`..cmd` moved the atomic
+  counters into cmd2) makes pixels_written/last_color meaningful.
+  Also added an `#[ignore]` `raster_mm2_shape_bench` (60k MM2-shaped
+  tris on 640x480+z16, serial and slotted timings) plus a small
+  reorder: the per-tri row-range early-out now runs before
+  area/cull/bbox, trimming the ~31/32 out-of-class visits each
+  residue class makes per drain. Repro: bench 164.0->161.7 ms/iter
+  serial, 195.4->193.5 slotted (~1%, within noise but strictly less
+  work per visit); counters over a 160s live run: ~1.9M tris/s
+  reaching the row loop at ~0.84 spans/tri — MM2's in-race draws are
+  dominated by 1-row slivers, so per-visit cost is the remaining
+  raster term. In-race frame dump at flip 34500 verified clean (cab,
+  headlight additive pass, minimap, text). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`.
+  Next: remaining raster share is per-tri setup and the 32x per-class
+  re-scan; guest `call32_x86` is ~45% of the main thread.
