@@ -1715,3 +1715,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   `HelpWatcher: CreateProcess failed.`, menu frames unchanged after.
   Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: fresh blocker hunts or external items remain.
+- 2026-09-17 VEHICLE SHOWCASE + locked-vehicle gating verified: What:
+  SELECT VEHICLE's VEHICLE SHOWCASE button (400,395) renders the
+  showroom screen — London Black Cab photo + spec sheet (engine/torque/
+  weight/wheelbase/length via DrawTextA) + DONE. The VEHICLE combo
+  (value text 505,287 opens the list, a lower-row click commits)
+  selected VW NEW BEETLE RSI (row ~320) and AUDI TT (row ~365): both are
+  locked on the test profile, and the game shows the full lock flow —
+  `LOCKED` overlay on the turntable model, the `YOU CANNOT PICK A LOCKED
+  VEHICLE` dialog (OK ~455,255), and the unlock-condition help text
+  (`place 1st-3rd in five London Circuit Races` / `six San Francisco
+  Checkpoint Races` — per-vehicle text). Driving a different player car
+  needs real unlock wins — authentic gating; the shared .pkg pipeline is
+  already proven in-race by ambient traffic/police/taxi models. Repro:
+  `0x28x3,0x0d` + `400,395` / `505,287;505,365` clicks on /tmp/mm2g ->
+  showcase + LOCKED dialog frames. Change: `doc/mm2-progress.md`.
+  Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: fresh blocker
+  hunts or external items remain.
