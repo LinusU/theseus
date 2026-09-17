@@ -3336,9 +3336,6 @@ fn transform_texcoords(v: &mut RhwVertex, m: &[f32; 16]) {
     v.v_w = nv * v.w;
 }
 
-static WARNED_TSS_ADDR: LazyLock<Mutex<HashSet<u32>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
 /// Map a texel index to the sampled one under a D3DTADDRESS_* mode:
 /// WRAP repeats (default), MIRROR flips each period, CLAMP pins to the
 /// edge texel. BORDER and MIRRORONCE fall back to WRAP, reported once.
@@ -3359,15 +3356,29 @@ fn addr_index_remapped(t: i32, n: u32, mode: u32) -> u32 {
         2 => {
             // D3DTADDRESS_MIRROR: even periods sample forward, odd
             // periods reversed — index n-m lands on the mirror seam.
+            if n.is_power_of_two() {
+                let p = t >> n.trailing_zeros();
+                let m = (t as u32) & (n - 1);
+                return if p & 1 == 0 { m } else { (n - m).min(n - 1) };
+            }
             let p = t.div_euclid(n as i32);
             let m = t.rem_euclid(n as i32) as u32;
             if p % 2 == 0 { m } else { (n - m).min(n - 1) }
         }
-        1 => t.rem_euclid(n as i32) as u32, // D3DTADDRESS_WRAP
+        1 => {
+            if n.is_power_of_two() {
+                return (t as u32) & (n - 1);
+            }
+            t.rem_euclid(n as i32) as u32 // D3DTADDRESS_WRAP
+        }
         _ => {
-            let mut warned = WARNED_TSS_ADDR.lock().unwrap_or_else(|e| e.into_inner());
-            if warned.insert(mode) {
+            // Warn-once via a mode bitmask — no lock on the hot path.
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            if mode < 64 && WARNED.fetch_or(1 << mode, Ordering::Relaxed) & (1 << mode) == 0 {
                 log::warn!("unhandled D3DTADDRESS mode {mode} - treated as WRAP");
+            }
+            if n.is_power_of_two() {
+                return (t as u32) & (n - 1);
             }
             t.rem_euclid(n as i32) as u32
         }

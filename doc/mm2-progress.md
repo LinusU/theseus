@@ -152,6 +152,17 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 division-free pow2 texture remapping: What:
+  `addr_index_remapped` (~5% of main-thread samples) now handles WRAP
+  and MIRROR on power-of-two sizes with masks/shifts instead of
+  `rem_euclid`/`div_euclid`, and the unknown-mode warn-once lost its
+  per-call `Mutex` for an atomic bitmask. The injected-drive benchmark
+  has ±30% run noise (frame-rate-dependent steering shifts the measured
+  scene), so no honest delta: a same-scene frame dump is correct and
+  the change is strictly less work per out-of-range tap. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: ~35-45/s plateau;
+  remaining levers are SIMD span shading or guest-side emulation.
 - 2026-09-17 generic band jobs on the raster pool: What: the two
   remaining per-frame `thread::scope` sites — Clear's whole-surface
   fill and `to_rgba`'s 565->RGBA conversion (~12 pthread spawns per
