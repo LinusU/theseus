@@ -3285,6 +3285,7 @@ static WARNED_TSS_ARGS: LazyLock<Mutex<HashSet<u32>>> =
 /// ALPHAREPLICATE broadcasts alpha into the color channels and COMPLEMENT
 /// inverts the result. SPECULAR and TEMP are not modelled: they resolve to
 /// the texture argument and are reported once.
+#[inline]
 fn tss_resolve(
     arg: u32,
     texel: (u8, u8, u8, u8),
@@ -3292,14 +3293,9 @@ fn tss_resolve(
     specular: u32,
     tfactor: u32,
 ) -> (u8, u8, u8, u8) {
-    let sel = arg & 0xf;
-    if sel > 4 {
-        let mut warned = WARNED_TSS_ARGS.lock().unwrap_or_else(|e| e.into_inner());
-        if warned.insert(sel) {
-            log::warn!("unhandled D3DTA_* arg {sel} - treated as TEXTURE");
-        }
-    }
-    let mut c = match sel {
+    // Selectors outside the modelled set were already reported when the
+    // draw decoded its stage-0 args; they resolve to TEXTURE here.
+    let mut c = match arg & 0xf {
         // D3DTA_CURRENT on stage 0 is the interpolated vertex color.
         0 | 1 => (
             ((diffuse >> 16) & 0xff) as u8,
@@ -3348,31 +3344,38 @@ fn tss_color_op(
     diff_a: u8,
 ) -> (u8, u8, u8) {
     let mul = |x: u8, y: u8, scale: u32| ((x as u32 * y as u32 * scale) / 255).min(255) as u8;
-    let ch = |f: &dyn Fn(u8, u8) -> u8| (f(a1.0, a2.0), f(a1.1, a2.1), f(a1.2, a2.2));
+    // Applies the op's per-channel function to the rgb lanes; a macro so
+    // each arm's closure stays statically dispatched in the pixel loop.
+    macro_rules! ch {
+        ($f:expr) => {{
+            let f = $f;
+            (f(a1.0, a2.0), f(a1.1, a2.1), f(a1.2, a2.2))
+        }};
+    }
     match op {
         // DISABLE leaves the second argument (current/diffuse) as the color.
         1 | 3 => (a2.0, a2.1, a2.2),
         2 => (a1.0, a1.1, a1.2),
-        4 => ch(&|x, y| mul(x, y, 1)),
-        5 => ch(&|x, y| mul(x, y, 2)),
-        6 => ch(&|x, y| mul(x, y, 4)),
-        7 => ch(&|x, y| (x as u16 + y as u16).min(255) as u8),
-        8 => ch(&|x, y| (x as i32 + y as i32 - 128).clamp(0, 255) as u8),
-        9 => ch(&|x, y| ((x as i32 + y as i32 - 128) * 2).clamp(0, 255) as u8),
-        10 => ch(&|x, y| (x as i32 - y as i32).clamp(0, 255) as u8),
+        4 => ch!(|x, y| mul(x, y, 1)),
+        5 => ch!(|x, y| mul(x, y, 2)),
+        6 => ch!(|x, y| mul(x, y, 4)),
+        7 => ch!(|x, y| (x as u16 + y as u16).min(255) as u8),
+        8 => ch!(|x, y| (x as i32 + y as i32 - 128).clamp(0, 255) as u8),
+        9 => ch!(|x, y| ((x as i32 + y as i32 - 128) * 2).clamp(0, 255) as u8),
+        10 => ch!(|x, y| (x as i32 - y as i32).clamp(0, 255) as u8),
         // ADDSMOOTH: arg1 + arg2 - arg1*arg2.
-        11 => ch(&|x, y| {
+        11 => ch!(|x, y| {
             let s = x as u16 + y as u16;
             let p = x as u16 * y as u16 / 255;
             s.saturating_sub(p).min(255) as u8
         }),
         12 => {
-            ch(&|x, y| ((x as u16 * diff_a as u16 + y as u16 * (255 - diff_a as u16)) / 255) as u8)
+            ch!(|x, y| ((x as u16 * diff_a as u16 + y as u16 * (255 - diff_a as u16)) / 255) as u8)
         }
-        13 => ch(&|x, y| ((x as u16 * tex_a as u16 + y as u16 * (255 - tex_a as u16)) / 255) as u8),
+        13 => ch!(|x, y| ((x as u16 * tex_a as u16 + y as u16 * (255 - tex_a as u16)) / 255) as u8),
         _ => {
             tss_warn_op(op);
-            ch(&|x, y| mul(x, y, 1))
+            ch!(|x, y| mul(x, y, 1))
         }
     }
 }
@@ -3626,6 +3629,8 @@ fn rasterize(
         alpha_op: u32,
         alpha_arg1: u32,
         alpha_arg2: u32,
+        tex_mod_diff: bool,
+        uses_specular: bool,
         tfactor: u32,
         dither: bool,
         tex_matrix: Option<[f32; 16]>,
@@ -3826,6 +3831,34 @@ fn rasterize(
         let alpha_op = tss_op(4, 2);
         let alpha_arg1 = tss_op(5, 2);
         let alpha_arg2 = tss_op(6, 1);
+        // D3DTA_* selectors outside the modelled set (TEMP etc.) resolve to
+        // TEXTURE per pixel; report each once here rather than per pixel.
+        for arg in [color_arg1, color_arg2, alpha_arg1, alpha_arg2] {
+            let sel = arg & 0xf;
+            if sel > 4
+                && WARNED_TSS_ARGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sel)
+            {
+                log::warn!("unhandled D3DTA_* arg {sel} - treated as TEXTURE");
+            }
+        }
+        // The config MM2 programs for nearly every draw — color and alpha
+        // both MODULATE(TEXTURE, DIFFUSE) with unmodified args — collapses
+        // to four channel multiplies per pixel, so flag it once at draw
+        // time. DIFFUSE and CURRENT both mean the vertex color on stage 0.
+        let plain_diff = |a: u32| a == 0 || a == 1;
+        let tex_mod_diff = color_op == 4
+            && color_arg1 == 2
+            && plain_diff(color_arg2)
+            && alpha_op == 4
+            && alpha_arg1 == 2
+            && plain_diff(alpha_arg2);
+        // The specular lerp only matters when an arg selects D3DTA_SPECULAR.
+        let uses_specular = [color_arg1, color_arg2, alpha_arg1, alpha_arg2]
+            .iter()
+            .any(|a| a & 0xf == 4);
         // D3DRENDERSTATE_TEXTUREFACTOR = 160, defaults to opaque white.
         let tfactor = device
             .render_states
@@ -3954,6 +3987,8 @@ fn rasterize(
             alpha_op,
             alpha_arg1,
             alpha_arg2,
+            tex_mod_diff,
+            uses_specular,
             tfactor,
             dither,
             tex_matrix,
@@ -4307,15 +4342,19 @@ fn rasterize(
                     beta,
                     gamma,
                 );
-                let specular = shade3(
-                    t.flat_shade,
-                    a.specular,
-                    b.specular,
-                    c.specular,
-                    alpha,
-                    beta,
-                    gamma,
-                );
+                let specular = if t.uses_specular {
+                    shade3(
+                        t.flat_shade,
+                        a.specular,
+                        b.specular,
+                        c.specular,
+                        alpha,
+                        beta,
+                        gamma,
+                    )
+                } else {
+                    0
+                };
                 let diff_a = ((diffuse >> 24) & 0xff) as f32;
                 let texel = if t.tex_addr != 0 {
                     // rho is the texel-space UV derivative magnitude, needed
@@ -4387,12 +4426,28 @@ fn rasterize(
                 } else {
                     (0xff, 0xff, 0xff, 0xff)
                 };
-                let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
-                let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
-                let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
-                let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
-                let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
-                let sa = tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32;
+                let (r, g, bl, sa) = if t.tex_mod_diff {
+                    // MODULATE(TEXTURE, DIFFUSE) on both pipes — four channel
+                    // multiplies, no per-pixel arg/op decode.
+                    (
+                        (texel.0 as u32 * ((diffuse >> 16) & 0xff) / 255) as u8,
+                        (texel.1 as u32 * ((diffuse >> 8) & 0xff) / 255) as u8,
+                        (texel.2 as u32 * (diffuse & 0xff) / 255) as u8,
+                        (texel.3 as u32 * ((diffuse >> 24) & 0xff) / 255) as f32,
+                    )
+                } else {
+                    let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
+                    let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
+                    let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
+                    let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
+                    let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
+                    (
+                        r,
+                        g,
+                        bl,
+                        tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32,
+                    )
+                };
 
                 // Linear fog: view-space depth is 1/w (rhw).  Objects inside
                 // FOGSTART keep full color, objects past FOGEND become fog.
@@ -4635,7 +4690,11 @@ fn rasterize(
             };
 
             let diffuse = shade2(t.flat_shade, a.diffuse, b.diffuse, one, ti);
-            let specular = shade2(t.flat_shade, a.specular, b.specular, one, ti);
+            let specular = if t.uses_specular {
+                shade2(t.flat_shade, a.specular, b.specular, one, ti)
+            } else {
+                0
+            };
             let diff_a = ((diffuse >> 24) & 0xff) as f32;
             let texel = if t.tex_addr != 0 {
                 // A one-pixel line has no cross direction for a mip
@@ -4651,12 +4710,26 @@ fn rasterize(
             } else {
                 (0xff, 0xff, 0xff, 0xff)
             };
-            let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
-            let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
-            let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
-            let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
-            let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
-            let sa = tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32;
+            let (r, g, bl, sa) = if t.tex_mod_diff {
+                (
+                    (texel.0 as u32 * ((diffuse >> 16) & 0xff) / 255) as u8,
+                    (texel.1 as u32 * ((diffuse >> 8) & 0xff) / 255) as u8,
+                    (texel.2 as u32 * (diffuse & 0xff) / 255) as u8,
+                    (texel.3 as u32 * ((diffuse >> 24) & 0xff) / 255) as f32,
+                )
+            } else {
+                let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
+                let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
+                let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
+                let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
+                let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
+                (
+                    r,
+                    g,
+                    bl,
+                    tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32,
+                )
+            };
 
             let mut rgb = (r, g, bl);
             if t.fog_linear && w_sum != 0.0 {

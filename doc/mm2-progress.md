@@ -152,6 +152,20 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 stage-0 TSS decode hoisted out of the pixel loop: What: the
+  per-pixel `tss_resolve` x4 + `tss_*_op` dispatch was the top host cost
+  (2723/11090 in-race `sample` hits). The `sel > 4` D3DTA warn moved to
+  draw setup, `tss_color_op`'s `&dyn Fn` channel mapper became a macro,
+  the specular `shade3`/`shade2` runs only when an arg selects
+  D3DTA_SPECULAR, and the canonical MM2 program MODULATE(TEXTURE,DIFFUSE)
+  on both pipes gets a four-multiply fast path flagged once per draw.
+  Repro: same 120s headless London roam A/B (parked-car facade view) ->
+  in-race flip cadence ~5.3/s -> ~8.3/s; frame dump renders identically.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`. Next:
+  `sample_texel_linear`/`addr_index` (~2.3k samples) are the next
+  rasterizer cost; windowed pacing recheck on a display.
+
 - 2026-09-17 brake/reverse verified — sustained backward motion under a
   pure Down-hold: What: the archive's "brake/reverse unverified" item was
   a wedged-car artifact. A clean SF roam that holds ONLY Down (0x28) from
