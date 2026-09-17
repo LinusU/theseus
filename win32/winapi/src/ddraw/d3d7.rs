@@ -3143,7 +3143,19 @@ static WARNED_TSS_ADDR: LazyLock<Mutex<HashSet<u32>>> =
 /// Map a texel index to the sampled one under a D3DTADDRESS_* mode:
 /// WRAP repeats (default), MIRROR flips each period, CLAMP pins to the
 /// edge texel. BORDER and MIRRORONCE fall back to WRAP, reported once.
+#[inline]
 fn addr_index(t: i32, n: u32, mode: u32) -> u32 {
+    if !matches!(mode, 1..=3) {
+        let mut warned = WARNED_TSS_ADDR.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.insert(mode) {
+            log::warn!("unhandled D3DTADDRESS mode {mode} - treated as WRAP");
+        }
+    }
+    // Every handled mode is the identity on in-range indices — only
+    // out-of-range taps pay the remap division.
+    if t >= 0 && (t as u32) < n {
+        return t as u32;
+    }
     match mode {
         3 => t.clamp(0, n as i32 - 1) as u32, // D3DTADDRESS_CLAMP
         2 => {
@@ -3154,13 +3166,7 @@ fn addr_index(t: i32, n: u32, mode: u32) -> u32 {
             if p % 2 == 0 { m } else { (n - m).min(n - 1) }
         }
         1 => t.rem_euclid(n as i32) as u32, // D3DTADDRESS_WRAP
-        _ => {
-            let mut warned = WARNED_TSS_ADDR.lock().unwrap_or_else(|e| e.into_inner());
-            if warned.insert(mode) {
-                log::warn!("unhandled D3DTADDRESS mode {mode} - treated as WRAP");
-            }
-            t.rem_euclid(n as i32) as u32
-        }
+        _ => t.rem_euclid(n as i32) as u32,
     }
 }
 
@@ -3215,9 +3221,10 @@ fn sample_texel_linear(
     let y0 = fy.floor() as i32;
     let dx = fx - x0 as f32;
     let dy = fy - y0 as f32;
-    let tap = |x: i32, y: i32| {
-        let x = addr_index(x, width, au);
-        let y = addr_index(y, height, av);
+    // Each axis remaps once; the four taps share the two remapped indices.
+    let (xa, xb) = (addr_index(x0, width, au), addr_index(x0 + 1, width, au));
+    let (ya, yb) = (addr_index(y0, height, av), addr_index(y0 + 1, height, av));
+    let tap = |x: u32, y: u32| {
         let at = (addr + (y * width + x) * 2) as usize;
         let p = bytes
             .get(at..at + 2)
@@ -3225,24 +3232,19 @@ fn sample_texel_linear(
             .unwrap_or(0);
         decode_texel(p, fmt)
     };
-    let c00 = tap(x0, y0);
-    let c10 = tap(x0 + 1, y0);
-    let c01 = tap(x0, y0 + 1);
-    let c11 = tap(x0 + 1, y0 + 1);
+    let (c00, c10, c01, c11) = (tap(xa, ya), tap(xb, ya), tap(xa, yb), tap(xb, yb));
     // Lerp each channel: top row c00->c10, bottom c01->c11, then across.
-    let mix = |i: usize| {
-        let g = |c: (u8, u8, u8, u8)| match i {
-            0 => c.0,
-            1 => c.1,
-            2 => c.2,
-            _ => c.3,
-        };
-        let a = g(c00) as f32 + (g(c10) as f32 - g(c00) as f32) * dx;
-        let b = g(c01) as f32 + (g(c11) as f32 - g(c01) as f32) * dx;
-        (a + (b - a) * dy) as u8
+    let lerp = |a: u8, b: u8, c: u8, d: u8| {
+        let top = a as f32 + (b as f32 - a as f32) * dx;
+        let bot = c as f32 + (d as f32 - c as f32) * dx;
+        (top + (bot - top) * dy) as u8
     };
-    let (r, g, b, a) = (mix(0), mix(1), mix(2), mix(3));
-    Some((r, g, b, a))
+    Some((
+        lerp(c00.0, c10.0, c01.0, c11.0),
+        lerp(c00.1, c10.1, c01.1, c11.1),
+        lerp(c00.2, c10.2, c01.2, c11.2),
+        lerp(c00.3, c10.3, c01.3, c11.3),
+    ))
 }
 
 /// Interpolate a packed ARGB vertex color across three barycentric

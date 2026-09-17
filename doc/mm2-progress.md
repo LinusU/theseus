@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 texel-address early-out + direct bilinear lerps: What:
+  `addr_index` short-circuits `0 <= t < n` (identity under every handled
+  mode, skipping the remap division) with the unhandled-mode warn moved
+  ahead of it, and `sample_texel_linear` shares the two remapped indices
+  across the four taps and lerps channels directly instead of through
+  per-channel `match` closures. Repro: same London roam -> in-race
+  ~8.3/s -> ~9.4-10/s (pre-series baseline ~5.3/s). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: rho/mip
+  derivative is recomputed per pixel but is per-triangle constant
+  (affine) or a cheap ratio (persp); also `rasterize` body ~2.5k samples.
+
 - 2026-09-17 stage-0 TSS decode hoisted out of the pixel loop: What: the
   per-pixel `tss_resolve` x4 + `tss_*_op` dispatch was the top host cost
   (2723/11090 in-race `sample` hits). The `sel > 4` D3DTA warn moved to
