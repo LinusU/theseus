@@ -5379,15 +5379,25 @@ fn rasterize(
         }
     }
     // Push and wake the pool so workers stream the draw while the guest
-    // keeps executing. THESEUS_NO_STREAM leaves workers parked until a
-    // flush, which is the old drain-at-flush batching.
+    // keeps executing. Workers park only when no class has pending work
+    // (`items_done` covers the whole queue), so a notify is needed just
+    // on that drained→nonempty edge; owners pick up later pushes on
+    // their own. THESEUS_NO_STREAM leaves workers parked until a flush,
+    // which is the old drain-at-flush batching.
     let pool = raster_pool();
     {
         let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        sh.bytes = ctx.memory.bytes.as_ptr() as usize;
-        sh.nbytes = ctx.memory.bytes.len();
+        let bytes = ctx.memory.bytes.as_ptr() as usize;
+        if sh.bytes != bytes {
+            sh.bytes = bytes;
+            sh.nbytes = ctx.memory.bytes.len();
+        }
         sh.cmds.push(Box::new(cmd));
-        if !ENV_KNOBS.no_stream {
+        let qlen = sh.cmds.len() as u32;
+        let claimable = sh.parked != 0
+            && (0..PLAN_MOD as u32)
+                .any(|s| sh.cls_owner[s as usize] == 0 && sh.cls_done[s as usize] < qlen);
+        if claimable && !ENV_KNOBS.no_stream {
             pool.go.notify_all();
         }
     }
@@ -5492,6 +5502,9 @@ struct PoolShared {
     cls_owner: [u8; PLAN_MOD],
     /// Completed (class, command) work items for the current queue.
     items_done: usize,
+    /// Workers currently parked on `go` — a push only needs to notify
+    /// when someone is asleep AND a free class has work.
+    parked: u32,
     /// Published guest-memory view for the raster workers.
     bytes: usize,
     nbytes: usize,
@@ -5510,6 +5523,7 @@ fn raster_pool() -> &'static RasterPool {
                 cls_done: [0; PLAN_MOD],
                 cls_owner: [0; PLAN_MOD],
                 items_done: 0,
+                parked: 0,
                 bytes: 0,
                 nbytes: 0,
             }),
@@ -5554,41 +5568,56 @@ fn claim_class(sh: &mut PoolShared, id: u8) -> Option<u32> {
     None
 }
 
+/// How many items a class owner claims per lock acquisition — bounds
+/// the pointer stash and the band-job response latency while cutting
+/// mutex traffic ~8x versus per-item claiming.
+const CLAIM_RUN: u32 = 8;
+
 /// Render every queued command's residue class `s` in submission order
 /// until caught up — commands that arrive mid-class are picked up too.
 /// Releases the class at the queue end, or early when a band job is
 /// waiting on this worker (`seen` tracks job epochs; the flush caller
-/// passes `None` and never yields to jobs).
+/// passes `None` and never yields to jobs). Completion counts fold into
+/// `items_done` at the next lock acquisition — a flush can only observe
+/// `items_done == len * PLAN_MOD` after every claimant has folded, so
+/// no command is ever taken while still rendering.
 fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<&mut u64>) {
+    let mut run_done = 0usize;
+    let mut ptrs: Vec<*const DrawCmd> = Vec::with_capacity(CLAIM_RUN as usize);
     loop {
-        let ptr = {
+        {
             let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            if run_done != 0 {
+                sh.items_done += run_done;
+                run_done = 0;
+                if sh.items_done == sh.cmds.len() * PLAN_MOD {
+                    pool.done.notify_all();
+                }
+            }
             if sh.cls_owner[s as usize] != id {
                 // A completed flush reset the cursors; a new owner may
                 // already hold this class — do not touch it.
                 return;
             }
             let job_waiting = sh.job_fn.is_some() && seen.as_ref().is_some_and(|v| **v < sh.epoch);
+            let qlen = sh.cmds.len() as u32;
             let i = sh.cls_done[s as usize];
-            if job_waiting || i as usize >= sh.cmds.len() {
+            if job_waiting || i >= qlen {
                 sh.cls_owner[s as usize] = 0;
                 return;
             }
-            sh.cls_done[s as usize] = i + 1;
-            // SAFETY: the boxed command stays in `sh.cmds` until a flush
-            // observes `items_done == len * PLAN_MOD`, which is at least
-            // this item's completion bump below.
-            sh.cmds[i as usize].as_ref() as *const DrawCmd
-        };
-        // SAFETY: `ptr` is live per the comment above; each row is
-        // rendered by exactly one claimant (the class owner), so the
-        // parallel result matches the serial draw order.
-        render_band(unsafe { &*ptr }, m, s as i32);
-        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        sh.items_done += 1;
-        if sh.items_done == sh.cmds.len() * PLAN_MOD {
-            pool.done.notify_all();
+            let n = (qlen - i).min(CLAIM_RUN);
+            sh.cls_done[s as usize] = i + n;
+            // SAFETY: a boxed command stays in `sh.cmds` until a flush
+            // observes `items_done == len * PLAN_MOD`, which requires
+            // this run's completion fold above — the pointers stay live.
+            ptrs.clear();
+            ptrs.extend((i..i + n).map(|k| sh.cmds[k as usize].as_ref() as *const DrawCmd));
         }
+        for &p in &ptrs {
+            render_band(unsafe { &*p }, m, s as i32);
+        }
+        run_done += ptrs.len();
     }
 }
 
@@ -5613,7 +5642,9 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
                 if let Some(s) = claim_class(&mut sh, band as u8) {
                     break W::Class(s, pool_mem(&sh));
                 }
+                sh.parked += 1;
                 sh = pool.go.wait(sh).unwrap_or_else(|e| e.into_inner());
+                sh.parked -= 1;
             }
         };
         let t0 = std::time::Instant::now();

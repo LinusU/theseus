@@ -1024,3 +1024,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next: raster
   is off the critical path — investigate the ~46% guest `call32_x86`
   and the per-flip `to_rgba` conversion.
+- 2026-09-17 scheduler lock contention: What: profiling the streaming
+  build showed the enqueue push and per-item claim accounting hammering
+  the one pool mutex (~15% of the main thread in `psynch_mutexwait`).
+  Class owners now claim up to CLAIM_RUN=8 items per lock and fold
+  their completion count into the same critical section (the flush
+  barrier still can't fire early — uncounted claims keep `items_done`
+  below target); enqueue notifies only when workers are parked AND a
+  free class has work (`parked` counter + claimable scan, only when
+  parked>0); the memory view republish is skipped when unchanged.
+  Repro: same London-roam command; in-race flush tail 2.8ms->~0.5ms,
+  backlog at flush ~245->~50-75 cmds, in-race ~48.5 flips/s. Menu
+  flip-500 dump byte-identical vs drain-at-flush. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  raster is now ~fully overlapped — the frame is guest `call32_x86`
+  (~58% of main thread) + host; investigate the per-flip `to_rgba`
+  conversion and guest op-helper overhead.
