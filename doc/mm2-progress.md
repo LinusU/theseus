@@ -1040,3 +1040,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   raster is now ~fully overlapped — the frame is guest `call32_x86`
   (~58% of main thread) + host; investigate the per-flip `to_rgba`
   conversion and guest op-helper overhead.
+- 2026-09-17 lock-free raster queue: What: the enqueue push + worker
+  claims all funneled through one `sh` mutex — ~8% of the main thread
+  was in `psynch_mutexwait` on macOS (os_unfair_lock sleeps on first
+  contention). The queue is now a fixed-capacity slot ring
+  (`slots[QUEUE_CAP]` + `qlen` release-store append, producer-owned),
+  class cursors are atomics (CAS owner claim, single-writer done
+  cursor, `items_done` fetch_add fold), and the only mutexes left are
+  cold paths: `park` (parked-count + `go` wake, serialized check-and-
+  wait), `dmu`/`done` (drain barrier), `job`/`job_done` (band joins —
+  a condvar binds to one mutex; the shared-`done` version panicked
+  `condition variable with two mutexes` at GameLoop, caught by the
+  London-crash-course repro). Repro: same London roam
+  `THESEUS_INJECT_CLICK` sequence -> in-race ~48.5 -> 54.3 flips/s,
+  flush tail ~0.5ms -> ~0.2ms, backlog ~50-75 -> ~13-22 cmds. Menu
+  flip-500 dump byte-identical. Change: `win32/winapi/src/ddraw/
+  d3d7.rs`. Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next: raster is off the critical
+  path entirely (flush tail ~0.2ms) — the frame is guest `call32_x86`
+  (~50% generated code + op helpers) + the API-side vertex pipeline
+  in `rasterize` (~10%: transform, clip, per-draw Vec allocs).

@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 
 use runtime::*;
@@ -5379,25 +5379,30 @@ fn rasterize(
         }
     }
     // Push and wake the pool so workers stream the draw while the guest
-    // keeps executing. Workers park only when no class has pending work
-    // (`items_done` covers the whole queue), so a notify is needed just
-    // on that drained→nonempty edge; owners pick up later pushes on
-    // their own. THESEUS_NO_STREAM leaves workers parked until a flush,
-    // which is the old drain-at-flush batching.
+    // keeps executing — the append itself is lock-free: write the slot,
+    // then publish via a `qlen` release store. THESEUS_NO_STREAM leaves
+    // workers parked until a flush, which is the old drain-at-flush
+    // batching.
     let pool = raster_pool();
-    {
-        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = ctx.memory.bytes.as_ptr() as usize;
-        if sh.bytes != bytes {
-            sh.bytes = bytes;
-            sh.nbytes = ctx.memory.bytes.len();
-        }
-        sh.cmds.push(Box::new(cmd));
-        let qlen = sh.cmds.len() as u32;
-        let claimable = sh.parked != 0
-            && (0..PLAN_MOD as u32)
-                .any(|s| sh.cls_owner[s as usize] == 0 && sh.cls_done[s as usize] < qlen);
-        if claimable && !ENV_KNOBS.no_stream {
+    let mut i = pool.qlen.load(Ordering::Relaxed);
+    if i >= QUEUE_CAP {
+        // Over-capacity just means an early flush — drains and resets.
+        flush_raster(&mut ctx.memory);
+        i = pool.qlen.load(Ordering::Relaxed);
+    }
+    pool.slots[i].store(Box::into_raw(Box::new(cmd)) as usize, Ordering::Relaxed);
+    let bytes = ctx.memory.bytes.as_ptr() as usize;
+    if pool.bytes.load(Ordering::Relaxed) != bytes {
+        pool.bytes.store(bytes, Ordering::Relaxed);
+        pool.nbytes.store(ctx.memory.bytes.len(), Ordering::Relaxed);
+    }
+    pool.qlen.store(i + 1, Ordering::Release);
+    if !ENV_KNOBS.no_stream {
+        // A notify is only needed when a worker is parked AND the push
+        // made a free class claimable — both checks ride under `park`
+        // so they serialize with the workers' park sequence.
+        let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+        if *p != 0 && pool.has_claimable() {
             pool.go.notify_all();
         }
     }
@@ -5454,24 +5459,56 @@ pub(crate) const MAX_BANDS: usize = 16;
 /// the same contract the raster publish uses for its slices.
 type BandJob = unsafe fn(usize, usize);
 
-/// A persistent raster pool and streaming scheduler. `rasterize` pushes
-/// commands onto `sh.cmds` and wakes workers, so queued draws render
-/// while the guest keeps executing; `flush_raster` waits for the queue
-/// to drain fully. Within a queue batch there are no cross-command
-/// hazards — the enqueue overlap check flushes whenever a texture span
-/// meets a queued render target — so the only ordering rule is that
-/// each residue class's commands render in submission order. A worker
-/// owns one class at a time (`cls_owner`), walks its `cls_done` cursor
-/// forward, and keeps going as long as commands arrive — there is no
-/// batch barrier, so the pool overlaps guest execution continuously.
-/// Single-producer: only the emulation thread enqueues and flushes.
+/// A persistent raster pool and streaming scheduler. `rasterize` appends
+/// to a fixed-capacity slot ring and publishes with a `qlen` release
+/// store — the enqueue is fully lock-free. Workers claim residue classes
+/// by CAS-ing `cls_owner`, walk `cls_done` forward, and fold completions
+/// into `items_done`, so queued draws render while the guest keeps
+/// executing; `flush_raster` waits for the queue to drain fully. Within
+/// a queue batch there are no cross-command hazards — the enqueue
+/// overlap check flushes whenever a texture span meets a queued render
+/// target — so the only ordering rule is that each residue class's
+/// commands render in submission order. There is no batch barrier, so
+/// the pool overlaps guest execution continuously. Single-producer: only
+/// the emulation thread enqueues and flushes.
 struct RasterPool {
-    sh: Mutex<PoolShared>,
-    /// Wakes parked workers on a push or a published band job.
+    /// Command slots: `slots[i]` holds a leaked `Box<DrawCmd>` as usize,
+    /// valid once `i < qlen`. The producer writes the slot then bumps
+    /// `qlen` (Release), so a worker that observes `i < qlen` (Acquire)
+    /// sees the pointer. Slots stay live until the flush reclaims them
+    /// after `items_done` covers the whole batch — a claimed-but-
+    /// unfinished item keeps `items_done` below target, so no box is
+    /// ever freed while a worker renders it.
+    slots: Vec<AtomicUsize>,
+    /// Queue length — the only queue mutation workers observe.
+    qlen: AtomicUsize,
+    /// Completed (class, command) work items for the current queue.
+    items_done: AtomicUsize,
+    /// Per-residue-class claim cursor: the index of the next queued
+    /// command to render for that class (== commands already claimed).
+    /// Only the owner writes; readers use Acquire.
+    cls_done: [AtomicU32; PLAN_MOD],
+    /// Per-class owner: 0 is free, otherwise the claimant's id (band
+    /// 1..=nworkers, or MAIN_OWNER for the flush caller). CAS-claimed.
+    cls_owner: [AtomicU8; PLAN_MOD],
+    /// Published guest-memory view for the raster workers.
+    bytes: AtomicUsize,
+    nbytes: AtomicUsize,
+    /// Band-job state — a cold path, a real mutex is fine.
+    job: Mutex<JobShared>,
+    /// Job epoch mirror so a mid-class worker yields without the lock.
+    job_epoch: AtomicU64,
+    /// Worker parking: guards the parked count and pairs `go`, so the
+    /// enqueue's notify is serialized with a worker's check-and-wait —
+    /// a wakeup can't slip between them.
+    park: Mutex<u32>,
     go: Condvar,
-    /// Signals a drained raster queue (`items_done` hit the target) or a
-    /// finished band job (`pending` hit zero).
+    /// Drain barrier: `dmu` pairs `done` for the queue-drain wait; the
+    /// last folder takes `dmu` briefly to notify. A condvar binds to
+    /// one mutex — the band-job join gets its own pair.
+    dmu: Mutex<()>,
     done: Condvar,
+    job_done: Condvar,
     /// Spawned worker count (bands 1..=nworkers; the caller is band 0).
     nworkers: usize,
     /// Per-worker wall time of the previous claim run (index = worker
@@ -5483,52 +5520,67 @@ struct RasterPool {
 /// band number (1..=nworkers) and 0 means free.
 const MAIN_OWNER: u8 = u8::MAX;
 
-struct PoolShared {
+/// Queue capacity per batch; hitting it just forces an early flush.
+const QUEUE_CAP: usize = 4096;
+
+struct JobShared {
     /// Band-job epoch; a worker runs a published job once per epoch.
     epoch: u64,
-    job_fn: Option<BandJob>,
-    job_ctx: usize,
+    f: Option<BandJob>,
+    ctx: usize,
     /// Workers that have not yet finished the current job.
     pending: usize,
-    /// The deferred raster queue. Commands stay boxed so a worker's raw
-    /// pointer stays valid while the Vec grows under it.
-    #[allow(clippy::vec_box)]
-    cmds: Vec<Box<DrawCmd>>,
-    /// Per-residue-class claim cursor: the index of the next queued
-    /// command to render for that class (== commands already claimed).
-    cls_done: [u32; PLAN_MOD],
-    /// Per-class owner: 0 is free, otherwise the claimant's id (band
-    /// 1..=nworkers, or MAIN_OWNER for the flush caller).
-    cls_owner: [u8; PLAN_MOD],
-    /// Completed (class, command) work items for the current queue.
-    items_done: usize,
-    /// Workers currently parked on `go` — a push only needs to notify
-    /// when someone is asleep AND a free class has work.
-    parked: u32,
-    /// Published guest-memory view for the raster workers.
-    bytes: usize,
-    nbytes: usize,
+}
+
+impl RasterPool {
+    /// Any free residue class still has queued commands?
+    fn has_claimable(&self) -> bool {
+        let q = self.qlen.load(Ordering::Acquire) as u32;
+        (0..PLAN_MOD).any(|s| {
+            self.cls_done[s].load(Ordering::Acquire) < q
+                && self.cls_owner[s].load(Ordering::Acquire) == 0
+        })
+    }
+
+    /// The raster workers' view of guest memory, rebuilt per claim from
+    /// the slice the last enqueue or flush published.
+    fn mem(&self) -> PixMem<'static> {
+        let bytes = self.bytes.load(Ordering::Acquire);
+        let nbytes = self.nbytes.load(Ordering::Acquire);
+        // SAFETY: the published slice is the guest memory image; it
+        // outlives every render because a flush waits for `items_done`
+        // to cover the queue before the publisher may drop or reuse it.
+        let b = unsafe { std::slice::from_raw_parts(bytes as *const AtomicU8, nbytes) };
+        PixMem {
+            b,
+            al2: bytes & 1 == 0,
+        }
+    }
 }
 
 fn raster_pool() -> &'static RasterPool {
     static POOL: LazyLock<&'static RasterPool> = LazyLock::new(|| {
         let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS);
         let pool: &'static RasterPool = Box::leak(Box::new(RasterPool {
-            sh: Mutex::new(PoolShared {
+            slots: (0..QUEUE_CAP).map(|_| AtomicUsize::new(0)).collect(),
+            qlen: AtomicUsize::new(0),
+            items_done: AtomicUsize::new(0),
+            cls_done: std::array::from_fn(|_| AtomicU32::new(0)),
+            cls_owner: std::array::from_fn(|_| AtomicU8::new(0)),
+            bytes: AtomicUsize::new(0),
+            nbytes: AtomicUsize::new(0),
+            job: Mutex::new(JobShared {
                 epoch: 0,
-                job_fn: None,
-                job_ctx: 0,
+                f: None,
+                ctx: 0,
                 pending: 0,
-                cmds: Vec::new(),
-                cls_done: [0; PLAN_MOD],
-                cls_owner: [0; PLAN_MOD],
-                items_done: 0,
-                parked: 0,
-                bytes: 0,
-                nbytes: 0,
             }),
+            job_epoch: AtomicU64::new(0),
+            park: Mutex::new(0),
             go: Condvar::new(),
+            dmu: Mutex::new(()),
             done: Condvar::new(),
+            job_done: Condvar::new(),
             nworkers: k - 1,
             band_ns: Default::default(),
         }));
@@ -5540,37 +5592,26 @@ fn raster_pool() -> &'static RasterPool {
     *POOL
 }
 
-/// The raster workers' view of guest memory, rebuilt per claim from the
-/// slice the last enqueue or flush published.
-fn pool_mem(sh: &PoolShared) -> PixMem<'static> {
-    // SAFETY: the published slice is the guest memory image; it outlives
-    // every render because a flush waits for `items_done` to cover the
-    // queue before the publisher may drop or reuse that memory.
-    let bytes = unsafe { std::slice::from_raw_parts(sh.bytes as *const AtomicU8, sh.nbytes) };
-    PixMem {
-        b: bytes,
-        al2: sh.bytes & 1 == 0,
-    }
-}
-
 /// Claim a free residue class that still has queued commands. The
 /// caller owns the class until it releases it — ownership is what
 /// serializes a class's commands even though classes interleave.
-fn claim_class(sh: &mut PoolShared, id: u8) -> Option<u32> {
-    let qlen = sh.cmds.len() as u32;
+fn claim_class(pool: &RasterPool, id: u8) -> Option<u32> {
+    let q = pool.qlen.load(Ordering::Acquire) as u32;
     for off in 0..PLAN_MOD as u32 {
         let s = (id as u32 + off) % PLAN_MOD as u32;
-        if sh.cls_owner[s as usize] == 0 && sh.cls_done[s as usize] < qlen {
-            sh.cls_owner[s as usize] = id;
+        if pool.cls_done[s as usize].load(Ordering::Acquire) < q
+            && pool.cls_owner[s as usize]
+                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             return Some(s);
         }
     }
     None
 }
 
-/// How many items a class owner claims per lock acquisition — bounds
-/// the pointer stash and the band-job response latency while cutting
-/// mutex traffic ~8x versus per-item claiming.
+/// How many items a class owner claims per scan — bounds the pointer
+/// stash and the band-job response latency.
 const CLAIM_RUN: u32 = 8;
 
 /// Render every queued command's residue class `s` in submission order
@@ -5578,42 +5619,45 @@ const CLAIM_RUN: u32 = 8;
 /// Releases the class at the queue end, or early when a band job is
 /// waiting on this worker (`seen` tracks job epochs; the flush caller
 /// passes `None` and never yields to jobs). Completion counts fold into
-/// `items_done` at the next lock acquisition — a flush can only observe
-/// `items_done == len * PLAN_MOD` after every claimant has folded, so
-/// no command is ever taken while still rendering.
+/// `items_done` per claimed run — a flush can only observe
+/// `items_done == qlen * PLAN_MOD` after every claimant has folded, so
+/// no command is ever reclaimed while still rendering.
 fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<&mut u64>) {
+    let s_idx = s as usize;
     let mut run_done = 0usize;
     let mut ptrs: Vec<*const DrawCmd> = Vec::with_capacity(CLAIM_RUN as usize);
     loop {
-        {
-            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-            if run_done != 0 {
-                sh.items_done += run_done;
-                run_done = 0;
-                if sh.items_done == sh.cmds.len() * PLAN_MOD {
-                    pool.done.notify_all();
-                }
+        if run_done != 0 {
+            let total = pool.items_done.fetch_add(run_done, Ordering::AcqRel) + run_done;
+            run_done = 0;
+            if total >= pool.qlen.load(Ordering::Acquire) * PLAN_MOD {
+                let _g = pool.dmu.lock().unwrap_or_else(|e| e.into_inner());
+                pool.done.notify_all();
             }
-            if sh.cls_owner[s as usize] != id {
-                // A completed flush reset the cursors; a new owner may
-                // already hold this class — do not touch it.
-                return;
-            }
-            let job_waiting = sh.job_fn.is_some() && seen.as_ref().is_some_and(|v| **v < sh.epoch);
-            let qlen = sh.cmds.len() as u32;
-            let i = sh.cls_done[s as usize];
-            if job_waiting || i >= qlen {
-                sh.cls_owner[s as usize] = 0;
-                return;
-            }
-            let n = (qlen - i).min(CLAIM_RUN);
-            sh.cls_done[s as usize] = i + n;
-            // SAFETY: a boxed command stays in `sh.cmds` until a flush
-            // observes `items_done == len * PLAN_MOD`, which requires
-            // this run's completion fold above — the pointers stay live.
-            ptrs.clear();
-            ptrs.extend((i..i + n).map(|k| sh.cmds[k as usize].as_ref() as *const DrawCmd));
         }
+        if pool.cls_owner[s_idx].load(Ordering::Acquire) != id {
+            // A completed flush reset the cursors; a new owner may
+            // already hold this class — do not touch it.
+            return;
+        }
+        let job_waiting = seen
+            .as_ref()
+            .is_some_and(|v| **v < pool.job_epoch.load(Ordering::Acquire));
+        let q = pool.qlen.load(Ordering::Acquire) as u32;
+        let i = pool.cls_done[s_idx].load(Ordering::Relaxed);
+        if job_waiting || i >= q {
+            pool.cls_owner[s_idx].store(0, Ordering::Release);
+            return;
+        }
+        let n = (q - i).min(CLAIM_RUN);
+        pool.cls_done[s_idx].store(i + n, Ordering::Relaxed);
+        // SAFETY: slot k holds a live `Box<DrawCmd>` until the flush
+        // reclaims the batch, which requires this run's fold above —
+        // the pointers stay live.
+        ptrs.clear();
+        ptrs.extend(
+            (i..i + n).map(|k| pool.slots[k as usize].load(Ordering::Relaxed) as *const DrawCmd),
+        );
         for &p in &ptrs {
             render_band(unsafe { &*p }, m, s as i32);
         }
@@ -5626,42 +5670,55 @@ fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<
 fn band_worker(pool: &'static RasterPool, band: i32) {
     let mut seen = 0u64;
     loop {
-        enum W {
-            Job(BandJob, usize),
-            Class(u32, PixMem<'static>),
-        }
-        let w = {
-            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(f) = sh.job_fn
-                    && seen < sh.epoch
+        if pool.job_epoch.load(Ordering::Acquire) > seen {
+            let job = {
+                let j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(f) = j.f
+                    && seen < j.epoch
                 {
-                    seen = sh.epoch;
-                    break W::Job(f, sh.job_ctx);
+                    let ctx = j.ctx;
+                    seen = j.epoch;
+                    Some((f, ctx))
+                } else {
+                    // The job already ran to completion — mark it seen
+                    // so the epoch check stops firing.
+                    seen = j.epoch;
+                    None
                 }
-                if let Some(s) = claim_class(&mut sh, band as u8) {
-                    break W::Class(s, pool_mem(&sh));
-                }
-                sh.parked += 1;
-                sh = pool.go.wait(sh).unwrap_or_else(|e| e.into_inner());
-                sh.parked -= 1;
-            }
-        };
-        let t0 = std::time::Instant::now();
-        match w {
-            W::Job(f, ctx) => {
+            };
+            if let Some((f, ctx)) = job {
+                let t0 = std::time::Instant::now();
                 // SAFETY: the publisher stays in `run_bands` until
                 // `pending` reaches zero, so ctx outlives this call.
                 unsafe { f(ctx, band as usize) };
-                let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-                sh.pending -= 1;
-                if sh.pending == 0 {
-                    pool.done.notify_one();
+                let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+                j.pending -= 1;
+                if j.pending == 0 {
+                    pool.job_done.notify_one();
                 }
+                drop(j);
+                pool.band_ns[band as usize]
+                    .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            W::Class(s, m) => run_class(pool, band as u8, s, m, Some(&mut seen)),
+            continue;
         }
-        pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(s) = claim_class(pool, band as u8) {
+            let m = pool.mem();
+            let t0 = std::time::Instant::now();
+            run_class(pool, band as u8, s, m, Some(&mut seen));
+            pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            continue;
+        }
+        // Park — serialized with the producer's notify under `park`, so
+        // a wakeup can't slip between the work recheck and the wait.
+        let mut p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.job_epoch.load(Ordering::Acquire) > seen || pool.has_claimable() {
+            drop(p);
+            continue;
+        }
+        *p += 1;
+        p = pool.go.wait(p).unwrap_or_else(|e| e.into_inner());
+        *p -= 1;
     }
 }
 
@@ -5671,21 +5728,25 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
 pub(crate) fn run_bands(job: BandJob, ctx: usize) {
     let pool = raster_pool();
     {
-        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        sh.job_fn = Some(job);
-        sh.job_ctx = ctx;
-        sh.pending = pool.nworkers;
-        sh.epoch += 1;
+        let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+        j.f = Some(job);
+        j.ctx = ctx;
+        j.pending = pool.nworkers;
+        j.epoch += 1;
+        pool.job_epoch.store(j.epoch, Ordering::Release);
     }
-    pool.go.notify_all();
+    {
+        let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+        pool.go.notify_all();
+    }
     // SAFETY: ctx outlives this call — the join below waits for every
     // worker to report done before returning.
     unsafe { job(ctx, 0) };
-    let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-    while sh.pending != 0 {
-        sh = pool.done.wait(sh).unwrap_or_else(|e| e.into_inner());
+    let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+    while j.pending != 0 {
+        j = pool.job_done.wait(j).unwrap_or_else(|e| e.into_inner());
     }
-    sh.job_fn = None;
+    j.f = None;
 }
 
 /// Drain the deferred raster queue: every worker (including the caller)
@@ -5700,55 +5761,62 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS) as i32;
     if k <= 1 {
         // The serial path enqueues nothing; drain defensively.
-        let cmds = {
-            let pool = raster_pool();
-            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-            let c = std::mem::take(&mut sh.cmds);
-            sh.cls_done = [0; PLAN_MOD];
-            sh.cls_owner = [0; PLAN_MOD];
-            sh.items_done = 0;
-            c
-        };
+        let pool = raster_pool();
+        let n = pool.qlen.load(Ordering::Relaxed);
+        let cmds: Vec<*mut DrawCmd> = (0..n)
+            .map(|i| pool.slots[i].load(Ordering::Relaxed) as *mut DrawCmd)
+            .collect();
+        pool.qlen.store(0, Ordering::Relaxed);
+        for s in 0..PLAN_MOD {
+            pool.cls_done[s].store(0, Ordering::Relaxed);
+            pool.cls_owner[s].store(0, Ordering::Relaxed);
+        }
+        pool.items_done.store(0, Ordering::Relaxed);
         d3d_state().raster_rt_spans.borrow_mut().clear();
         d3d_state().raster_tex_spans.borrow_mut().clear();
-        for cmd in &cmds {
-            render_band(cmd, m, -1);
+        for &p in &cmds {
+            render_band(unsafe { &*p }, m, -1);
         }
-        for cmd in &cmds {
-            finish_draw(cmd);
+        for &p in &cmds {
+            let b = unsafe { Box::from_raw(p) };
+            finish_draw(&b);
         }
         return;
     }
     let pool = raster_pool();
+    pool.bytes.store(m.b.as_ptr() as usize, Ordering::Relaxed);
+    pool.nbytes.store(m.b.len(), Ordering::Relaxed);
     {
-        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        sh.bytes = m.b.as_ptr() as usize;
-        sh.nbytes = m.b.len();
         // Wake every parked worker — anything still queued is claimable
-        // now. Notified under the lock so a waiter's recheck sees it.
-        pool.go.notify_all();
+        // now. Notified under `park` so a waiter's recheck sees it.
+        let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+        if *p != 0 {
+            pool.go.notify_all();
+        }
     }
     let t0 = std::time::Instant::now();
     // Backlog at flush entry, for THESEUS_FLUSH_PROF diagnostics:
     // queued commands still needing at least one class rendered.
-    let qlen_at_flush = {
-        let sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        (sh.cmds.len() * PLAN_MOD - sh.items_done) / PLAN_MOD
-    };
+    let qlen_at_flush = (pool.qlen.load(Ordering::Acquire) * PLAN_MOD
+        - pool.items_done.load(Ordering::Acquire))
+        / PLAN_MOD;
     // Work the queue as an extra claimant until it drains; new commands
     // cannot arrive mid-flush (the guest thread is this thread).
     loop {
-        while let Some(s) = {
-            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-            claim_class(&mut sh, MAIN_OWNER)
-        } {
+        while let Some(s) = claim_class(pool, MAIN_OWNER) {
             run_class(pool, MAIN_OWNER, s, m, None);
         }
-        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        if sh.items_done == sh.cmds.len() * PLAN_MOD {
+        let target = pool.qlen.load(Ordering::Acquire) * PLAN_MOD;
+        if pool.items_done.load(Ordering::Acquire) >= target {
             break;
         }
-        sh = pool.done.wait(sh).unwrap_or_else(|e| e.into_inner());
+        // The check-and-wait runs under `dmu`, and the last folder
+        // notifies under `dmu`, so the completion signal can't be lost.
+        let g = pool.dmu.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.items_done.load(Ordering::Acquire) >= target {
+            break;
+        }
+        drop(pool.done.wait(g).unwrap_or_else(|e| e.into_inner()));
     }
     let t_flush = t0.elapsed();
     pool.band_ns[0].store(t_flush.as_nanos() as u64, Ordering::Relaxed);
@@ -5776,18 +5844,22 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
             QLEN.store(0, Ordering::Relaxed);
         }
     }
-    let cmds = {
-        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-        let c = std::mem::take(&mut sh.cmds);
-        sh.cls_done = [0; PLAN_MOD];
-        sh.cls_owner = [0; PLAN_MOD];
-        sh.items_done = 0;
-        c
-    };
+    // Every item is complete — reclaim the slots and reset the batch.
+    let n = pool.qlen.load(Ordering::Relaxed);
+    let cmds: Vec<*mut DrawCmd> = (0..n)
+        .map(|i| pool.slots[i].load(Ordering::Relaxed) as *mut DrawCmd)
+        .collect();
+    pool.qlen.store(0, Ordering::Relaxed);
+    for s in 0..PLAN_MOD {
+        pool.cls_done[s].store(0, Ordering::Relaxed);
+        pool.cls_owner[s].store(0, Ordering::Relaxed);
+    }
+    pool.items_done.store(0, Ordering::Relaxed);
     d3d_state().raster_rt_spans.borrow_mut().clear();
     d3d_state().raster_tex_spans.borrow_mut().clear();
-    for cmd in &cmds {
-        finish_draw(cmd);
+    for &p in &cmds {
+        let b = unsafe { Box::from_raw(p) };
+        finish_draw(&b);
     }
 }
 
@@ -7894,13 +7966,18 @@ mod tests {
         // Push one at a time so workers drain mid-push — the streaming
         // overlap is the point under test — then flush the tail.
         let pool = raster_pool();
+        pool.bytes
+            .store(mem_a.bytes.as_ptr() as usize, Ordering::Relaxed);
+        pool.nbytes.store(mem_a.bytes.len(), Ordering::Relaxed);
         for c in cmds {
+            let i = pool.qlen.load(Ordering::Relaxed);
+            pool.slots[i].store(Box::into_raw(Box::new(c)) as usize, Ordering::Relaxed);
+            pool.qlen.store(i + 1, Ordering::Release);
             {
-                let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
-                sh.bytes = mem_a.bytes.as_ptr() as usize;
-                sh.nbytes = mem_a.bytes.len();
-                sh.cmds.push(Box::new(c));
-                pool.go.notify_all();
+                let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+                if *p != 0 && pool.has_claimable() {
+                    pool.go.notify_all();
+                }
             }
             std::thread::yield_now();
         }
