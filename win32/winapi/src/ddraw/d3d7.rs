@@ -3089,6 +3089,9 @@ fn fill_pattern(buf: &mut [u8], pixel: &[u8]) {
 #[derive(Clone, Copy)]
 struct PixMem<'a> {
     b: &'a [AtomicU8],
+    /// The backing buffer is 2-aligned, so an even guest offset permits
+    /// an aligned halfword access — one op instead of two byte ops.
+    al2: bool,
 }
 
 impl<'a> PixMem<'a> {
@@ -3096,12 +3099,20 @@ impl<'a> PixMem<'a> {
         // SAFETY: AtomicU8 has the same size and alignment as u8, and the
         // deferred rasterizer's band split guarantees disjoint writes.
         let b = unsafe { &*(bytes as *const [u8] as *const [AtomicU8]) };
-        Self { b }
+        Self {
+            b,
+            al2: b.as_ptr() as usize & 1 == 0,
+        }
     }
 
     #[inline]
     fn rd16(&self, at: u32) -> Option<u16> {
         let s = self.b.get(at as usize..at as usize + 2)?;
+        if self.al2 && at & 1 == 0 {
+            // SAFETY: even offset into a 2-aligned base is an aligned u16;
+            // workers never touch the same bytes concurrently.
+            return Some(unsafe { (s.as_ptr() as *const u16).read() });
+        }
         Some(s[0].load(Ordering::Relaxed) as u16 | (s[1].load(Ordering::Relaxed) as u16) << 8)
     }
 
@@ -3110,6 +3121,10 @@ impl<'a> PixMem<'a> {
     #[inline]
     fn rd(&self, at: u32, n: u32) -> Option<u32> {
         let s = self.b.get(at as usize..at as usize + n as usize)?;
+        if n == 2 && self.al2 && at & 1 == 0 {
+            // SAFETY: see rd16.
+            return Some(unsafe { (s.as_ptr() as *const u16).read() } as u32);
+        }
         let mut v = 0u32;
         for (i, b) in s.iter().enumerate() {
             v |= (b.load(Ordering::Relaxed) as u32) << (i * 8);
@@ -3123,6 +3138,14 @@ impl<'a> PixMem<'a> {
         let Some(s) = self.b.get(at as usize..at as usize + n as usize) else {
             return;
         };
+        if n == 2 && self.al2 && at & 1 == 0 {
+            // SAFETY: see rd16; the row split keeps this write disjoint
+            // from every other worker's bytes.
+            unsafe {
+                (s.as_ptr() as *mut u16).write(v as u16);
+            }
+            return;
+        }
         for (i, b) in s.iter().enumerate() {
             b.store((v >> (i * 8)) as u8, Ordering::Relaxed);
         }
@@ -4562,7 +4585,10 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
         // until `pending` reaches zero, so the slices outlive this pass.
         let cmds = unsafe { std::slice::from_raw_parts(cmd_ptr as *const DrawCmd, ncmds) };
         let bytes = unsafe { std::slice::from_raw_parts(byte_ptr as *const AtomicU8, nbytes) };
-        let m = PixMem { b: bytes };
+        let m = PixMem {
+            b: bytes,
+            al2: bytes.as_ptr() as usize & 1 == 0,
+        };
         let t0 = std::time::Instant::now();
         claim_slots(pool, cmds, m);
         pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4865,13 +4891,23 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 // Depth is interpolated and tested up front so a z-fail
                 // skips the texture fetch and shading below. The z-write
                 // still happens only after the alpha test passes, keeping
-                // D3D's alpha-then-depth order observable.
-                let z_in =
-                    zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height;
+                // D3D's alpha-then-depth order observable. When the func
+                // always passes and nothing writes depth, the whole block
+                // is dead — skip the interpolation and the buffer read.
+                let z_in = zbuf_addr != 0
+                    && (px as u32) < t.zbuf_width
+                    && (py as u32) < t.zbuf_height
+                    && (t.zwrite != 0 || t.zfunc < 8);
                 let (z, zaddr, zcur) = if z_in {
                     let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
                     let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
-                    let cur = depth_read(m, zaddr, t.zbuf_bpp);
+                    // A NEVER func fails without looking at the buffer, so
+                    // its read is dead too.
+                    let cur = if t.zfunc == 1 {
+                        0
+                    } else {
+                        depth_read(m, zaddr, t.zbuf_bpp)
+                    };
                     if !z_passes(t.zfunc, z, cur & zbuf_mask) {
                         if let Some((x, y, w, h)) = probe
                             && !cmd.probe_hit.load(Ordering::Relaxed)

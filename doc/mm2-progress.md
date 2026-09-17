@@ -152,6 +152,20 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 halfword pixel accesses + dead-depth skips: What: (a)
+  `PixMem` gains an `al2` flag (buffer base is 2-aligned) so `rd16`,
+  `rd(..,2)`, and `wr(..,2)` use one aligned `u16` access instead of
+  two `AtomicU8` ops — the row-residue split already guarantees
+  disjoint byte access. (b) The z block is skipped entirely for
+  ALWAYS+no-write, and a NEVER func skips its dead buffer read.
+  A uniform-diffuse fast path was tried and reverted: ~33-36/s vs
+  ~42/s — London's lit buildings are mostly non-uniform so the extra
+  per-pixel branches cost more than the lerp they save. Repro: London
+  roam -> in-race ~45/s (was ~42/s); frame dump clean. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: per-pixel scalar
+  pipeline is the remaining bulk — SIMD span shading is the only large
+  raster lever left.
 - 2026-09-17 work-stealing row slots replace the owner map: What: the
   adaptive owner-map/rebalance is gone; a unit of work is now a
   row-residue class mod PLAN_MOD (32), claimed off a shared atomic
