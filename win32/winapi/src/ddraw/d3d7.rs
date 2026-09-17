@@ -2574,6 +2574,19 @@ struct ClipVertex {
     v: f32,
 }
 
+impl ClipVertex {
+    const ZERO: Self = Self {
+        cx: 0.0,
+        cy: 0.0,
+        cz: 0.0,
+        cw: 0.0,
+        diffuse: 0,
+        specular: 0,
+        u: 0.0,
+        v: 0.0,
+    };
+}
+
 /// Read an untransformed vertex and multiply it through the device's
 /// world*view*projection matrix into clip space.
 fn read_clip_vertex(rec: VRec, fvf: u32, mvp: &[f32; 16]) -> ClipVertex {
@@ -2877,6 +2890,48 @@ fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
     out
 }
 
+/// Fixed-capacity clip polygon — a triangle clipped by two planes yields
+/// at most five vertices, so a stack buffer replaces the per-tri Vec
+/// churn the hot enqueue path used to pay.
+struct ClipPoly {
+    v: [ClipVertex; 16],
+    n: usize,
+}
+
+impl ClipPoly {
+    fn from_slice(s: &[ClipVertex]) -> Self {
+        let mut p = ClipPoly {
+            v: [ClipVertex::ZERO; 16],
+            n: 0,
+        };
+        p.v[..s.len()].copy_from_slice(s);
+        p.n = s.len();
+        p
+    }
+    #[inline]
+    fn push(&mut self, c: ClipVertex) {
+        self.v[self.n] = c;
+        self.n += 1;
+    }
+    fn len(&self) -> usize {
+        self.n
+    }
+    fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    #[cfg(test)]
+    fn iter(&self) -> std::slice::Iter<'_, ClipVertex> {
+        self.v[..self.n].iter()
+    }
+}
+
+impl std::ops::Index<usize> for ClipPoly {
+    type Output = ClipVertex;
+    fn index(&self, i: usize) -> &ClipVertex {
+        &self.v[i]
+    }
+}
+
 fn lerp_clip(a: &ClipVertex, b: &ClipVertex, t: f32) -> ClipVertex {
     let l = |x: f32, y: f32| x + (y - x) * t;
     ClipVertex {
@@ -2897,11 +2952,15 @@ fn lerp_clip(a: &ClipVertex, b: &ClipVertex, t: f32) -> ClipVertex {
 /// plane, and projecting either unclipped produces inverted or unbounded
 /// screen coordinates (sky domes lose whole triangles, near sprites
 /// explode into screen-covering slivers).
-fn clip_poly_near(poly: &[ClipVertex]) -> Vec<ClipVertex> {
+fn clip_poly_near(poly: &[ClipVertex]) -> ClipPoly {
     let planes: [fn(&ClipVertex) -> f32; 2] = [|v: &ClipVertex| v.cw - 1e-6, |v: &ClipVertex| v.cz];
-    let mut out: Vec<ClipVertex> = poly.to_vec();
+    let mut out = ClipPoly::from_slice(poly);
+    let mut next = ClipPoly {
+        v: [ClipVertex::ZERO; 16],
+        n: 0,
+    };
     for dist in planes {
-        let mut next = Vec::with_capacity(out.len() + 2);
+        next.n = 0;
         for i in 0..out.len() {
             let cur = out[i];
             let prev = out[(i + out.len() - 1) % out.len()];
@@ -2915,7 +2974,7 @@ fn clip_poly_near(poly: &[ClipVertex]) -> Vec<ClipVertex> {
                 next.push(lerp_clip(&prev, &cur, dp / (dp - dc)));
             }
         }
-        out = next;
+        std::mem::swap(&mut out, &mut next);
         if out.is_empty() {
             break;
         }

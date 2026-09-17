@@ -152,6 +152,16 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 stack clip polygon replaces per-tri Vecs: What:
+  `clip_poly_near` (HWTNL enqueue path, ~2000 tris/frame) allocated a
+  Vec for the input plus one per clip plane; a fixed-capacity
+  `ClipPoly` (a triangle clipped by two planes yields at most five
+  verts; capacity 16) removes ~3 allocs/tri. Repro: London roam frame
+  dump identical; benchmark noise (~30%) hides the delta but ~6k
+  allocs/frame are gone. Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: ~35-45/s plateau; SIMD span shading remains the
+  only large raster lever.
 - 2026-09-17 division-free pow2 texture remapping: What:
   `addr_index_remapped` (~5% of main-thread samples) now handles WRAP
   and MIRROR on power-of-two sizes with masks/shifts instead of
