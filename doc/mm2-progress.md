@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 rasterizer inlining + blend/addr fast paths: What:
+  `sample_texel*`/`shade*`/`decode_texel` marked `#[inline(always)]` (the
+  9-arg sampler was a per-pixel out-of-line call), `addr_index`'s remap
+  split into a `#[cold]` out-of-range path (hot symbol dropped
+  1281 -> 366 samples), and `blend_565` fast-paths the only pair MM2
+  programs (SRCALPHA/INVSRCALPHA) skipping six `blend_factor` dispatches
+  per blended pixel (544 -> 202 samples). Repro: same London roam ->
+  in-race ~10.9/s -> ~11.3/s (mostly noise-level; sampler work is now
+  inline fetch/decode/lerp). Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: windowed pacing recheck on the display, then
+  the scanline-interpolation or fixed-point-lerp decision.
+
 - 2026-09-17 mip/filter rho from per-triangle UV gradients: What: the
   per-pixel rho probe re-evaluated the barycentrics at (x+1,y) and
   (x,y+1) with a persp divide each. The barycentric weights are affine in

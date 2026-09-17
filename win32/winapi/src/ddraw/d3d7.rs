@@ -3058,6 +3058,21 @@ fn blend_factor(blend: u32, s: f32, d: f32, sa: f32, da: f32) -> f32 {
 /// alpha in 0..255; a 565 render target carries no alpha so da is 1.
 fn blend_565(dst: u16, src: u16, sa: f32, sblend: u32, dblend: u32) -> u16 {
     let sa = sa / 255.0;
+    // SRCALPHA/INVSRCALPHA is the only pair MM2 programs — collapse the
+    // factor dispatch to `src*sa + dst*(1-sa)` per channel.
+    if sblend == 5 && dblend == 6 {
+        let inv = 1.0 - sa;
+        let mut out = 0u16;
+        let mut shift = 0;
+        for (bits, max) in [(5u32, 31.0f32), (6, 63.0), (5, 31.0)] {
+            let m = (1u16 << bits) - 1;
+            let s = ((src >> shift) & m) as f32 / max;
+            let d = ((dst >> shift) & m) as f32 / max;
+            out |= (((s * sa + d * inv).clamp(0.0, 1.0) * max) as u16) << shift;
+            shift += bits;
+        }
+        return out;
+    }
     let da = 1.0;
     let mut out = 0u16;
     let mut shift = 0;
@@ -3081,6 +3096,7 @@ const TEXFMT_A4R4G4B4: u8 = 2;
 const TEXFMT_OTHER: u8 = 3;
 
 /// Decode one raw texture word to 8-bit (r, g, b, a).
+#[inline]
 fn decode_texel(p: u16, fmt: u8) -> (u8, u8, u8, u8) {
     match fmt {
         // A1R5G5B5: 1-bit alpha, 5/5/5 color.
@@ -3143,19 +3159,18 @@ static WARNED_TSS_ADDR: LazyLock<Mutex<HashSet<u32>>> =
 /// Map a texel index to the sampled one under a D3DTADDRESS_* mode:
 /// WRAP repeats (default), MIRROR flips each period, CLAMP pins to the
 /// edge texel. BORDER and MIRRORONCE fall back to WRAP, reported once.
-#[inline]
+/// Every handled mode is the identity on in-range indices, which the
+/// inline fast path covers; only out-of-range taps call the remap.
+#[inline(always)]
 fn addr_index(t: i32, n: u32, mode: u32) -> u32 {
-    if !matches!(mode, 1..=3) {
-        let mut warned = WARNED_TSS_ADDR.lock().unwrap_or_else(|e| e.into_inner());
-        if warned.insert(mode) {
-            log::warn!("unhandled D3DTADDRESS mode {mode} - treated as WRAP");
-        }
-    }
-    // Every handled mode is the identity on in-range indices — only
-    // out-of-range taps pay the remap division.
-    if t >= 0 && (t as u32) < n {
+    if t >= 0 && (t as u32) < n && matches!(mode, 1..=3) {
         return t as u32;
     }
+    addr_index_remapped(t, n, mode)
+}
+
+#[cold]
+fn addr_index_remapped(t: i32, n: u32, mode: u32) -> u32 {
     match mode {
         3 => t.clamp(0, n as i32 - 1) as u32, // D3DTADDRESS_CLAMP
         2 => {
@@ -3166,11 +3181,18 @@ fn addr_index(t: i32, n: u32, mode: u32) -> u32 {
             if p % 2 == 0 { m } else { (n - m).min(n - 1) }
         }
         1 => t.rem_euclid(n as i32) as u32, // D3DTADDRESS_WRAP
-        _ => t.rem_euclid(n as i32) as u32,
+        _ => {
+            let mut warned = WARNED_TSS_ADDR.lock().unwrap_or_else(|e| e.into_inner());
+            if warned.insert(mode) {
+                log::warn!("unhandled D3DTADDRESS mode {mode} - treated as WRAP");
+            }
+            t.rem_euclid(n as i32) as u32
+        }
     }
 }
 
 /// Sample one texel (nearest), returning the decoded (r, g, b, a) channels.
+#[inline(always)]
 fn sample_texel(
     bytes: &[u8],
     addr: u32,
@@ -3201,6 +3223,7 @@ fn sample_texel(
 /// Bilinear sample (D3DTFG_LINEAR), returning decoded (r, g, b, a) channels.
 /// Texel centers sit at half-integer coordinates, so the footprint is
 /// offset by 0.5; each tap is remapped by the address mode.
+#[inline(always)]
 fn sample_texel_linear(
     bytes: &[u8],
     addr: u32,
@@ -3250,6 +3273,7 @@ fn sample_texel_linear(
 /// Interpolate a packed ARGB vertex color across three barycentric
 /// weights, channel by channel. D3DSHADE_FLAT returns vertex a's color
 /// for the whole primitive.
+#[inline]
 fn shade3(flat: bool, a: u32, b: u32, c: u32, w0: f32, w1: f32, w2: f32) -> u32 {
     if flat {
         return a;
@@ -3266,6 +3290,7 @@ fn shade3(flat: bool, a: u32, b: u32, c: u32, w0: f32, w1: f32, w2: f32) -> u32 
 }
 
 /// Same channel-wise lerp for a two-vertex segment.
+#[inline]
 fn shade2(flat: bool, a: u32, b: u32, w0: f32, w1: f32) -> u32 {
     if flat {
         return a;
