@@ -1677,3 +1677,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, build mm2,
   whitespace)`. Next: backlog #4 fully closed; fresh blocker hunts or
   external items remain.
+- 2026-09-17 DRIVER'S STATS + RACE RECORDS screens verified: What: the
+  last two unverified main-menu paths both render and navigate. DRIVER'S
+  STATS (105,307) shows the per-race table (IGNORANCE IS BLI... through
+  COIT NIGHTMARE, `---` placeholders on the test profile) plus the
+  RECORDS filter checkboxes (BLITZ/CIRCUIT/CHECKPOINT x SAN FRANCISCO/
+  LONDON) and explainer text. RACE RECORDS (325,413) shows the
+  scrollable standings table (RACE/DRIVER/TIME/VEHICLE columns,
+  scrollbar) plus AMATEUR TIMES/PRO TIMES/PRO POINTS filters; DONE
+  (515,445) returns to the main menu. No warnings, no missing.txt.
+  Repro: `THESEUS_INJECT_CLICK="105,307@20000"` and
+  `"325,413@20000;515,445@40000"` headless on /tmp/mm2g -> both screens
+  in frame dumps. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
+  (fmt 0 files, whitespace)`. Next: every reachable menu path is now
+  verified; fresh blocker hunts or external items remain.
