@@ -1678,7 +1678,7 @@ pub fn blit_copy(
         }
     }
 
-    let (rows, row_bytes, row_count, src_fmt) = {
+    let (saddr, sstride, srect, row_bytes, row_count, src_fmt) = {
         let mut src = src_rc.borrow_mut();
         let Some(addr) = src.lock(&mut ctx.memory) else {
             return DD::ERR_OUTOFMEMORY;
@@ -1690,19 +1690,14 @@ pub fn blit_copy(
             .clip_to_size(src.width, src.height);
         let row_bytes = ((rect.right - rect.left).max(0) as u32 * bpp) as usize;
         let row_count = (rect.bottom - rect.top).max(0) as usize;
-        let mut rows = Vec::with_capacity(row_bytes * row_count);
-        for y in rect.top..rect.bottom {
-            let start = addr + y as u32 * stride + rect.left as u32 * bpp;
-            let Some(row) = ctx
-                .memory
-                .bytes
-                .get(start as usize..start as usize + row_bytes)
-            else {
-                return DD::ERR_INVALIDPARAMS;
-            };
-            rows.extend_from_slice(row);
-        }
-        (rows, row_bytes, row_count, PixelFmt::new(&src))
+        (
+            addr,
+            stride,
+            rect,
+            row_bytes,
+            row_count,
+            PixelFmt::new(&src),
+        )
     };
 
     let mut dst = dst_rc.borrow_mut();
@@ -1712,6 +1707,67 @@ pub fn blit_copy(
     };
     let want = dst_rect.unwrap_or_else(|| RECT::from_size(dst.width, dst.height));
     let rect = want.clip_to_size(dst.width, dst.height);
+    let pitch = dst.width * dst_fmt.bpp as u32;
+    // Plain same-format blit: copy src→dst rows directly instead of
+    // staging the whole source region through a per-call Vec. The
+    // staged path still handles stretching, color keys, and overlapping
+    // regions (the stage is a snapshot; copy_within would smear them).
+    if src_fmt.same_layout(&dst_fmt)
+        && color_key.is_none()
+        && dst_color_key.is_none()
+        && (want.right - want.left).max(0) as usize == row_bytes / src_fmt.bpp
+        && (want.bottom - want.top).max(0) as usize == row_count
+        && dst_range_valid(&ctx.memory, addr, pitch, src_fmt.bpp as u32, &rect)
+    {
+        let bpp = src_fmt.bpp as u32;
+        let skip_x = (rect.left - want.left).max(0) as usize * bpp as usize;
+        let skip_y = (rect.top - want.top).max(0) as usize;
+        let copy_bytes = row_bytes
+            .saturating_sub(skip_x)
+            .min(((rect.right - rect.left).max(0) as u32 * bpp) as usize);
+        let copy_rows = row_count
+            .saturating_sub(skip_y)
+            .min((rect.bottom - rect.top).max(0) as usize);
+        if copy_bytes == 0 || copy_rows == 0 {
+            dst.present(&mut ctx.memory);
+            return DD::OK;
+        }
+        let src_lo = saddr
+            + (srect.top as u32 + skip_y as u32) * sstride
+            + srect.left as u32 * bpp
+            + skip_x as u32;
+        let dst_lo = addr + rect.top as u32 * pitch + rect.left as u32 * bpp;
+        let src_hi = src_lo + (copy_rows as u32 - 1) * sstride + copy_bytes as u32;
+        let dst_hi = dst_lo + (copy_rows as u32 - 1) * pitch + copy_bytes as u32;
+        if src_hi <= dst_lo || dst_hi <= src_lo {
+            let mem = &mut ctx.memory.bytes;
+            for i in 0..copy_rows as u32 {
+                let s = (src_lo + i * sstride) as usize;
+                let d = (dst_lo + i * pitch) as usize;
+                if s + copy_bytes > mem.len() || d + copy_bytes > mem.len() {
+                    return DD::ERR_INVALIDPARAMS;
+                }
+                mem.copy_within(s..s + copy_bytes, d);
+            }
+            dst.present(&mut ctx.memory);
+            return DD::OK;
+        }
+        // Overlapping regions fall through to the staged snapshot.
+    }
+
+    let mut rows = Vec::with_capacity(row_bytes * row_count);
+    for y in srect.top..srect.bottom {
+        let start = saddr + y as u32 * sstride + srect.left as u32 * src_fmt.bpp as u32;
+        let Some(row) = ctx
+            .memory
+            .bytes
+            .get(start as usize..start as usize + row_bytes)
+        else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        rows.extend_from_slice(row);
+    }
+
     let result = if src_fmt.same_layout(&dst_fmt) {
         write_blit(
             &mut ctx.memory,
@@ -2444,7 +2500,7 @@ pub fn GetDXVB(_ctx: &mut Context) -> u32 {
 mod tests {
     use super::{
         ColorKey, DirectDraw, PALETTEENTRY, Palette, PixelFmt, RECT, Surface, Target,
-        alloc_wstring, alloc_zeroed_guid, expand_palettized, live_surfaces, lock_offset,
+        alloc_wstring, alloc_zeroed_guid, blit_copy, expand_palettized, live_surfaces, lock_offset,
         write_blit, write_blit_convert,
     };
     use crate::{
@@ -2839,6 +2895,123 @@ mod tests {
             DD::OK
         );
         assert_eq!(ctx.memory.read::<u32>(0x4000), 0);
+    }
+
+    /// Insert a `w`x`h` 16bpp surface at guest `pixels` under map key `addr`.
+    fn surf_at(addr: u32, pixels: u32, w: u32, h: u32) {
+        let mut s = surf16(rgb565_dd(), test_window());
+        s.width = w;
+        s.height = h;
+        s.pixels = Some(pixels);
+        state()
+            .surf
+            .borrow_mut()
+            .insert(addr, Rc::new(RefCell::new(s)));
+    }
+
+    fn rgb565_dd() -> DDPIXELFORMAT {
+        DDPIXELFORMAT {
+            dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
+            dwFlags: 0x40, // DDPF_RGB
+            dwFourCC: 0,
+            dwRGBBitCount: 16,
+            dwRBitMask: 0xF800,
+            dwGBitMask: 0x07E0,
+            dwBBitMask: 0x001F,
+            dwRGBAlphaBitMask: 0,
+        }
+    }
+
+    #[test]
+    fn blit_copy_plain_same_format_copies_direct() {
+        let mut ctx = context();
+        // Two disjoint 4x4 surfaces; the direct path must land every
+        // source pixel at the matching destination offset.
+        surf_at(0x5000, 0x2000, 4, 4);
+        surf_at(0x6000, 0x4000, 4, 4);
+        for i in 0..16u32 {
+            ctx.memory.write::<u16>(0x2000 + i * 2, 0x8000 + i as u16);
+        }
+        assert_eq!(
+            blit_copy(&mut ctx, 0x6000, None, 0x5000, None, None, None),
+            DD::OK
+        );
+        for i in 0..16u32 {
+            assert_eq!(ctx.memory.read::<u16>(0x4000 + i * 2), 0x8000 + i as u16);
+        }
+        // A sub-rect blit clips both source and destination.
+        for i in 0..16u32 {
+            ctx.memory.write::<u16>(0x4000 + i * 2, 0);
+        }
+        let src_rc = RECT {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 2,
+        };
+        let dst_rc = RECT {
+            left: 2,
+            top: 2,
+            right: 4,
+            bottom: 3,
+        };
+        assert_eq!(
+            blit_copy(
+                &mut ctx,
+                0x6000,
+                Some(dst_rc),
+                0x5000,
+                Some(src_rc),
+                None,
+                None
+            ),
+            DD::OK
+        );
+        // src (1,1)=idx5, (2,1)=idx6 land at dst (2,2)=idx10, (3,2)=idx11.
+        assert_eq!(ctx.memory.read::<u16>(0x4000 + 10 * 2), 0x8005);
+        assert_eq!(ctx.memory.read::<u16>(0x4000 + 11 * 2), 0x8006);
+        assert_eq!(ctx.memory.read::<u16>(0x4000 + 9 * 2), 0);
+        state().surf.borrow_mut().clear();
+    }
+
+    #[test]
+    fn blit_copy_overlapping_region_snapshots() {
+        let mut ctx = context();
+        // Same surface, overlapping rects: the staged snapshot semantics
+        // must be preserved (a sliding-window copy, not a smear).
+        surf_at(0x5000, 0x2000, 4, 4);
+        for i in 0..16u32 {
+            ctx.memory.write::<u16>(0x2000 + i * 2, 0x4000 + i as u16);
+        }
+        let src_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        };
+        let dst_rc = RECT {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        assert_eq!(
+            blit_copy(
+                &mut ctx,
+                0x5000,
+                Some(dst_rc),
+                0x5000,
+                Some(src_rc),
+                None,
+                None
+            ),
+            DD::OK
+        );
+        // dst (1,1)=idx5 gets src (0,0)=0x4000; dst (2,2)=idx10 gets src
+        // (1,1) — the ORIGINAL idx5 value (snapshot, not the copied one).
+        assert_eq!(ctx.memory.read::<u16>(0x2000 + 5 * 2), 0x4000);
+        assert_eq!(ctx.memory.read::<u16>(0x2000 + 10 * 2), 0x4005);
+        state().surf.borrow_mut().clear();
     }
 
     fn rgb565() -> PixelFmt {

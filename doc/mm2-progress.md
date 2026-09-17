@@ -1059,3 +1059,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   path entirely (flush tail ~0.2ms) — the frame is guest `call32_x86`
   (~50% generated code + op helpers) + the API-side vertex pipeline
   in `rasterize` (~10%: transform, clip, per-draw Vec allocs).
+- 2026-09-17 direct same-format blits: What: `blit_copy` staged every
+  blit through a per-call `Vec` (src→temp gather, temp→dst write) — a
+  ~600KB alloc + extra copy per full-screen blit; the crash-course HUD
+  path was ~30% of the main thread (`BltFast`→`blit_copy`, malloc_large
+  churn). Now the plain same-layout/no-key/no-stretch case copies
+  strided rows directly with `copy_within`, and overlapping regions
+  still take the staged snapshot path. Repro: same London crash-course
+  sequence (`0x0d,0x0d` + QUICK-RACE/GO-DRIVE clicks) -> in-race
+  54.3 -> 70.7 flips/s. In-race frame verified (cab, buildings, HUD
+  map, alpha overlay all correct). Change: `win32/winapi/src/ddraw/
+  ddraw.rs` + `blit_copy_plain_same_format_copies_direct` /
+  `blit_copy_overlapping_region_snapshots` tests. Check: `check.sh: OK
+  (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  guest `call32_x86` (~50%) dominates; remaining host costs are
+  `to_rgba` join latency and `flush_raster`'s per-flip wake broadcast.
