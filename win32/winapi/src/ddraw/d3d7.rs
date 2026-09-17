@@ -2450,21 +2450,56 @@ struct RhwVertex {
     v_w: f32,
 }
 
-fn read_vertex(mem: &Memory, addr: u32) -> RhwVertex {
-    let x = mem.read::<f32>(addr);
-    let y = mem.read::<f32>(addr + 4);
-    let z = mem.read::<f32>(addr + 8);
-    let w = mem.read::<f32>(addr + 12);
-    let u = mem.read::<f32>(addr + 24);
-    let v = mem.read::<f32>(addr + 28);
+/// One vertex record fetched as a single slice — one bounds check per
+/// vertex instead of per field. Offsets beyond the slice fall back to
+/// `Memory::read` so an out-of-range field still logs.
+#[derive(Clone, Copy)]
+struct VRec<'m> {
+    mem: &'m Memory<'m>,
+    addr: u32,
+    buf: Option<&'m [u8]>,
+}
+
+impl<'m> VRec<'m> {
+    fn new(mem: &'m Memory<'m>, addr: u32, len: u32) -> Self {
+        let s = addr as usize;
+        VRec {
+            mem,
+            addr,
+            buf: mem.bytes.get(s..s + len as usize),
+        }
+    }
+    #[inline]
+    fn f(&self, o: u32) -> f32 {
+        match self.buf.and_then(|b| b.get(o as usize..o as usize + 4)) {
+            Some(s) => f32::from_le_bytes(s.try_into().unwrap()),
+            None => self.mem.read::<f32>(self.addr + o),
+        }
+    }
+    #[inline]
+    fn d(&self, o: u32) -> u32 {
+        match self.buf.and_then(|b| b.get(o as usize..o as usize + 4)) {
+            Some(s) => u32::from_le_bytes(s.try_into().unwrap()),
+            None => self.mem.read::<u32>(self.addr + o),
+        }
+    }
+}
+
+fn read_vertex(rec: VRec) -> RhwVertex {
+    let x = rec.f(0);
+    let y = rec.f(4);
+    let z = rec.f(8);
+    let w = rec.f(12);
+    let u = rec.f(24);
+    let v = rec.f(28);
     let (u_w, v_w) = if w != 0.0 { (u * w, v * w) } else { (u, v) };
     RhwVertex {
         x,
         y,
         z,
         w,
-        diffuse: mem.read::<u32>(addr + 16),
-        specular: mem.read::<u32>(addr + 20),
+        diffuse: rec.d(16),
+        specular: rec.d(20),
         u,
         v,
         u_w,
@@ -2521,10 +2556,10 @@ struct ClipVertex {
 
 /// Read an untransformed vertex and multiply it through the device's
 /// world*view*projection matrix into clip space.
-fn read_clip_vertex(mem: &Memory, addr: u32, fvf: u32, mvp: &[f32; 16]) -> ClipVertex {
-    let x = mem.read::<f32>(addr);
-    let y = mem.read::<f32>(addr + 4);
-    let z = mem.read::<f32>(addr + 8);
+fn read_clip_vertex(rec: VRec, fvf: u32, mvp: &[f32; 16]) -> ClipVertex {
+    let x = rec.f(0);
+    let y = rec.f(4);
+    let z = rec.f(8);
     // D3D row-vector convention: clip = v * mvp.
     let (doff, soff, toff) = fvf_offsets(fvf);
     ClipVertex {
@@ -2533,17 +2568,13 @@ fn read_clip_vertex(mem: &Memory, addr: u32, fvf: u32, mvp: &[f32; 16]) -> ClipV
         cz: x * mvp[2] + y * mvp[6] + z * mvp[10] + mvp[14],
         cw: x * mvp[3] + y * mvp[7] + z * mvp[11] + mvp[15],
         diffuse: if fvf & 0x040 != 0 {
-            mem.read::<u32>(addr + doff)
+            rec.d(doff)
         } else {
             0xffff_ffff
         },
-        specular: if fvf & 0x080 != 0 {
-            mem.read::<u32>(addr + soff)
-        } else {
-            0
-        },
-        u: mem.read::<f32>(addr + toff),
-        v: mem.read::<f32>(addr + toff + 4),
+        specular: if fvf & 0x080 != 0 { rec.d(soff) } else { 0 },
+        u: rec.f(toff),
+        v: rec.f(toff + 4),
     }
 }
 
@@ -2800,23 +2831,15 @@ fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
 /// model. The vertex normal (at the FVF offset after position and the
 /// optional last-beta field) and position move to view space through
 /// `wv`; the result replaces the vertex's diffuse and specular colors.
-fn light_vertex(mem: &Memory, addr: u32, fvf: u32, l: &Lighting, cv: &mut ClipVertex) {
+fn light_vertex(rec: VRec, fvf: u32, l: &Lighting, cv: &mut ClipVertex) {
     let noff = 12
         + if fvf & 0x1000 != 0 || fvf & 0x8000 != 0 {
             4
         } else {
             0
         };
-    let n = [
-        mem.read::<f32>(addr + noff),
-        mem.read::<f32>(addr + noff + 4),
-        mem.read::<f32>(addr + noff + 8),
-    ];
-    let p = [
-        mem.read::<f32>(addr),
-        mem.read::<f32>(addr + 4),
-        mem.read::<f32>(addr + 8),
-    ];
+    let n = [rec.f(noff), rec.f(noff + 4), rec.f(noff + 8)];
+    let p = [rec.f(0), rec.f(4), rec.f(8)];
     let n_view = vec_norm(xform_dir(&l.wv, n));
     let p_view = xform_point(&l.wv, p);
     let (diffuse, specular) = lit_vertex(n_view, p_view, l);
@@ -4312,9 +4335,10 @@ fn rasterize(
         let cbuf: Vec<ClipVertex> = (0..count)
             .map(|i| {
                 let addr = lpvVertices + i * vsize;
-                let mut cv = read_clip_vertex(&ctx.memory, addr, dwVertexTypeDesc, &t.mvp);
+                let rec = VRec::new(&ctx.memory, addr, vsize);
+                let mut cv = read_clip_vertex(rec, dwVertexTypeDesc, &t.mvp);
                 if let Some(lighting) = &t.lighting {
-                    light_vertex(&ctx.memory, addr, dwVertexTypeDesc, lighting, &mut cv);
+                    light_vertex(rec, dwVertexTypeDesc, lighting, &mut cv);
                 }
                 cv
             })
@@ -4344,7 +4368,7 @@ fn rasterize(
         }
     } else {
         let vbuf: Vec<RhwVertex> = (0..count)
-            .map(|i| read_vertex(&ctx.memory, lpvVertices + i * vsize))
+            .map(|i| read_vertex(VRec::new(&ctx.memory, lpvVertices + i * vsize, vsize)))
             .collect();
         for tri in &triangles {
             tri_verts.push([
@@ -5925,7 +5949,7 @@ mod tests {
         mvp[10] = 1.0;
         mvp[15] = 2.0;
         let vp = (10.0, 20.0, 200.0, 100.0, 0.0, 1.0, true);
-        let cv = read_clip_vertex(&memory, 0x100, 0x1e2, &mvp);
+        let cv = read_clip_vertex(VRec::new(&memory, 0x100, 44), 0x1e2, &mvp);
         let v = project_clip(&cv, &vp).unwrap();
         // x_ndc = (4*0.25)/2 = 0.5 -> sx = 10 + 1.5*100 = 160
         // y_ndc = (2*0.5)/2 = 0.5 -> sy = 20 + 0.5*50 = 45
@@ -5936,7 +5960,7 @@ mod tests {
         // w <= 0 fails projection.
         let mut back = mvp;
         back[15] = -1.0;
-        let cb = read_clip_vertex(&memory, 0x100, 0x1e2, &back);
+        let cb = read_clip_vertex(VRec::new(&memory, 0x100, 44), 0x1e2, &back);
         assert!(project_clip(&cb, &vp).is_none());
     }
 

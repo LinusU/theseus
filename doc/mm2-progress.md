@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 single-slice vertex fetch: What: `read_vertex`,
+  `read_clip_vertex`, and `light_vertex` each did 6-14 `Memory::read`
+  calls per vertex (check_access + bounds + parse per field). A new
+  `VRec` fetches the whole vertex record with one `bytes.get` slice and
+  fields parse from it; out-of-range fields still fall back to
+  `Memory::read` so the OOB log is preserved. Repro: London roam ->
+  in-race ~32-37/s (within noise of pass 3; enqueue path ~22% of
+  main-thread samples). Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: render_band pixel pipeline still dominates
+  (~45% of main); SIMD or a z-pyramid early-out are the remaining big
+  raster levers, guest emulation ~18%.
 - 2026-09-17 z-test hoisted ahead of shading + owned-slot row iteration:
   What: (a) the depth test now runs right after coverage so a z-fail
   skips texel fetch/TSS/fog/pack entirely; the z-write stays deferred
