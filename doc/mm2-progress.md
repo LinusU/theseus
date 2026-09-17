@@ -171,7 +171,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   pool-vs-scope is unresolved — scope stays because it measured fine.
   Bands are row-STRIDED (worker b owns y%k==b), not contiguous: equal
   band heights left sky-heavy/ground-heavy imbalance; interleaved rows
-  measured ~18/s in-race on a clean host.
+  measured ~18/s in-race on a clean host. An ASYNC variant (flush = join
+  previous batch + spawn, no join; Clear decomposed into queued FillOps
+  so the batch overlaps guest code until the next observe point, guests
+  park on a waiter Thread instead of spinning) measured 14.6-16.1/s —
+  consistently slower; the post-Clear-to-observe overlap window is too
+  short to pay for the extra batch machinery and per-element fills, so
+  the synchronous strided flush stays.
   Change: `win32/winapi/src/ddraw/d3d7.rs`,
   `win32/winapi/src/ddraw/ddraw7.rs`. Check: `check.sh: OK (fmt 2 files,
   clippy+test winapi, build mm2, whitespace)`. Next: recheck windowed
