@@ -4419,13 +4419,22 @@ fn finish_draw(cmd: &DrawCmd) {
     }
 }
 
+/// Row range a worker owns for a target of `h` scanlines: bands split
+/// evenly so every pixel belongs to exactly one worker.
+fn band_range(k: usize, band: usize, h: u32) -> (i32, i32) {
+    let h = h as usize;
+    ((band * h / k) as i32, ((band + 1) * h / k) as i32)
+}
+
 /// Drain the deferred raster queue, splitting each command's scanlines
 /// into contiguous bands across worker threads. Every covered pixel
 /// belongs to exactly one band, so the parallel result is identical to
 /// the serial draw order — the only shared writes stay within a worker's
 /// own rows. Runs before any host-side surface read or write and at
 /// every flip, the points where the guest could observe or mutate the
-/// render targets.
+/// render targets. A persistent barrier-parked pool measured slower than
+/// fresh scoped threads (12 vs 16-18 flips/s — parked workers land on
+/// efficiency cores), so each flush pays one spawn round instead.
 pub(crate) fn flush_raster(mem: &mut Memory) {
     let mut cmds = Vec::new();
     std::mem::swap(&mut cmds, &mut d3d_state().raster_queue.borrow_mut());
@@ -4434,22 +4443,18 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     }
     let m = PixMem::new(mem.bytes);
     let k = ENV_KNOBS.par_threads.max(1);
-    let band = |b: usize, h: u32| {
-        let h = h as usize;
-        ((b * h / k) as i32, ((b + 1) * h / k) as i32)
-    };
     let cmds = &cmds;
     std::thread::scope(|s| {
         for b in 1..k {
             s.spawn(move || {
                 for cmd in cmds {
-                    let (lo, hi) = band(b, cmd.t.rt_height);
+                    let (lo, hi) = band_range(k, b, cmd.t.rt_height);
                     render_band(cmd, m, lo, hi);
                 }
             });
         }
         for cmd in cmds {
-            let (_, hi) = band(0, cmd.t.rt_height);
+            let (_, hi) = band_range(k, 0, cmd.t.rt_height);
             render_band(cmd, m, 0, hi);
         }
     });

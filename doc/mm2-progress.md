@@ -162,9 +162,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   COM entry (Lock, Blt, BltFast, Flip, GetDC, ReleaseDC, Unlock, d3d
   Clear/EndScene/Load), plus a render-to-texture span-overlap check at
   enqueue. Repro: same London roam -> serial ~11.8/s, parallel 15.7-17.8
-  flips/s in-race (~+40%), car drives, menu+race frame dumps clean. The
+  flips/s in-race (~+40%), car drives, menu+race frame dumps clean;
+  windowed (console session) in-race 13-21/s between RPL samples. The
   earlier per-triangle pool failed because dispatch cost exceeded
   ~50-150us jobs; per-frame banding pays one thread::scope per flush.
+  A persistent barrier-parked pool was also tried and measured slower
+  (12 vs 16-18 flips/s — parked workers settle on efficiency cores), so
+  each flush keeps paying one spawn round.
   Change: `win32/winapi/src/ddraw/d3d7.rs`,
   `win32/winapi/src/ddraw/ddraw7.rs`. Check: `check.sh: OK (fmt 2 files,
   clippy+test winapi, build mm2, whitespace)`. Next: recheck windowed
