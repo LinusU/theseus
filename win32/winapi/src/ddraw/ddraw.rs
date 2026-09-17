@@ -453,8 +453,48 @@ impl Surface {
                 let masked = pf.dwFlags & 0x40 != 0;
                 out.clear();
                 out.resize(pixels.len() * 2, 0);
+                // The masked path scales each channel by a divide; for
+                // masks of <=8 bits a per-channel LUT turns that into a
+                // table lookup (built once per call, ~130 divides total
+                // instead of ~4 per pixel).
+                let masks = [
+                    pf.dwRBitMask,
+                    pf.dwGBitMask,
+                    pf.dwBBitMask,
+                    pf.dwRGBAlphaBitMask,
+                ];
+                let lut_ok = masked && masks.iter().all(|m| m.count_ones() <= 8);
+                let (luts, shifts): ([[u8; 256]; 4], [u32; 4]) = if lut_ok {
+                    let mut luts = [[0u8; 256]; 4];
+                    let mut shifts = [0u32; 4];
+                    for (c, (&m, &def)) in masks.iter().zip([0u8, 0, 0, 255].iter()).enumerate() {
+                        // mask 0 reports 32 zeros — clamp so the shift
+                        // stays in range (the masked value is 0 either
+                        // way, landing on the channel's default entry).
+                        shifts[c] = m.trailing_zeros().min(31);
+                        if m == 0 {
+                            luts[c][0] = def;
+                            continue;
+                        }
+                        let max = (1u64 << m.count_ones()) - 1;
+                        for v in 0..=max {
+                            luts[c][v as usize] = ((v * 255 + max / 2) / max) as u8;
+                        }
+                    }
+                    (luts, shifts)
+                } else {
+                    ([[0u8; 256]; 4], [0; 4])
+                };
                 let conv = |src: &[u8], dst: &mut [u8]| {
-                    if masked {
+                    if lut_ok {
+                        for (pixel, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                            let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
+                            o[0] = luts[0][((v & masks[0]) >> shifts[0]) as usize];
+                            o[1] = luts[1][((v & masks[1]) >> shifts[1]) as usize];
+                            o[2] = luts[2][((v & masks[2]) >> shifts[2]) as usize];
+                            o[3] = luts[3][((v & masks[3]) >> shifts[3]) as usize];
+                        }
+                    } else if masked {
                         for (pixel, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
                             let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
                             o[0] = mask_to_u8(v, pf.dwRBitMask, 0);

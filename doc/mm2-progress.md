@@ -1074,3 +1074,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
   guest `call32_x86` (~50%) dominates; remaining host costs are
   `to_rgba` join latency and `flush_raster`'s per-flip wake broadcast.
+- 2026-09-17 LUT-based 16bpp→RGBA conversion: What: `to_rgba`'s masked
+  path ran `mask_to_u8` — a u64 divide — per channel per pixel, ~1.2M
+  divides per flip on the 640x480 framebuffer (the `run_bands` join
+  wait was ~20% of the main thread). Replaced with per-channel LUTs
+  (≤256 entries for ≤8-bit channel masks — covers 565/1555/4444),
+  falling back to the divide path for exotic masks. Repro: same
+  crash-course sequence -> in-race 70.7 -> 127.2 flips/s. In-race
+  frame verified (street, cab, HUD, overlays all correct). Note: mask
+  0's `trailing_zeros()`=32 must clamp to 31 or the shift panics in
+  debug builds. Change: `win32/winapi/src/ddraw/ddraw.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: `blit_copy` remainder (~14%: surface_src_color_key probes +
+  `blt_fast` overhead) and the per-flip `flush_raster` wake broadcast
+  (~4.6%).
