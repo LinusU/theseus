@@ -4961,6 +4961,13 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
             grad(a.u, b.u, c.u),
             grad(a.v, b.v, c.v),
         );
+        // RHW draws almost always share w across the triangle; when they
+        // do, the per-pixel perspective divide collapses to one multiply.
+        let const_w = if a.w == b.w && b.w == c.w && a.w != 0.0 {
+            1.0 / a.w
+        } else {
+            0.0
+        };
         let dch = |d: u32| {
             (
                 ((d >> 16) & 0xff) as f32,
@@ -5119,9 +5126,9 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
 
                 // Perspective-correct texture coordinate interpolation.
                 let w_sum = wsum;
-                let persp = t.tex_addr != 0 && w_sum != 0.0;
+                let persp = t.tex_addr != 0 && (const_w != 0.0 || w_sum != 0.0);
                 let (u, v) = if persp {
-                    let inv_w = 1.0 / w_sum;
+                    let inv_w = if const_w != 0.0 { const_w } else { 1.0 / w_sum };
                     (unum * inv_w, vnum * inv_w)
                 } else {
                     (uaff, vaff)
@@ -5161,7 +5168,7 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                     let rho = if let Some((du, dv, duw, dvw, dw)) = uv_grad {
                         let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
                         if persp {
-                            let iw = 1.0 / w_sum;
+                            let iw = if const_w != 0.0 { const_w } else { 1.0 / w_sum };
                             ((duw.0 - u * dw.0) * iw * tw)
                                 .abs()
                                 .max(((dvw.0 - v * dw.0) * iw * th).abs())

@@ -152,6 +152,15 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 constant-w perspective divide hoisted per triangle: What:
+  when all three vertices share `w` (the common RHW case, w=1), the
+  per-pixel `1.0/w_sum` fdiv becomes a multiply by a hoisted
+  `const_w`; the rho eval's `iw` uses the same value. Repro: London
+  roam frame dump identical; within run noise on flips/s but removes
+  an fdiv per textured pixel on constant-w draws. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: SIMD span shading
+  is the remaining large lever; scalar pipeline is now tight.
 - 2026-09-17 solve the inside interval instead of per-pixel tests: What:
   each weight is linear in dx = px - xs, so the row's inside set is a
   single interval; solve the three zero-crossings once per row, rebase
