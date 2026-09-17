@@ -1766,3 +1766,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 0 files, whitespace)`. Next: wall-clock pacing
   check on a real display (headless free-runs ~4x); fresh hunts
   otherwise.
+- 2026-09-17 windowed pacing measured: ~0.65x real-time, rasterizer-bound:
+  What: the first wall-clock pacing datapoint on a real display — two
+  `screencapture -l<winid>` window shots 15.1 s apart in a London blitz
+  showed the HUD clock advancing 00:35:70 -> 00:45:50 (9.8 game-s per
+  15.1 wall-s ~= 0.65x). The sim is frame-locked (~60 Hz nominal tick)
+  and the software rasterizer delivers ~40 fps at 640x480, so the game
+  runs in mild slow motion — a throughput characteristic, not a
+  correctness defect: retail on period hardware vsynced at 60 fps is
+  real-time, and the ~4x headless figure is the same frame-locked sim
+  free-running without present/vsync cost. The scene itself renders
+  correctly (CHECK 0/4, green countdown, arrow, gantry, minimap, ambient
+  traffic). Repro: windowed run + `probe-windows <pid>` for the window
+  id + two `screencapture -x -l<id>` 15 s apart on /tmp/mm2g. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: rasterizer throughput work (the only lever for
+  real-time play) or fresh blocker hunts.
