@@ -18,8 +18,8 @@ gaps): the attract-mode demo renders correctly, HUD included, at the
 window's full resolution (any window size, fullscreen, the display's
 refresh rate), and its textures can be dumped and replaced by upscaled ones
 (see "Texture packs").
-Not yet exercised: multiplayer, an actual race in `-D3D`; a game controller
-is detected but not yet raced with (see "Joystick").
+Not yet exercised: multiplayer, an actual race in `-D3D`. A game controller
+works, in the options menu's "Joystick" mode (see "Joystick").
 
 ## Layout
 
@@ -389,9 +389,20 @@ storing them at 0x51bcf4/0x51bcf8, with digital directions at 0x51bd04 and
 buttons at 0x51bd00. The race code at 0x411924 copies analog X into each
 player's controls, so steering is proportional. 0x411b30 maps directions
 and buttons to actions through the controls settings, inverting an axis
-where bound that way. Control modes 2 and 4 in 0x4dc11c are joystick modes,
-chosen in the options menu; with no stick 0 (0x51bcd4 clear), the game falls
-back to the keyboard.
+where bound that way. With no stick 0 (0x51bcd4 clear) the game falls back
+to the keyboard.
+
+The options menu's two joystick modes are 2 and 4 in 0x4dc11c. Mode 2
+("Joystick") is the analog one. Mode 4 ("Joypad") is digital: 0x411e52
+re-centres X and Y every frame, so only the directions past the dead zone
+reach the bike, and a stick pushed a little steers exactly as hard as one
+pushed all the way. Prefer mode 2 with a modern controller: an Xbox stick
+released from full lock springs past centre, by 37% of full travel in one
+measured case, and in mode 4 that single frame is a full turn the other way.
+The dead zone (default 0x800 of 0x8000, or 6%) is what such a blip has to
+clear; `-J<n>` sets it, e.g. `-J8000` for the 24% Microsoft suggests for
+Xbox sticks. Mode 2 stretches what is left of the range, so a larger dead
+zone costs travel near centre but not full lock.
 
 Theseus presents the host's gamepads (SDL) the way Windows' Xbox controller
 driver does: left stick on X/Y, triggers together on Z, right stick on R/U,
@@ -600,6 +611,10 @@ re-run `translate.sh` whenever `winapi::*::VTABLES`, `DYNAMIC_EXPORTS`,
   bleed when smoothed (left out of the pack).
 - 2026-09-17: Game controllers. The game has analog joystick steering through
   winmm, which reported no devices. The SDL host now reads gamepads and winmm
-  presents them as Xbox-layout joysticks; see "Joystick". The cursor
+  presents them as Xbox-layout joysticks; see "Joystick". An Xbox Series X
+  controller then raced, but with phantom turns: the options menu's "Joypad"
+  mode is digital, which turns the stick's spring-back overshoot into a
+  full turn for a frame. "Joystick" (analog) is the mode to use; logging the
+  raw and game-side values from `joyGetPosEx` is what showed it. The cursor
   functions also got real handles and state, which stopped a stream of
   `SetCursor` stub warnings from the menus.
