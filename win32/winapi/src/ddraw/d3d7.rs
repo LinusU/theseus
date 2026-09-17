@@ -3649,6 +3649,40 @@ mod neon {
         vshr_n_u16(vadd_u16(t, vdup_n_u16(1)), 8)
     }
 
+    /// Unpack a u32x4 of LUT texels (0xAABBGGRR) into (r, g, b, a) u16x4
+    /// lanes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn unpack_texels(dv: uint32x4_t) -> (uint16x4_t, uint16x4_t, uint16x4_t, uint16x4_t) {
+        let ff = vdupq_n_u32(0xff);
+        (
+            vmovn_u32(vandq_u32(dv, ff)),
+            vmovn_u32(vandq_u32(vshrq_n_u32(dv, 8), ff)),
+            vmovn_u32(vandq_u32(vshrq_n_u32(dv, 16), ff)),
+            vmovn_u32(vshrq_n_u32(dv, 24)),
+        )
+    }
+
+    /// Remap four lanes' texel coordinates under one D3DTADDRESS_* mode,
+    /// lane-identical to `addr_index`: an in-range index is the identity
+    /// under every mode, so the vector fast path checks that and any
+    /// other lane runs the scalar remap.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn remap_axis(t4: int32x4_t, n: u32, mode: u32) -> int32x4_t {
+        let inr = vandq_u32(
+            vcgeq_s32(t4, vdupq_n_s32(0)),
+            vcltq_s32(t4, vdupq_n_s32(n as i32)),
+        );
+        if matches!(mode, 1..=3) && vminvq_u32(inr) == u32::MAX {
+            return t4;
+        }
+        let mut a = [0i32; 4];
+        unsafe { vst1q_s32(a.as_mut_ptr(), t4) };
+        let a = a.map(|t| addr_index(t, n, mode) as i32);
+        unsafe { vld1q_s32(a.as_ptr()) }
+    }
+
     /// Per-triangle constants for `run`, built once when the draw's state
     /// fits the fast path.
     pub(super) struct FastSpan<'m> {
@@ -3683,6 +3717,130 @@ mod neon {
     }
 
     impl FastSpan<'_> {
+        /// Gather four nearest texels for one uniform (ta, tw, th) mip
+        /// selection, lane-identical to `sample_texel`. The index math,
+        /// address remap, and channel decode run in vectors; only the
+        /// 16-bit texel loads stay scalar (NEON has no gather). Failing
+        /// `pass` lanes fetch nothing and decode as 0, like the scalar
+        /// loop's skipped lanes.
+        #[target_feature(enable = "neon")]
+        unsafe fn gather_point(
+            &self,
+            uu: float32x4_t,
+            vv: float32x4_t,
+            ta: u32,
+            tw: u32,
+            th: u32,
+            pass_a: &[u32; 4],
+        ) -> (uint16x4_t, uint16x4_t, uint16x4_t, uint16x4_t) {
+            let t = self.t;
+            let m = self.m;
+            // Texel index = floor(u*tw): vcvtmq (round toward -inf) is
+            // `.floor() as i32`, saturating like the scalar cast.
+            let ix = vcvtmq_s32_f32(vmulq_f32(uu, vdupq_n_f32(tw as f32)));
+            let iy = vcvtmq_s32_f32(vmulq_f32(vv, vdupq_n_f32(th as f32)));
+            let rx = unsafe { remap_axis(ix, tw, t.addr_u) };
+            let ry = unsafe { remap_axis(iy, th, t.addr_v) };
+            let ofs = vshlq_n_u32(
+                vaddq_u32(
+                    vmulq_u32(vreinterpretq_u32_s32(ry), vdupq_n_u32(tw)),
+                    vreinterpretq_u32_s32(rx),
+                ),
+                1,
+            );
+            let mut o = [0u32; 4];
+            unsafe { vst1q_u32(o.as_mut_ptr(), ofs) };
+            let lut = &*TEXEL_DECODE;
+            let base = ((t.tex_fmt & 3) as usize) << 16;
+            let mut dec = [0u32; 4];
+            for i in 0..4 {
+                if pass_a[i] != 0 {
+                    let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
+                    dec[i] = lut[base | p as usize];
+                }
+            }
+            unsafe { unpack_texels(vld1q_u32(dec.as_ptr())) }
+        }
+
+        /// Gather four bilinear texels for one uniform selection,
+        /// lane-identical to `sample_texel_linear`: two remapped indices
+        /// per axis, four taps, then a channel-wise lerp in f32 with the
+        /// same op order (mul then add — no fma) and the same
+        /// truncate-and-saturate `as u8` via FCVTZU.
+        #[target_feature(enable = "neon")]
+        unsafe fn gather_linear(
+            &self,
+            uu: float32x4_t,
+            vv: float32x4_t,
+            ta: u32,
+            tw: u32,
+            th: u32,
+            pass_a: &[u32; 4],
+        ) -> (uint16x4_t, uint16x4_t, uint16x4_t, uint16x4_t) {
+            let t = self.t;
+            let m = self.m;
+            let half = vdupq_n_f32(0.5);
+            let fx = vsubq_f32(vmulq_f32(uu, vdupq_n_f32(tw as f32)), half);
+            let fy = vsubq_f32(vmulq_f32(vv, vdupq_n_f32(th as f32)), half);
+            let x0 = vcvtmq_s32_f32(fx);
+            let y0 = vcvtmq_s32_f32(fy);
+            let dx = vsubq_f32(fx, vcvtq_f32_s32(x0));
+            let dy = vsubq_f32(fy, vcvtq_f32_s32(y0));
+            let one_i = vdupq_n_s32(1);
+            let xa = unsafe { remap_axis(x0, tw, t.addr_u) };
+            let xb = unsafe { remap_axis(vaddq_s32(x0, one_i), tw, t.addr_u) };
+            let ya = unsafe { remap_axis(y0, th, t.addr_v) };
+            let yb = unsafe { remap_axis(vaddq_s32(y0, one_i), th, t.addr_v) };
+            let twv = vdupq_n_u32(tw);
+            let rowa = vmulq_u32(vreinterpretq_u32_s32(ya), twv);
+            let rowb = vmulq_u32(vreinterpretq_u32_s32(yb), twv);
+            let xa32 = vreinterpretq_u32_s32(xa);
+            let xb32 = vreinterpretq_u32_s32(xb);
+            // Tap offsets (y*w + x)*2 in c00/c10/c01/c11 order.
+            let offs = [
+                vshlq_n_u32(vaddq_u32(rowa, xa32), 1),
+                vshlq_n_u32(vaddq_u32(rowa, xb32), 1),
+                vshlq_n_u32(vaddq_u32(rowb, xa32), 1),
+                vshlq_n_u32(vaddq_u32(rowb, xb32), 1),
+            ];
+            let mut oa = [[0u32; 4]; 4];
+            for (o, v) in oa.iter_mut().zip(offs) {
+                unsafe { vst1q_u32(o.as_mut_ptr(), v) };
+            }
+            let lut = &*TEXEL_DECODE;
+            let base = ((t.tex_fmt & 3) as usize) << 16;
+            let mut taps = [[0u32; 4]; 4];
+            for i in 0..4 {
+                if pass_a[i] != 0 {
+                    for (t_, o) in taps.iter_mut().zip(oa.iter()) {
+                        let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
+                        t_[i] = lut[base | p as usize];
+                    }
+                }
+            }
+            let ff = vdupq_n_u32(0xff);
+            // Channel shift as a runtime vector so the closure stays
+            // generic over r/g/b/a.
+            let ch = |sh: i32| {
+                // vshl with a negative amount shifts right.
+                let shv = vdupq_n_s32(-sh);
+                let e = |v: uint32x4_t| vcvtq_f32_u32(vandq_u32(vshlq_u32(v, shv), ff));
+                let (a, b, c, d) = (
+                    e(unsafe { vld1q_u32(taps[0].as_ptr()) }),
+                    e(unsafe { vld1q_u32(taps[1].as_ptr()) }),
+                    e(unsafe { vld1q_u32(taps[2].as_ptr()) }),
+                    e(unsafe { vld1q_u32(taps[3].as_ptr()) }),
+                );
+                let top = vaddq_f32(a, vmulq_f32(vsubq_f32(b, a), dx));
+                let bot = vaddq_f32(c, vmulq_f32(vsubq_f32(d, c), dx));
+                let r = vaddq_f32(top, vmulq_f32(vsubq_f32(bot, top), dy));
+                // `as u8`: FCVTZU truncates and saturates; min folds to
+                // the u8 bound before the narrowing move.
+                vmovn_u32(vminq_u32(vcvtq_u32_f32(r), vdupq_n_u32(255)))
+            };
+            (ch(0), ch(8), ch(16), ch(24))
+        }
+
         /// Rasterize the inside interval `[px_lo, px_hi]` of scanline `py`
         /// four lanes at a time — the last chunk masks its excess lanes,
         /// so the returned pixel is always past `px_hi` (the scalar loop
@@ -3822,7 +3980,15 @@ mod neon {
 
                 // Perspective or affine texture coordinates per lane.
                 let wnz = vmvnq_u32(vceqq_f32(wsum, zero4));
-                let (uu, vv, sel) = if self.textured {
+                let mut pass_a = [0u32; 4];
+                unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
+                let (tr, tg, tb, tal) = if !self.textured {
+                    // Failed lanes keep 0 like the scalar path's
+                    // untouched arrays; passing lanes sample white.
+                    let pm = vmovn_u32(pass);
+                    let w = vand_u16(vdup_n_u16(0xff), pm);
+                    (w, w, w, w)
+                } else {
                     let (iw, persp_m) = if self.const_w != 0.0 {
                         (vdupq_n_f32(self.const_w), vdupq_n_u32(u32::MAX))
                     } else {
@@ -3830,7 +3996,11 @@ mod neon {
                     };
                     let uu = vbslq_f32(persp_m, vmulq_f32(unum, iw), uaff);
                     let vv = vbslq_f32(persp_m, vmulq_f32(vnum, iw), vaff);
-                    let sel = match self.tri_tex {
+                    // The mip/filter pick is per-pixel only when vertex w
+                    // varies; `tri_tex` already holds the uniform pick.
+                    // A per-lane pick that still lands on one level for
+                    // all four lanes takes the vector gather too.
+                    let sel: [(u32, u32, u32, bool); 4] = match self.tri_tex {
                         Some(s) => [s; 4],
                         None => {
                             let rho = match self.uv_grad {
@@ -3870,45 +4040,62 @@ mod neon {
                             ra.map(|r| mip_pick(t, self.base_level, r))
                         }
                     };
-                    let mut ua = [0f32; 4];
-                    let mut va = [0f32; 4];
-                    unsafe { vst1q_f32(ua.as_mut_ptr(), uu) };
-                    unsafe { vst1q_f32(va.as_mut_ptr(), vv) };
-                    (ua, va, sel)
-                } else {
-                    ([0.0; 4], [0.0; 4], [(0, 0, 0, false); 4])
-                };
-
-                // Per-lane texel gather for z-passed lanes only (the
-                // scalar loop's z early-out skips the same fetches).
-                let mut pass_a = [0u32; 4];
-                unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
-                let mut tr = [0u16; 4];
-                let mut tg = [0u16; 4];
-                let mut tb = [0u16; 4];
-                let mut tal = [0u16; 4];
-                for i in 0..4 {
-                    if pass_a[i] == 0 {
-                        continue;
-                    }
-                    let (r, g, b, al) = if self.textured {
-                        let (ta, tw, th, lin) = sel[i];
-                        if lin {
-                            sample_texel_linear(
-                                m, ta, tw, th, uu[i], vv[i], t.tex_fmt, t.addr_u, t.addr_v,
+                    if sel[0] == sel[1] && sel[1] == sel[2] && sel[2] == sel[3] {
+                        let (ta, tw, th, lin) = sel[0];
+                        if tw == 0 || th == 0 {
+                            // `sample_texel*` returns None for a
+                            // zero-sized level -> magenta on pass lanes.
+                            let pm = vmovn_u32(pass);
+                            (
+                                vand_u16(vdup_n_u16(0xff), pm),
+                                vdup_n_u16(0),
+                                vdup_n_u16(0),
+                                vand_u16(vdup_n_u16(0xff), pm),
                             )
+                        } else if lin {
+                            unsafe { self.gather_linear(uu, vv, ta, tw, th, &pass_a) }
                         } else {
-                            sample_texel(m, ta, tw, th, uu[i], vv[i], t.tex_fmt, t.addr_u, t.addr_v)
+                            unsafe { self.gather_point(uu, vv, ta, tw, th, &pass_a) }
                         }
-                        .unwrap_or((0xff, 0, 0, 0xff))
                     } else {
-                        (0xff, 0xff, 0xff, 0xff)
-                    };
-                    tr[i] = r as u16;
-                    tg[i] = g as u16;
-                    tb[i] = b as u16;
-                    tal[i] = al as u16;
-                }
+                        // The four lanes picked different mip levels or
+                        // filters — rare; keep the scalar per-lane path.
+                        let mut ua = [0f32; 4];
+                        let mut va = [0f32; 4];
+                        unsafe { vst1q_f32(ua.as_mut_ptr(), uu) };
+                        unsafe { vst1q_f32(va.as_mut_ptr(), vv) };
+                        let mut tr = [0u16; 4];
+                        let mut tg = [0u16; 4];
+                        let mut tb = [0u16; 4];
+                        let mut tal = [0u16; 4];
+                        for i in 0..4 {
+                            if pass_a[i] == 0 {
+                                continue;
+                            }
+                            let (ta, tw, th, lin) = sel[i];
+                            let (r, g, b, al) = if lin {
+                                sample_texel_linear(
+                                    m, ta, tw, th, ua[i], va[i], t.tex_fmt, t.addr_u, t.addr_v,
+                                )
+                            } else {
+                                sample_texel(
+                                    m, ta, tw, th, ua[i], va[i], t.tex_fmt, t.addr_u, t.addr_v,
+                                )
+                            }
+                            .unwrap_or((0xff, 0, 0, 0xff));
+                            tr[i] = r as u16;
+                            tg[i] = g as u16;
+                            tb[i] = b as u16;
+                            tal[i] = al as u16;
+                        }
+                        (
+                            unsafe { vld1_u16(tr.as_ptr()) },
+                            unsafe { vld1_u16(tg.as_ptr()) },
+                            unsafe { vld1_u16(tb.as_ptr()) },
+                            unsafe { vld1_u16(tal.as_ptr()) },
+                        )
+                    }
+                };
 
                 // Interpolated diffuse channels clamped to u8, matching
                 // `(x as u32).min(255)`.
@@ -3924,10 +4111,10 @@ mod neon {
                 } else {
                     (c255(dfr), c255(dfg), c255(dfb), c255(dfa))
                 };
-                let mut ro = unsafe { div255(vmul_u16(vld1_u16(tr.as_ptr()), dr)) };
-                let mut go = unsafe { div255(vmul_u16(vld1_u16(tg.as_ptr()), dg)) };
-                let mut bo = unsafe { div255(vmul_u16(vld1_u16(tb.as_ptr()), db)) };
-                let sa = unsafe { div255(vmul_u16(vld1_u16(tal.as_ptr()), da)) };
+                let mut ro = unsafe { div255(vmul_u16(tr, dr)) };
+                let mut go = unsafe { div255(vmul_u16(tg, dg)) };
+                let mut bo = unsafe { div255(vmul_u16(tb, db)) };
+                let sa = unsafe { div255(vmul_u16(tal, da)) };
 
                 // Linear fog: rgb -> rgb*f + fc*(1-f), same op order as
                 // the scalar; lanes with w_sum == 0 keep the unfogged

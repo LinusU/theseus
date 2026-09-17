@@ -969,3 +969,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`.
   Next: remaining raster share is per-tri setup and the 32x per-class
   re-scan; guest `call32_x86` is ~45% of the main thread.
+- 2026-09-17 NEON texel gather: What: the kernel's per-lane scalar
+  `sample_texel`/`sample_texel_linear` (index math + remap + LUT decode
+  + 4-channel bilinear lerp, ~57% of `FastSpan::run` leaf samples) now
+  runs in vectors — `vcvtmq` floor, vector in-range remap (scalar
+  fallback only for out-of-range lanes or non-pow2 sizes), 4 scalar u16
+  texel loads (NEON has no gather), LUT decode unpacked in vectors,
+  bilinear lerp in f32 with the same op order. Taken whenever the four
+  lanes' mip/filter pick is uniform (always under per-tri `tri_tex`,
+  and per-chunk when a per-pixel pick agrees); otherwise the scalar
+  per-lane path runs. Repro: London roam, in-race ~51.4->53.3 flips/s;
+  `FastSpan` leaf samples 28523->18972 (-33%), `raster_mm2_shape_bench`
+  161.7->157.4 ms serial / 193.5->187.2 slotted. Menu flip 500 dumps
+  byte-identical old vs new; `simd_span_kernel_matches_scalar_bit_for_bit`
+  (400 randomized states, full-memory compare) passes. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: remaining kernel
+  cost is the per-lane write tail, zcur/dst contiguous reads, and
+  `addr_index_remapped` calls (2.2k leaf); `THESEUS_PAR_RASTER=8` is
+  slightly worse than the default 6 (48.8 vs 51.4) — E-core workers
+  stretch the join tail.
