@@ -152,6 +152,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 span attributes sampled one pixel ahead of coverage: What:
+  the stepped attribute accumulators (w_sum, U/V numerators, affine
+  u/v, diffuse channels) were advanced before the loop body read them,
+  so texture coords, diffuse, and the fog distance evaluated at px+1
+  while coverage, depth, and specular stayed at px — a 1px sampling
+  shift since f5aced46. The loop now snapshots the accumulators before
+  stepping; a new `render_band` regression test (4x1
+  red/green/blue/white texture under u = x/4) pins pixel px to texel
+  px. Repro: `cargo test --profile fast -p winapi
+  span_attributes_sample` -> px 0 read texel 1 before, passes after;
+  in-race London roam frame dump renders the same scene. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: hoist the
+  uniform-w per-pixel constants (rho/mip pick, fog factor) to
+  per-triangle; SIMD span shading after that.
 - 2026-09-17 constant-w perspective divide hoisted per triangle: What:
   when all three vertices share `w` (the common RHW case, w=1), the
   per-pixel `1.0/w_sum` fdiv becomes a multiply by a hoisted

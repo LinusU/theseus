@@ -5056,11 +5056,18 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
             let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
             let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
             for px in px_lo..=px_hi {
-                // Barycentric weights using sub-triangle areas.
+                // Barycentric weights using sub-triangle areas. The
+                // stepped accumulators hold this pixel's value on loop
+                // entry — snapshot them before advancing, so coverage,
+                // depth, and shading all evaluate at the same center.
                 let w2 = area - w0 - w1;
                 let alpha = w0 * inv_area;
                 let beta = w1 * inv_area;
                 let gamma = w2 * inv_area;
+                let w_sum = wsum;
+                let (unum_c, vnum_c) = (unum, vnum);
+                let (uaff_c, vaff_c) = (uaff, vaff);
+                let (dfr_c, dfg_c, dfb_c, dfa_c) = (dfr, dfg, dfb, dfa);
                 w0 += dw0dx;
                 w1 += dw1dx;
                 wsum += g_wsum;
@@ -5125,13 +5132,12 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 };
 
                 // Perspective-correct texture coordinate interpolation.
-                let w_sum = wsum;
                 let persp = t.tex_addr != 0 && (const_w != 0.0 || w_sum != 0.0);
                 let (u, v) = if persp {
                     let inv_w = if const_w != 0.0 { const_w } else { 1.0 / w_sum };
-                    (unum * inv_w, vnum * inv_w)
+                    (unum_c * inv_w, vnum_c * inv_w)
                 } else {
-                    (uaff, vaff)
+                    (uaff_c, vaff_c)
                 };
 
                 // Source color and alpha through the stage-0 texture-stage
@@ -5142,10 +5148,10 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 let diffuse = if t.flat_shade {
                     a.diffuse
                 } else {
-                    ((dfa as u32).min(255) << 24)
-                        | ((dfr as u32).min(255) << 16)
-                        | ((dfg as u32).min(255) << 8)
-                        | (dfb as u32).min(255)
+                    ((dfa_c as u32).min(255) << 24)
+                        | ((dfr_c as u32).min(255) << 16)
+                        | ((dfg_c as u32).min(255) << 8)
+                        | (dfb_c as u32).min(255)
                 };
                 let specular = if t.uses_specular {
                     shade3(
@@ -6247,6 +6253,116 @@ mod tests {
             blocks: &[],
             cache: BlockCache::default(),
             recent: [Context::return_from_x86; 4],
+        }
+    }
+
+    fn raster_targets() -> RastTargets {
+        RastTargets {
+            rt_surface: 0,
+            rt_addr: 0x8000,
+            rt_width: 16,
+            rt_height: 16,
+            rt_bpp: 2,
+            tex_addr: 0,
+            tex_width: 0,
+            tex_height: 0,
+            tex_bpp: 0,
+            tex_fmt: TEXFMT_RGB565,
+            mag_filter: 1,
+            min_filter: 1,
+            tex_mips: Vec::new(),
+            zbuf_addr: 0,
+            zbuf_width: 0,
+            zbuf_height: 0,
+            zbuf_bpp: 0,
+            zbuf_mask: 0,
+            cull: 0,
+            zenable: 0,
+            zwrite: 0,
+            zfunc: 8,
+            alpha_blend: 0,
+            src_blend: 2,
+            dst_blend: 1,
+            alpha_test: 0,
+            alpha_func: 8,
+            alpha_ref: 0,
+            flat_shade: false,
+            fog_rgb: (0, 0, 0),
+            fog_start: 0.0,
+            fog_end: 1.0,
+            fog_linear: false,
+            color_op: 4,
+            color_arg1: 2,
+            color_arg2: 1,
+            alpha_op: 4,
+            alpha_arg1: 2,
+            alpha_arg2: 1,
+            tex_mod_diff: true,
+            uses_specular: false,
+            tfactor: 0xffff_ffff,
+            dither: false,
+            tex_matrix: None,
+            addr_u: 1,
+            addr_v: 1,
+            mvp: [0.0; 16],
+            vp: (0.0, 0.0, 16.0, 16.0, 0.0, 1.0, true),
+            lighting: None,
+        }
+    }
+
+    #[test]
+    fn span_attributes_sample_at_the_pixel_center() {
+        // Regression: the stepped attribute accumulators are read at the
+        // pixel's own center, not one gradient step ahead. With u = x/4
+        // over a 4x1 red/green/blue/white texture, pixel px's center lands
+        // on texel px; a one-pixel shift wraps to a different texel.
+        let mut memory = Memory::leak_new(0x1_0000);
+        let tex = [
+            pack_565(255, 0, 0),
+            pack_565(0, 255, 0),
+            pack_565(0, 0, 255),
+            pack_565(255, 255, 255),
+        ];
+        for (i, p) in tex.iter().enumerate() {
+            memory.write::<u16>(0x4000 + i as u32 * 2, *p);
+        }
+        let v = |x: f32, y: f32, u: f32| RhwVertex {
+            x,
+            y,
+            z: 0.0,
+            w: 1.0,
+            diffuse: 0xffff_ffff,
+            specular: 0,
+            u,
+            v: 0.5,
+            u_w: u,
+            v_w: 0.5,
+        };
+        let mut t = raster_targets();
+        t.tex_addr = 0x4000;
+        t.tex_width = 4;
+        t.tex_height = 1;
+        t.tex_bpp = 2;
+        let cmd = DrawCmd {
+            this: 0,
+            prim: 4,
+            fvf: 0x1c4,
+            vcount: 3,
+            t: Box::new(t),
+            zbuf_addr: 0,
+            zbuf_mask: 0,
+            zstride: 0,
+            stride: 32,
+            tri_verts: vec![[v(0.0, 0.0, 0.0), v(8.0, 0.0, 2.0), v(0.0, 8.0, 0.0)]],
+            seg_verts: Vec::new(),
+            pixels_written: AtomicU32::new(0),
+            last_color: AtomicU32::new(0),
+            probe_hit: AtomicBool::new(false),
+            probe_miss: AtomicBool::new(false),
+        };
+        render_band(&cmd, PixMem::new(&memory.bytes[..]), -1);
+        for (px, want) in tex.iter().enumerate() {
+            assert_eq!(memory.read::<u16>(0x8000 + px as u32 * 2), *want, "px {px}");
         }
     }
 
