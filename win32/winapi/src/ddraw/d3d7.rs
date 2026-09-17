@@ -3575,13 +3575,32 @@ fn shade2(flat: bool, a: u32, b: u32, w0: f32, w1: f32) -> u32 {
         | lerp(0).min(255)
 }
 
+/// round(log2(rho)).max(0) for rho > 0 without a libm call. Writing
+/// rho = 2^e * m with m in [1,2) gives round(log2 rho) = e + (m >=
+/// sqrt(2)), a pure integer compare on the bit pattern. The only subtlety
+/// is that `log2f` itself returns an f32, so values whose true log2 sits
+/// within half an f32 ulp of a half-integer still round up — that window
+/// is under ~64 mantissa ulp at any exponent, and mantissas within a
+/// generous band of sqrt(2)'s defer to the real log2.
+fn mip_level(rho: f32) -> usize {
+    const SQRT2_MANT: u32 = 0x35_04f3;
+    let r = rho.max(1e-9);
+    let bits = r.to_bits();
+    let mant = bits & 0x7f_ffff;
+    if mant.abs_diff(SQRT2_MANT) <= 512 {
+        return r.log2().round().max(0.0) as usize;
+    }
+    let e = (bits >> 23) as i32 - 127;
+    (e + (mant >= SQRT2_MANT) as i32).max(0) as usize
+}
+
 /// Map a texel-space derivative magnitude to the (addr, w, h) of the mip
 /// level it selects and the linear-filter flag: rho > 1 minifies (the
 /// MINFILTER choice), anything smaller magnifies. Levels past the filled
 /// chain clamp to the last uploaded mip.
 fn mip_pick(t: &RastTargets, base: (u32, u32, u32), rho: f32) -> (u32, u32, u32, bool) {
     let (taddr, tw, th) = if rho > 0.0 && !t.tex_mips.is_empty() {
-        let lvl = rho.max(1e-9).log2().round().max(0.0) as usize;
+        let lvl = mip_level(rho);
         if lvl == 0 {
             base
         } else {
@@ -5103,55 +5122,53 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
             }
             let px_lo = xs + (dlo.ceil() as i32).max(0);
             let px_hi = xs + (dhi.floor() as i32).min(xe - xs - 1);
-            // Interpolated attributes at the first inside pixel, rebased by
-            // one multiply per accumulator, then stepped by their gradients.
+            // Attribute values at the first inside pixel. Every
+            // interpolated quantity is affine in x, so the pixel loop
+            // evaluates `base + dx * grad` per pixel — the same one-fma
+            // cost as stepping an accumulator, but without cross-pixel
+            // rounding drift (and it is the form SIMD lanes evaluate).
             let dxb = (px_lo - xs) as f32;
             w0 += dxb * dw0dx;
             w1 += dxb * dw1dx;
             let a0 = w0 * inv_area;
             let b0 = w1 * inv_area;
             let g0 = 1.0 - a0 - b0;
-            let mut wsum = a0 * a.w + b0 * b.w + g0 * c.w;
-            let mut unum = a0 * a.u_w + b0 * b.u_w + g0 * c.u_w;
-            let mut vnum = a0 * a.v_w + b0 * b.v_w + g0 * c.v_w;
-            let mut uaff = a0 * a.u + b0 * b.u + g0 * c.u;
-            let mut vaff = a0 * a.v + b0 * b.v + g0 * c.v;
-            let mut dfr = a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0;
-            let mut dfg = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
-            let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
-            let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
+            let wsum_b = a0 * a.w + b0 * b.w + g0 * c.w;
+            let unum_b = a0 * a.u_w + b0 * b.u_w + g0 * c.u_w;
+            let vnum_b = a0 * a.v_w + b0 * b.v_w + g0 * c.v_w;
+            let uaff_b = a0 * a.u + b0 * b.u + g0 * c.u;
+            let vaff_b = a0 * a.v + b0 * b.v + g0 * c.v;
+            let dfr_b = a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0;
+            let dfg_b = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
+            let dfb_b = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
+            let dfa_b = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
             // Under a uniform vertex w the row's w_sum never moves, so the
             // linear-fog factor is a row constant; other w keeps the
             // per-pixel evaluation.
-            let fog_f = if t.fog_linear && a.w == b.w && b.w == c.w && wsum != 0.0 {
-                Some(((t.fog_end - 1.0 / wsum) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0))
+            let fog_f = if t.fog_linear && uniform_w && wsum_b != 0.0 {
+                Some(((t.fog_end - 1.0 / wsum_b) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0))
             } else {
                 None
             };
             for px in px_lo..=px_hi {
-                // Barycentric weights using sub-triangle areas. The
-                // stepped accumulators hold this pixel's value on loop
-                // entry — snapshot them before advancing, so coverage,
-                // depth, and shading all evaluate at the same center.
+                // Barycentric weights using sub-triangle areas, evaluated
+                // at this pixel's center via the span gradients.
+                let dxf = (px - px_lo) as f32;
+                let w0 = w0 + dxf * dw0dx;
+                let w1 = w1 + dxf * dw1dx;
                 let w2 = area - w0 - w1;
                 let alpha = w0 * inv_area;
                 let beta = w1 * inv_area;
                 let gamma = w2 * inv_area;
-                let w_sum = wsum;
-                let (unum_c, vnum_c) = (unum, vnum);
-                let (uaff_c, vaff_c) = (uaff, vaff);
-                let (dfr_c, dfg_c, dfb_c, dfa_c) = (dfr, dfg, dfb, dfa);
-                w0 += dw0dx;
-                w1 += dw1dx;
-                wsum += g_wsum;
-                unum += g_uw;
-                vnum += g_vw;
-                uaff += g_u;
-                vaff += g_v;
-                dfr += g_diff.0;
-                dfg += g_diff.1;
-                dfb += g_diff.2;
-                dfa += g_diff.3;
+                let w_sum = wsum_b + dxf * g_wsum;
+                let unum = unum_b + dxf * g_uw;
+                let vnum = vnum_b + dxf * g_vw;
+                let uaff = uaff_b + dxf * g_u;
+                let vaff = vaff_b + dxf * g_v;
+                let dfr = dfr_b + dxf * g_diff.0;
+                let dfg = dfg_b + dxf * g_diff.1;
+                let dfb = dfb_b + dxf * g_diff.2;
+                let dfa = dfa_b + dxf * g_diff.3;
 
                 // Depth is interpolated and tested up front so a z-fail
                 // skips the texture fetch and shading below. The z-write
@@ -5208,9 +5225,9 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 let persp = t.tex_addr != 0 && (const_w != 0.0 || w_sum != 0.0);
                 let (u, v) = if persp {
                     let inv_w = if const_w != 0.0 { const_w } else { 1.0 / w_sum };
-                    (unum_c * inv_w, vnum_c * inv_w)
+                    (unum * inv_w, vnum * inv_w)
                 } else {
-                    (uaff_c, vaff_c)
+                    (uaff, vaff)
                 };
 
                 // Source color and alpha through the stage-0 texture-stage
@@ -5221,10 +5238,10 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 let diffuse = if t.flat_shade {
                     a.diffuse
                 } else {
-                    ((dfa_c as u32).min(255) << 24)
-                        | ((dfr_c as u32).min(255) << 16)
-                        | ((dfg_c as u32).min(255) << 8)
-                        | (dfb_c as u32).min(255)
+                    ((dfa as u32).min(255) << 24)
+                        | ((dfr as u32).min(255) << 16)
+                        | ((dfg as u32).min(255) << 8)
+                        | (dfb as u32).min(255)
                 };
                 let specular = if t.uses_specular {
                     shade3(
@@ -6424,6 +6441,34 @@ mod tests {
         render_band(&cmd, PixMem::new(&memory.bytes[..]), -1);
         for (px, want) in tex.iter().enumerate() {
             assert_eq!(memory.read::<u16>(0x8000 + px as u32 * 2), *want, "px {px}");
+        }
+    }
+
+    #[test]
+    fn mip_level_matches_log2_round() {
+        // The bit-pattern level must equal `log2f().round()` everywhere.
+        // Sweep every exponent with mantissas bracketing the sqrt(2)
+        // boundary (the only place they could disagree), then a broad
+        // random sweep over positive finite floats.
+        let sqrt2m = f32::sqrt(2.0).to_bits() & 0x7f_ffff;
+        assert_eq!(sqrt2m, 0x35_04f3);
+        let want = |r: f32| r.max(1e-9).log2().round().max(0.0) as usize;
+        for e in 0..255u32 {
+            for dm in -1500..=1500i64 {
+                let m = (sqrt2m as i64 + dm).clamp(0, 0x7f_ffff) as u32;
+                let r = f32::from_bits((e << 23) | m);
+                assert_eq!(mip_level(r), want(r), "rho={r:e}");
+            }
+        }
+        let mut s = 0x9e3779b97f4a7c15u64;
+        for _ in 0..2_000_000 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = f32::from_bits((s >> 33) as u32 & 0x7fff_ffff);
+            if r > 0.0 && r.is_finite() {
+                assert_eq!(mip_level(r), want(r), "rho={r:e}");
+            }
         }
     }
 

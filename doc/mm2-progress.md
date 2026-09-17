@@ -152,6 +152,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 rebase-by-gradient attribute eval + libm-free mip level:
+  What: (a) the per-pixel attribute stepping is replaced by `base + dx *
+  grad` evaluated at each pixel center — same one-fma cost, no
+  accumulated rounding drift across wide spans, and it is the form a
+  SIMD lane computes. (b) `mip_pick`'s `log2f().round()` per textured
+  pixel becomes `mip_level`, an exact bit-pattern decode (exponent +
+  mantissa-vs-sqrt(2) compare, with a ±512-ulp band deferring to libm
+  near the round boundary); a new test sweeps every exponent around the
+  boundary plus 2M random positive floats bit-identically. Repro:
+  `cargo test --profile fast -p winapi` (266) passes; London roam menu
+  frame dump identical. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: NEON 4-wide span kernel over the same
+  base+dx*grad form (render_band is ~62% of the main thread inside
+  `Clear->flush_raster`).
 - 2026-09-17 mip/filter pick and fog factor hoisted out of the pixel
   loop: What: `rho` (the texel-space derivative driving the mip level
   and min/mag choice) is per-pixel only when a vertex w varies — a
