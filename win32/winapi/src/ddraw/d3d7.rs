@@ -4753,10 +4753,62 @@ struct DrawCmd {
     stride: u32,
     tri_verts: Vec<[RhwVertex; 3]>,
     seg_verts: Vec<[RhwVertex; 2]>,
+    /// Screen-space row range over every vertex, clamped the same way the
+    /// per-triangle test clamps — a residue class with no scanline inside
+    /// skips the whole command without scanning its vertex list.
+    min_y: i32,
+    max_y: i32,
     pixels_written: AtomicU32,
     last_color: AtomicU32,
     probe_hit: AtomicBool,
     probe_miss: AtomicBool,
+}
+
+/// Per-draw scratch buffers reused across `rasterize` calls — the index
+/// stream, primitive index lists, and the fetched vertex copies are all
+/// per-call temporaries that used to allocate fresh every draw.
+#[derive(Default)]
+struct DrawScratch {
+    verts: Vec<u32>,
+    tris: Vec<[u32; 3]>,
+    segs: Vec<[u32; 2]>,
+    cbuf: Vec<ClipVertex>,
+    vbuf: Vec<RhwVertex>,
+}
+
+thread_local! {
+    /// Draw-side buffer recycling. `rasterize` (producer) and the flush
+    /// reclaim path both run on the emulation thread, so a plain
+    /// thread-local `RefCell` is enough — no locking.
+    static DRAW_SCRATCH: RefCell<DrawScratch> = RefCell::new(DrawScratch::default());
+    /// `tri_verts`/`seg_verts` buffers move into the DrawCmd and come
+    /// back when `flush_raster` reclaims it.
+    static TRI_VERT_POOL: RefCell<Vec<Vec<[RhwVertex; 3]>>> = const { RefCell::new(Vec::new()) };
+    static SEG_VERT_POOL: RefCell<Vec<Vec<[RhwVertex; 2]>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Bound on how many buffers each pool keeps — a flush usually drains a
+/// whole batch, so this only grows to the largest in-flight draw count.
+const VERT_POOL_CAP: usize = 64;
+
+/// The command-level row range uses the same clamping the per-triangle
+/// test applies so the residue-class early-out skips exactly the classes
+/// with no scanline in the draw.
+fn row_range(
+    tri_verts: &[[RhwVertex; 3]],
+    seg_verts: &[[RhwVertex; 2]],
+    rt_height: u32,
+) -> (i32, i32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for v in tri_verts.iter().flatten().chain(seg_verts.iter().flatten()) {
+        lo = lo.min(v.y);
+        hi = hi.max(v.y);
+    }
+    (
+        (lo.floor().max(0.0) as i32).min(rt_height as i32).max(0),
+        (hi.ceil() as i32).min(rt_height as i32),
+    )
 }
 
 fn rasterize(
@@ -5198,7 +5250,13 @@ fn rasterize(
     // then decompose it into independent triangles per D3DPRIMITIVETYPE.
     // The index buffer is a raw guest pointer: skip the draw when its range
     // falls outside emulated memory rather than panicking the host.
-    let verts: Vec<u32> = if lpwIndices != 0 && dwIndexCount >= 2 {
+    // The scratch buffers are reused across draws — taken out of the
+    // thread-local for the build and returned before the DrawCmd is
+    // made; the rare skip-path returns just lose the buffers.
+    let mut sc = DRAW_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let verts = &mut sc.verts;
+    verts.clear();
+    if lpwIndices != 0 && dwIndexCount >= 2 {
         let Some(index_bytes) = dwIndexCount.checked_mul(2) else {
             return;
         };
@@ -5208,9 +5266,7 @@ fn rasterize(
             );
             return;
         }
-        (0..dwIndexCount)
-            .map(|i| ctx.memory.read::<u16>(lpwIndices + i * 2) as u32)
-            .collect()
+        verts.extend((0..dwIndexCount).map(|i| ctx.memory.read::<u16>(lpwIndices + i * 2) as u32));
     } else {
         // The implicit index stream runs to dwVertexCount, so validate the
         // vertex range before materializing it; an unchecked count would
@@ -5224,8 +5280,8 @@ fn rasterize(
             );
             return;
         }
-        (0..dwVertexCount).collect()
-    };
+        verts.extend(0..dwVertexCount);
+    }
     // Vertex fetches are driven by the index stream, so bound the checked
     // range by the largest index actually used rather than the declared
     // vertex count; a null or out-of-range lpvVertices skips the draw.
@@ -5255,8 +5311,10 @@ fn rasterize(
         }
     }
     let count = verts.iter().max().map_or(0, |m| *m + 1);
-    let mut triangles: Vec<[u32; 3]> = Vec::new();
-    let mut segments: Vec<[u32; 2]> = Vec::new();
+    let triangles = &mut sc.tris;
+    let segments = &mut sc.segs;
+    triangles.clear();
+    segments.clear();
     match dptPrimitiveType {
         // D3DPT_LINELIST: consecutive vertex pairs are independent segments.
         2 => {
@@ -5301,21 +5359,29 @@ fn rasterize(
     // near plane before projection — D3D's real clip volume — so a
     // camera-straddling primitive shrinks to its visible part instead of
     // degenerating (dropped triangles) or exploding (near-plane slivers).
-    let mut tri_verts: Vec<[RhwVertex; 3]> = Vec::new();
-    let mut seg_verts: Vec<[RhwVertex; 2]> = Vec::new();
+    // The materialized vertex sets move into the DrawCmd — pull recycled
+    // buffers from the pool; the flush reclaim returns them.
+    let mut tri_verts: Vec<[RhwVertex; 3]> = TRI_VERT_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_default();
+    let mut seg_verts: Vec<[RhwVertex; 2]> = SEG_VERT_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_default();
+    tri_verts.clear();
+    seg_verts.clear();
     if untransformed {
-        let cbuf: Vec<ClipVertex> = (0..count)
-            .map(|i| {
-                let addr = lpvVertices + i * vsize;
-                let rec = VRec::new(&ctx.memory, addr, vsize);
-                let mut cv = read_clip_vertex(rec, dwVertexTypeDesc, &t.mvp);
-                if let Some(lighting) = &t.lighting {
-                    light_vertex(rec, dwVertexTypeDesc, lighting, &mut cv);
-                }
-                cv
-            })
-            .collect();
-        for tri in &triangles {
+        let cbuf = &mut sc.cbuf;
+        cbuf.clear();
+        cbuf.extend((0..count).map(|i| {
+            let addr = lpvVertices + i * vsize;
+            let rec = VRec::new(&ctx.memory, addr, vsize);
+            let mut cv = read_clip_vertex(rec, dwVertexTypeDesc, &t.mvp);
+            if let Some(lighting) = &t.lighting {
+                light_vertex(rec, dwVertexTypeDesc, lighting, &mut cv);
+            }
+            cv
+        }));
+        for tri in triangles.iter() {
             let poly = clip_poly_near(&[
                 cbuf[tri[0] as usize],
                 cbuf[tri[1] as usize],
@@ -5331,7 +5397,7 @@ fn rasterize(
                 }
             }
         }
-        for seg in &segments {
+        for seg in segments.iter() {
             if let Some((ca, cb)) = clip_seg_near(&cbuf[seg[0] as usize], &cbuf[seg[1] as usize])
                 && let (Some(a), Some(b)) = (project_clip(&ca, &t.vp), project_clip(&cb, &t.vp))
             {
@@ -5339,20 +5405,26 @@ fn rasterize(
             }
         }
     } else {
-        let vbuf: Vec<RhwVertex> = (0..count)
-            .map(|i| read_vertex(VRec::new(&ctx.memory, lpvVertices + i * vsize, vsize)))
-            .collect();
-        for tri in &triangles {
+        let vbuf = &mut sc.vbuf;
+        vbuf.clear();
+        vbuf.extend(
+            (0..count).map(|i| read_vertex(VRec::new(&ctx.memory, lpvVertices + i * vsize, vsize))),
+        );
+        for tri in triangles.iter() {
             tri_verts.push([
                 vbuf[tri[0] as usize],
                 vbuf[tri[1] as usize],
                 vbuf[tri[2] as usize],
             ]);
         }
-        for seg in &segments {
+        for seg in segments.iter() {
             seg_verts.push([vbuf[seg[0] as usize], vbuf[seg[1] as usize]]);
         }
     }
+    // The transient buffers are done — return them for the next draw.
+    DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
+
+    let (cmd_min_y, cmd_max_y) = row_range(&tri_verts, &seg_verts, t.rt_height);
 
     let mut cmd = DrawCmd {
         this,
@@ -5366,6 +5438,8 @@ fn rasterize(
         stride,
         tri_verts,
         seg_verts,
+        min_y: cmd_min_y,
+        max_y: cmd_max_y,
         pixels_written: AtomicU32::new(0),
         last_color: AtomicU32::new(0),
         probe_hit: AtomicBool::new(false),
@@ -5881,8 +5955,9 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
             render_band(unsafe { &*p }, m, -1);
         }
         for &p in &cmds {
-            let b = unsafe { Box::from_raw(p) };
+            let mut b = unsafe { Box::from_raw(p) };
             finish_draw(&b);
+            recycle_verts(&mut b);
         }
         return;
     }
@@ -5961,8 +6036,32 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     d3d_state().raster_rt_spans.borrow_mut().clear();
     d3d_state().raster_tex_spans.borrow_mut().clear();
     for &p in &cmds {
-        let b = unsafe { Box::from_raw(p) };
+        let mut b = unsafe { Box::from_raw(p) };
         finish_draw(&b);
+        recycle_verts(&mut b);
+    }
+}
+
+/// Return a completed draw's vertex buffers to the pools — capacity is
+/// kept, contents discarded. Runs on the emulation thread at flush.
+fn recycle_verts(b: &mut DrawCmd) {
+    let tri = std::mem::take(&mut b.tri_verts);
+    if tri.capacity() != 0 {
+        TRI_VERT_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < VERT_POOL_CAP {
+                p.push(tri);
+            }
+        });
+    }
+    let seg = std::mem::take(&mut b.seg_verts);
+    if seg.capacity() != 0 {
+        SEG_VERT_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < VERT_POOL_CAP {
+                p.push(seg);
+            }
+        });
     }
 }
 
@@ -5981,6 +6080,13 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = simd;
     let t = &*cmd.t;
+    // Whole-command residue test: if this class owns no scanline inside
+    // the draw's row range, nothing below can write a pixel — skipping
+    // here keeps the walk over every queued command cheap even when a
+    // draw covers only a few rows.
+    if slot >= 0 && cmd.min_y + ((slot - cmd.min_y) & (PLAN_MOD as i32 - 1)) >= cmd.max_y {
+        return;
+    }
     let (zbuf_addr, zbuf_mask, zstride, stride) =
         (cmd.zbuf_addr, cmd.zbuf_mask, cmd.zstride, cmd.stride);
     let probe = ENV_KNOBS.probe;
@@ -7594,6 +7700,8 @@ mod tests {
         t.tex_width = 4;
         t.tex_height = 1;
         t.tex_bpp = 2;
+        let tri_verts = vec![[v(0.0, 0.0, 0.0), v(8.0, 0.0, 2.0), v(0.0, 8.0, 0.0)]];
+        let (min_y, max_y) = row_range(&tri_verts, &[], t.rt_height);
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -7604,8 +7712,10 @@ mod tests {
             zbuf_mask: 0,
             zstride: 0,
             stride: 32,
-            tri_verts: vec![[v(0.0, 0.0, 0.0), v(8.0, 0.0, 2.0), v(0.0, 8.0, 0.0)]],
+            tri_verts,
             seg_verts: Vec::new(),
+            min_y,
+            max_y,
             pixels_written: AtomicU32::new(0),
             last_color: AtomicU32::new(0),
             probe_hit: AtomicBool::new(false),
@@ -7695,6 +7805,7 @@ mod tests {
                 v(&mut r, cx, cy, w2, h2),
             ]);
         }
+        let (min_y, max_y) = row_range(&tris, &[], RH);
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -7707,6 +7818,8 @@ mod tests {
             stride: RW * 2,
             tri_verts: tris,
             seg_verts: Vec::new(),
+            min_y,
+            max_y,
             pixels_written: AtomicU32::new(0),
             last_color: AtomicU32::new(0),
             probe_hit: AtomicBool::new(false),
@@ -7841,6 +7954,7 @@ mod tests {
             }
             let zb = t.zbuf_addr;
             let zmask = t.zbuf_mask;
+            let (min_y, max_y) = row_range(&tris, &[], RH);
             let cmd = DrawCmd {
                 this: 0,
                 prim: 4,
@@ -7853,6 +7967,8 @@ mod tests {
                 stride: RW * 2,
                 tri_verts: tris,
                 seg_verts: Vec::new(),
+                min_y,
+                max_y,
                 pixels_written: AtomicU32::new(0),
                 last_color: AtomicU32::new(0),
                 probe_hit: AtomicBool::new(false),
@@ -8070,6 +8186,7 @@ mod tests {
                 tris.push([v(&mut r), v(&mut r), v(&mut r)]);
             }
             let zb = t.zbuf_addr;
+            let (min_y, max_y) = row_range(&tris, &[], RH);
             cmds.push(DrawCmd {
                 this: 0,
                 prim: 4,
@@ -8082,6 +8199,8 @@ mod tests {
                 stride: RW * 2,
                 tri_verts: tris,
                 seg_verts: Vec::new(),
+                min_y,
+                max_y,
                 pixels_written: AtomicU32::new(0),
                 last_color: AtomicU32::new(0),
                 probe_hit: AtomicBool::new(false),

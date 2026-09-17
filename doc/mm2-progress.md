@@ -1113,3 +1113,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: guest `call32_x86` (~74% of main) dominates;
   remaining host costs are `blt_fast`/`blit_copy` and the Clear fill
   raster pass at flush.
+- 2026-09-17 draw buffer recycling + whole-cmd residue early-out:
+  What: `DrawIndexedPrimitive` was ~9% of the in-race main thread —
+  per draw it allocated 6-8 heap buffers (`verts` index stream,
+  `triangles`/`segments` lists, `cbuf`/`vbuf` vertex copies,
+  `tri_verts`/`seg_verts`, plus the `Box`es). All producers
+  (`rasterize`) and consumers (flush reclaim) run on the emulation
+  thread, so the buffers now recycle through plain thread-local pools:
+  `DRAW_SCRATCH` holds the transient lists (taken out per draw,
+  returned before the DrawCmd is built), and `TRI_VERT_POOL`/
+  `SEG_VERT_POOL` (cap 64) recycle the materialized vertex buffers
+  when `flush_raster` reclaims each command. Second half: every
+  claimed residue class scanned every triangle in every queued
+  command for a row-overlap test — `32 classes x cmds x tris`
+  rejection probes per drain. DrawCmd now stores a precomputed
+  `min_y`/`max_y` row range (same clamping as the per-tri test), so a
+  class with no scanline inside skips the whole command in ~4 ops
+  before the tri loop. Repro: London roam -> in-race 86.2 -> 90.5
+  flips/s. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
+  generated blocks) and per-tri edge-function setup in `render_band`.
