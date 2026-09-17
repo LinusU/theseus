@@ -5664,14 +5664,19 @@ fn rasterize(
     // degenerating (dropped triangles) or exploding (near-plane slivers).
     // The materialized seg buffer moves into the DrawCmd — pull a
     // recycled Vec from the pool; the flush reclaim returns it.
-    // Candidate tris are transient scratch — the visible ones materialize
-    // as TriSetups below.
+    // Without a texture transform, each materialized triple feeds
+    // tri_setup directly and the tri_verts scratch list never fills.
     let tri_verts = &mut sc.tri_verts;
     let mut seg_verts: Vec<[RhwVertex; 2]> = SEG_VERT_POOL
         .with(|p| p.borrow_mut().pop())
         .unwrap_or_default();
+    let mut tris: Vec<TriSetup> = TRI_VERT_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_default();
     tri_verts.clear();
     seg_verts.clear();
+    tris.clear();
+    let direct = t.tex_matrix.is_none();
     if untransformed {
         let cbuf = &mut sc.cbuf;
         cbuf.clear();
@@ -5696,7 +5701,13 @@ fn rasterize(
                     project_clip(&poly[i - 1], &t.vp),
                     project_clip(&poly[i], &t.vp),
                 ) {
-                    tri_verts.push([a, b, c]);
+                    if direct {
+                        if let Some(s) = tri_setup(a, b, c, &t) {
+                            tris.push(s);
+                        }
+                    } else {
+                        tri_verts.push([a, b, c]);
+                    }
                 }
             }
         }
@@ -5714,11 +5725,18 @@ fn rasterize(
             (0..count).map(|i| read_vertex(VRec::new(&ctx.memory, lpvVertices + i * vsize, vsize))),
         );
         for tri in triangles.iter() {
-            tri_verts.push([
+            let (a, b, c) = (
                 vbuf[tri[0] as usize],
                 vbuf[tri[1] as usize],
                 vbuf[tri[2] as usize],
-            ]);
+            );
+            if direct {
+                if let Some(s) = tri_setup(a, b, c, &t) {
+                    tris.push(s);
+                }
+            } else {
+                tri_verts.push([a, b, c]);
+            }
         }
         for seg in segments.iter() {
             seg_verts.push([vbuf[seg[0] as usize], vbuf[seg[1] as usize]]);
@@ -5735,19 +5753,16 @@ fn rasterize(
         {
             transform_texcoords(v, m);
         }
+        // Per-tri setup runs once here, not once per claimed residue
+        // class: every derived constant is a pure function of the
+        // vertices and the render-target snapshot. Degenerate and culled
+        // tris drop out.
+        tris.extend(
+            tri_verts
+                .iter()
+                .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t)),
+        );
     }
-    // Per-tri setup runs once here, not once per claimed residue class:
-    // every derived constant is a pure function of the vertices and the
-    // render-target snapshot. Degenerate and culled tris drop out.
-    let mut tris: Vec<TriSetup> = TRI_VERT_POOL
-        .with(|p| p.borrow_mut().pop())
-        .unwrap_or_default();
-    tris.clear();
-    tris.extend(
-        tri_verts
-            .iter()
-            .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t)),
-    );
     let (cmd_min_y, cmd_max_y) = row_range(&tris, &seg_verts, t.rt_height);
     // The transient buffers are done — return them for the next draw.
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);

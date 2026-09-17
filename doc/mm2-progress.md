@@ -1134,6 +1134,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 clip+project+setup fused when no texture matrix: What:
+  `tri_verts` materialized every triangle's [RhwVertex;3] (a 120B copy
+  + Vec round-trip per tri) only for tri_setup to consume them a pass
+  later; when `t.tex_matrix` is None — MM2's common case — each
+  projected triple now feeds `tri_setup` directly and the scratch list
+  never fills. The texture-matrix path keeps the two-pass flow.
+  Repro: same London roam -> in-race ~90 flips/s; frame dump identical
+  (cab, passing traffic car, station, minimap). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: guest call32_x86
+  dominates; API side has clip_poly_near per-tri allocation and the
+  per-vertex VRec slice re-checks.
 - 2026-09-18 vertex-buffer pool sized for in-flight draws: What:
   VERT_POOL_CAP 64 -> 256 so the whole per-drain draw batch (~95-117
   cmds in-race) recycles instead of the excess Vec<TriSetup>/
