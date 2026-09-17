@@ -152,6 +152,22 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 z-test hoisted ahead of shading + owned-slot row iteration:
+  What: (a) the depth test now runs right after coverage so a z-fail
+  skips texel fetch/TSS/fog/pack entirely; the z-write stays deferred
+  past the alpha test so D3D's alpha-then-depth order is unchanged.
+  (b) Each band now iterates only its owned row-residue slots
+  (`first = min_y + ((s-min_y) & (PLAN_MOD-1))`, a mask since PLAN_MOD
+  is a power of two) instead of scanning `min_y..max_y` per tri, and
+  skips the ~150-flop gradient setup when no owned row exists.
+  Repro: London roam -> in-race ~37/s (unchanged; the parked-wall view
+  is fill-bound, but z-fail-heavy and many-small-tri scenes strictly
+  lose work). Frame dump clean — no banding. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: the remaining
+  raster cost is the per-pixel scalar pipeline (~15ms/flush over
+  ~5.7 effective cores); further levers are SIMD span shading or
+  reducing guest-side emulation time (~half the frame now).
 - 2026-09-17 persistent band pool + adaptive row partition: What: the
   per-flush `thread::scope` spawn (~5 pthreads per drain) is now a
   condvar-parked worker pool, and the static `y % k` stripe became a

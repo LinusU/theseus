@@ -4691,6 +4691,18 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, owner: &[u8; PLAN_MOD]) {
     // band so the hot loop does no atomic traffic.
     let mut written = 0u32;
     let mut last = 0u32;
+    // This band's owned row residues, iterated outermost per tri so the
+    // covered-row scan only walks rows the band actually renders.
+    let band8 = band as u8;
+    let mut slot_buf = [0u8; PLAN_MOD];
+    let mut nslots = 0;
+    for (i, &o) in owner.iter().enumerate() {
+        if o == band8 {
+            slot_buf[nslots] = i as u8;
+            nslots += 1;
+        }
+    }
+    let slots = &slot_buf[..nslots];
     for [a, b, c] in &cmd.tri_verts {
         let (a, b, c) = (*a, *b, *c);
 
@@ -4720,6 +4732,18 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, owner: &[u8; PLAN_MOD]) {
         let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
         let min_y = min_y.min(t.rt_height as i32).max(0);
         let max_y = max_y.min(t.rt_height as i32);
+
+        // With the interleaved owner map a small tri often lands entirely
+        // on other bands' residues — skip the gradient setup when this
+        // band owns no scanline in [min_y, max_y). `first` below is the
+        // same first-owned-row formula; PLAN_MOD is a power of two so the
+        // euclid remainder is a mask.
+        if !slots
+            .iter()
+            .any(|&s| min_y + ((s as i32 - min_y) & (PLAN_MOD as i32 - 1)) < max_y)
+        {
+            continue;
+        }
 
         // The covered pixels on each scanline form a contiguous span, so
         // bound it by the edge intercepts and walk the barycentric edge
@@ -4791,249 +4815,258 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, owner: &[u8; PLAN_MOD]) {
             grad(dva.3, dvb.3, dvc.3),
         );
 
-        let band8 = band as u8;
-        for py in min_y..max_y {
-            if owner[(py as usize) & (PLAN_MOD - 1)] != band8 {
-                continue;
-            }
-            let py_f = py as f32 + 0.5;
+        for &s in slots {
+            // First row >= min_y owned by this residue slot: `(s-min_y)
+            // mod PLAN_MOD` is a mask because PLAN_MOD is a power of two.
+            let first = min_y + ((s as i32 - min_y) & (PLAN_MOD as i32 - 1));
+            for py in (first..max_y).step_by(PLAN_MOD) {
+                let py_f = py as f32 + 0.5;
 
-            // Scanline bounds from the triangle/edge crossings.
-            let mut span_lo = f32::INFINITY;
-            let mut span_hi = f32::NEG_INFINITY;
-            for [x1, y1, x2, y2] in [
-                [a.x, a.y, b.x, b.y],
-                [b.x, b.y, c.x, c.y],
-                [c.x, c.y, a.x, a.y],
-            ] {
-                if (y1 <= py_f) == (y2 <= py_f) {
-                    continue;
-                }
-                let xi = x1 + (py_f - y1) * (x2 - x1) / (y2 - y1);
-                span_lo = span_lo.min(xi);
-                span_hi = span_hi.max(xi);
-            }
-            // A one-pixel margin keeps the inclusive edge test
-            // authoritative at the span boundaries.
-            let xs = ((span_lo - 0.5).floor() as i32 - 1).max(min_x);
-            let xe = ((span_hi - 0.5).ceil() as i32 + 1).min(max_x);
-            if xs >= xe {
-                continue;
-            }
-
-            // Edge functions at the first pixel center, stepped across the
-            // span by their constant x-derivatives.
-            let mut w0 = dw0dx * (xs as f32 + 0.5) + dw0dy * py_f + w0_const;
-            let mut w1 = dw1dx * (xs as f32 + 0.5) + dw1dy * py_f + w1_const;
-            // Interpolated attributes at the first pixel, then stepped by
-            // their gradients alongside the edge functions.
-            let a0 = w0 * inv_area;
-            let b0 = w1 * inv_area;
-            let g0 = 1.0 - a0 - b0;
-            let mut wsum = a0 * a.w + b0 * b.w + g0 * c.w;
-            let mut unum = a0 * a.u_w + b0 * b.u_w + g0 * c.u_w;
-            let mut vnum = a0 * a.v_w + b0 * b.v_w + g0 * c.v_w;
-            let mut uaff = a0 * a.u + b0 * b.u + g0 * c.u;
-            let mut vaff = a0 * a.v + b0 * b.v + g0 * c.v;
-            let mut dfr = a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0;
-            let mut dfg = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
-            let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
-            let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
-            let mut entered = false;
-            for px in xs..xe {
-                // Barycentric weights using sub-triangle areas.
-                let w2 = area - w0 - w1;
-                let alpha = w0 * inv_area;
-                let beta = w1 * inv_area;
-                let gamma = w2 * inv_area;
-                let inside = w0 * area >= 0.0 && w1 * area >= 0.0 && w2 * area >= 0.0;
-                w0 += dw0dx;
-                w1 += dw1dx;
-                wsum += g_wsum;
-                unum += g_uw;
-                vnum += g_vw;
-                uaff += g_u;
-                vaff += g_v;
-                dfr += g_diff.0;
-                dfg += g_diff.1;
-                dfb += g_diff.2;
-                dfa += g_diff.3;
-                if !inside {
-                    // Coverage on a scanline is contiguous; nothing further
-                    // right can re-enter the triangle.
-                    if entered {
-                        break;
+                // Scanline bounds from the triangle/edge crossings.
+                let mut span_lo = f32::INFINITY;
+                let mut span_hi = f32::NEG_INFINITY;
+                for [x1, y1, x2, y2] in [
+                    [a.x, a.y, b.x, b.y],
+                    [b.x, b.y, c.x, c.y],
+                    [c.x, c.y, a.x, a.y],
+                ] {
+                    if (y1 <= py_f) == (y2 <= py_f) {
+                        continue;
                     }
+                    let xi = x1 + (py_f - y1) * (x2 - x1) / (y2 - y1);
+                    span_lo = span_lo.min(xi);
+                    span_hi = span_hi.max(xi);
+                }
+                // A one-pixel margin keeps the inclusive edge test
+                // authoritative at the span boundaries.
+                let xs = ((span_lo - 0.5).floor() as i32 - 1).max(min_x);
+                let xe = ((span_hi - 0.5).ceil() as i32 + 1).min(max_x);
+                if xs >= xe {
                     continue;
                 }
-                entered = true;
 
-                // Perspective-correct texture coordinate interpolation.
-                let w_sum = wsum;
-                let persp = t.tex_addr != 0 && w_sum != 0.0;
-                let (u, v) = if persp {
-                    let inv_w = 1.0 / w_sum;
-                    (unum * inv_w, vnum * inv_w)
-                } else {
-                    (uaff, vaff)
-                };
-
-                // Source color and alpha through the stage-0 texture-stage
-                // pipeline: the bound texel (or opaque white when unbound)
-                // and the vertex colors feed the COLOROP/ALPHAOP operators.
-                // D3DSHADE_FLAT uses the first vertex's colors for the whole
-                // triangle, GOURAUD interpolates them.
-                let diffuse = if t.flat_shade {
-                    a.diffuse
-                } else {
-                    ((dfa as u32).min(255) << 24)
-                        | ((dfr as u32).min(255) << 16)
-                        | ((dfg as u32).min(255) << 8)
-                        | (dfb as u32).min(255)
-                };
-                let specular = if t.uses_specular {
-                    shade3(
-                        t.flat_shade,
-                        a.specular,
-                        b.specular,
-                        c.specular,
-                        alpha,
-                        beta,
-                        gamma,
-                    )
-                } else {
-                    0
-                };
-                let diff_a = ((diffuse >> 24) & 0xff) as f32;
-                let texel = if t.tex_addr != 0 {
-                    // rho is the texel-space UV derivative magnitude, needed
-                    // both to pick the mip level and to choose between the
-                    // magnification and minification filters.
-                    let rho = if let Some((du, dv, duw, dvw, dw)) = uv_grad {
-                        let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
-                        if persp {
-                            let iw = 1.0 / w_sum;
-                            ((duw.0 - u * dw.0) * iw * tw)
-                                .abs()
-                                .max(((dvw.0 - v * dw.0) * iw * th).abs())
-                                .max(((duw.1 - u * dw.1) * iw * tw).abs())
-                                .max(((dvw.1 - v * dw.1) * iw * th).abs())
-                        } else {
-                            (du.0 * tw)
-                                .abs()
-                                .max((dv.0 * th).abs())
-                                .max((du.1 * tw).abs())
-                                .max((dv.1 * th).abs())
+                // Edge functions at the first pixel center, stepped across the
+                // span by their constant x-derivatives.
+                let mut w0 = dw0dx * (xs as f32 + 0.5) + dw0dy * py_f + w0_const;
+                let mut w1 = dw1dx * (xs as f32 + 0.5) + dw1dy * py_f + w1_const;
+                // Interpolated attributes at the first pixel, then stepped by
+                // their gradients alongside the edge functions.
+                let a0 = w0 * inv_area;
+                let b0 = w1 * inv_area;
+                let g0 = 1.0 - a0 - b0;
+                let mut wsum = a0 * a.w + b0 * b.w + g0 * c.w;
+                let mut unum = a0 * a.u_w + b0 * b.u_w + g0 * c.u_w;
+                let mut vnum = a0 * a.v_w + b0 * b.v_w + g0 * c.v_w;
+                let mut uaff = a0 * a.u + b0 * b.u + g0 * c.u;
+                let mut vaff = a0 * a.v + b0 * b.v + g0 * c.v;
+                let mut dfr = a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0;
+                let mut dfg = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
+                let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
+                let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
+                let mut entered = false;
+                for px in xs..xe {
+                    // Barycentric weights using sub-triangle areas.
+                    let w2 = area - w0 - w1;
+                    let alpha = w0 * inv_area;
+                    let beta = w1 * inv_area;
+                    let gamma = w2 * inv_area;
+                    let inside = w0 * area >= 0.0 && w1 * area >= 0.0 && w2 * area >= 0.0;
+                    w0 += dw0dx;
+                    w1 += dw1dx;
+                    wsum += g_wsum;
+                    unum += g_uw;
+                    vnum += g_vw;
+                    uaff += g_u;
+                    vaff += g_v;
+                    dfr += g_diff.0;
+                    dfg += g_diff.1;
+                    dfb += g_diff.2;
+                    dfa += g_diff.3;
+                    if !inside {
+                        // Coverage on a scanline is contiguous; nothing further
+                        // right can re-enter the triangle.
+                        if entered {
+                            break;
                         }
+                        continue;
+                    }
+                    entered = true;
+
+                    // Depth is interpolated and tested up front so a z-fail
+                    // skips the texture fetch and shading below. The z-write
+                    // still happens only after the alpha test passes, keeping
+                    // D3D's alpha-then-depth order observable.
+                    let z_in =
+                        zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height;
+                    let (z, zaddr, zcur) = if z_in {
+                        let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
+                        let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
+                        let cur = depth_read(m, zaddr, t.zbuf_bpp);
+                        if !z_passes(t.zfunc, z, cur & zbuf_mask) {
+                            if let Some((x, y, w, h)) = probe
+                                && !cmd.probe_hit.load(Ordering::Relaxed)
+                                && !cmd.probe_miss.load(Ordering::Relaxed)
+                                && (x..=x + w).contains(&px)
+                                && (y..=y + h).contains(&py)
+                            {
+                                cmd.probe_miss.store(true, Ordering::Relaxed);
+                                log::warn!(
+                                    "rasterize probe miss: z-test tex={:#x} px=({},{}) new={:#x} cur={:#x} zfunc={} d=({:#x},{:#x},{:#x})",
+                                    t.tex_addr,
+                                    px,
+                                    py,
+                                    z,
+                                    cur & zbuf_mask,
+                                    t.zfunc,
+                                    a.diffuse,
+                                    b.diffuse,
+                                    c.diffuse
+                                );
+                            }
+                            continue;
+                        }
+                        (z, zaddr, cur)
                     } else {
-                        0.0
+                        (0, 0, 0)
                     };
-                    let (taddr, tw, th) = if rho > 0.0 && !t.tex_mips.is_empty() {
-                        let lvl = rho.max(1e-9).log2().round().max(0.0) as usize;
-                        if lvl == 0 {
+
+                    // Perspective-correct texture coordinate interpolation.
+                    let w_sum = wsum;
+                    let persp = t.tex_addr != 0 && w_sum != 0.0;
+                    let (u, v) = if persp {
+                        let inv_w = 1.0 / w_sum;
+                        (unum * inv_w, vnum * inv_w)
+                    } else {
+                        (uaff, vaff)
+                    };
+
+                    // Source color and alpha through the stage-0 texture-stage
+                    // pipeline: the bound texel (or opaque white when unbound)
+                    // and the vertex colors feed the COLOROP/ALPHAOP operators.
+                    // D3DSHADE_FLAT uses the first vertex's colors for the whole
+                    // triangle, GOURAUD interpolates them.
+                    let diffuse = if t.flat_shade {
+                        a.diffuse
+                    } else {
+                        ((dfa as u32).min(255) << 24)
+                            | ((dfr as u32).min(255) << 16)
+                            | ((dfg as u32).min(255) << 8)
+                            | (dfb as u32).min(255)
+                    };
+                    let specular = if t.uses_specular {
+                        shade3(
+                            t.flat_shade,
+                            a.specular,
+                            b.specular,
+                            c.specular,
+                            alpha,
+                            beta,
+                            gamma,
+                        )
+                    } else {
+                        0
+                    };
+                    let diff_a = ((diffuse >> 24) & 0xff) as f32;
+                    let texel = if t.tex_addr != 0 {
+                        // rho is the texel-space UV derivative magnitude, needed
+                        // both to pick the mip level and to choose between the
+                        // magnification and minification filters.
+                        let rho = if let Some((du, dv, duw, dvw, dw)) = uv_grad {
+                            let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
+                            if persp {
+                                let iw = 1.0 / w_sum;
+                                ((duw.0 - u * dw.0) * iw * tw)
+                                    .abs()
+                                    .max(((dvw.0 - v * dw.0) * iw * th).abs())
+                                    .max(((duw.1 - u * dw.1) * iw * tw).abs())
+                                    .max(((dvw.1 - v * dw.1) * iw * th).abs())
+                            } else {
+                                (du.0 * tw)
+                                    .abs()
+                                    .max((dv.0 * th).abs())
+                                    .max((du.1 * tw).abs())
+                                    .max((dv.1 * th).abs())
+                            }
+                        } else {
+                            0.0
+                        };
+                        let (taddr, tw, th) = if rho > 0.0 && !t.tex_mips.is_empty() {
+                            let lvl = rho.max(1e-9).log2().round().max(0.0) as usize;
+                            if lvl == 0 {
+                                base_level
+                            } else {
+                                t.tex_mips
+                                    .get(lvl - 1)
+                                    .copied()
+                                    .or_else(|| t.tex_mips.last().copied())
+                                    .unwrap_or(base_level)
+                            }
+                        } else {
                             base_level
+                        };
+                        // rho > 1 is minifying (MINFILTER), <= 1 magnifying.
+                        let linear = if rho > 1.0 {
+                            t.min_filter == 2
                         } else {
-                            t.tex_mips
-                                .get(lvl - 1)
-                                .copied()
-                                .or_else(|| t.tex_mips.last().copied())
-                                .unwrap_or(base_level)
+                            t.mag_filter == 2
+                        };
+                        if linear {
+                            sample_texel_linear(
+                                m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v,
+                            )
+                        } else {
+                            sample_texel(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                         }
+                        .unwrap_or((0xff, 0, 0, 0xff))
                     } else {
-                        base_level
+                        (0xff, 0xff, 0xff, 0xff)
                     };
-                    // rho > 1 is minifying (MINFILTER), <= 1 magnifying.
-                    let linear = if rho > 1.0 {
-                        t.min_filter == 2
+                    let (r, g, bl, sa) = if t.tex_mod_diff {
+                        // MODULATE(TEXTURE, DIFFUSE) on both pipes — four channel
+                        // multiplies, no per-pixel arg/op decode.
+                        (
+                            (texel.0 as u32 * ((diffuse >> 16) & 0xff) / 255) as u8,
+                            (texel.1 as u32 * ((diffuse >> 8) & 0xff) / 255) as u8,
+                            (texel.2 as u32 * (diffuse & 0xff) / 255) as u8,
+                            (texel.3 as u32 * ((diffuse >> 24) & 0xff) / 255) as f32,
+                        )
                     } else {
-                        t.mag_filter == 2
+                        let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
+                        let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
+                        let (r, g, bl) =
+                            tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
+                        let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
+                        let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
+                        (
+                            r,
+                            g,
+                            bl,
+                            tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32,
+                        )
                     };
-                    if linear {
-                        sample_texel_linear(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
-                    } else {
-                        sample_texel(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
-                    }
-                    .unwrap_or((0xff, 0, 0, 0xff))
-                } else {
-                    (0xff, 0xff, 0xff, 0xff)
-                };
-                let (r, g, bl, sa) = if t.tex_mod_diff {
-                    // MODULATE(TEXTURE, DIFFUSE) on both pipes — four channel
-                    // multiplies, no per-pixel arg/op decode.
-                    (
-                        (texel.0 as u32 * ((diffuse >> 16) & 0xff) / 255) as u8,
-                        (texel.1 as u32 * ((diffuse >> 8) & 0xff) / 255) as u8,
-                        (texel.2 as u32 * (diffuse & 0xff) / 255) as u8,
-                        (texel.3 as u32 * ((diffuse >> 24) & 0xff) / 255) as f32,
-                    )
-                } else {
-                    let arg1 = tss_resolve(t.color_arg1, texel, diffuse, specular, t.tfactor);
-                    let arg2 = tss_resolve(t.color_arg2, texel, diffuse, specular, t.tfactor);
-                    let (r, g, bl) = tss_color_op(t.color_op, arg1, arg2, texel.3, diff_a as u8);
-                    let a1 = tss_resolve(t.alpha_arg1, texel, diffuse, specular, t.tfactor).3;
-                    let a2 = tss_resolve(t.alpha_arg2, texel, diffuse, specular, t.tfactor).3;
-                    (
-                        r,
-                        g,
-                        bl,
-                        tss_alpha_op(t.alpha_op, a1, a2, texel.3, diff_a as u8) as f32,
-                    )
-                };
 
-                // Linear fog: view-space depth is 1/w (rhw).  Objects inside
-                // FOGSTART keep full color, objects past FOGEND become fog.
-                let mut rgb = (r, g, bl);
-                if t.fog_linear && w_sum != 0.0 {
-                    let dist = 1.0 / w_sum;
-                    let f = ((t.fog_end - dist) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0);
-                    let mix = |c: u8, fc: u8| (c as f32 * f + fc as f32 * (1.0 - f)) as u8;
-                    rgb = (
-                        mix(rgb.0, t.fog_rgb.0),
-                        mix(rgb.1, t.fog_rgb.1),
-                        mix(rgb.2, t.fog_rgb.2),
-                    );
-                }
-                // Dither rides the final 565 quantization when enabled.
-                let color = if t.dither {
-                    dither_565(rgb.0, rgb.1, rgb.2, px, py)
-                } else {
-                    pack_565(rgb.0, rgb.1, rgb.2)
-                };
-
-                // An alpha-tested-out fragment leaves color and depth alone.
-                if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
-                    if let Some((x, y, w, h)) = probe
-                        && !cmd.probe_hit.load(Ordering::Relaxed)
-                        && !cmd.probe_miss.load(Ordering::Relaxed)
-                        && (x..=x + w).contains(&px)
-                        && (y..=y + h).contains(&py)
-                    {
-                        cmd.probe_miss.store(true, Ordering::Relaxed);
-                        log::warn!(
-                            "rasterize probe miss: alpha-test tex={:#x} px=({},{}) sa={} aref={} afunc={} d=({:#x},{:#x},{:#x})",
-                            t.tex_addr,
-                            px,
-                            py,
-                            sa as u32,
-                            t.alpha_ref,
-                            t.alpha_func,
-                            a.diffuse,
-                            b.diffuse,
-                            c.diffuse,
+                    // Linear fog: view-space depth is 1/w (rhw).  Objects inside
+                    // FOGSTART keep full color, objects past FOGEND become fog.
+                    let mut rgb = (r, g, bl);
+                    if t.fog_linear && w_sum != 0.0 {
+                        let dist = 1.0 / w_sum;
+                        let f = ((t.fog_end - dist) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0);
+                        let mix = |c: u8, fc: u8| (c as f32 * f + fc as f32 * (1.0 - f)) as u8;
+                        rgb = (
+                            mix(rgb.0, t.fog_rgb.0),
+                            mix(rgb.1, t.fog_rgb.1),
+                            mix(rgb.2, t.fog_rgb.2),
                         );
                     }
-                    continue;
-                }
+                    // Dither rides the final 565 quantization when enabled.
+                    let color = if t.dither {
+                        dither_565(rgb.0, rgb.1, rgb.2, px, py)
+                    } else {
+                        pack_565(rgb.0, rgb.1, rgb.2)
+                    };
 
-                // Depth is linear in screen space for pre-transformed verts.
-                // Pixels outside the attached z-buffer's own extent leave
-                // depth alone rather than striding into adjacent memory, and
-                // non-depth bits (e.g. a D24S8 stencil byte) are preserved.
-                if zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height {
-                    let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
-                    let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
-                    let cur = depth_read(m, zaddr, t.zbuf_bpp);
-                    if !z_passes(t.zfunc, z, cur & zbuf_mask) {
+                    // An alpha-tested-out fragment leaves color and depth alone.
+                    if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
                         if let Some((x, y, w, h)) = probe
                             && !cmd.probe_hit.load(Ordering::Relaxed)
                             && !cmd.probe_miss.load(Ordering::Relaxed)
@@ -5042,13 +5075,13 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, owner: &[u8; PLAN_MOD]) {
                         {
                             cmd.probe_miss.store(true, Ordering::Relaxed);
                             log::warn!(
-                                "rasterize probe miss: z-test tex={:#x} px=({},{}) new={:#x} cur={:#x} zfunc={} d=({:#x},{:#x},{:#x})",
+                                "rasterize probe miss: alpha-test tex={:#x} px=({},{}) sa={} aref={} afunc={} d=({:#x},{:#x},{:#x})",
                                 t.tex_addr,
                                 px,
                                 py,
-                                z,
-                                cur & zbuf_mask,
-                                t.zfunc,
+                                sa as u32,
+                                t.alpha_ref,
+                                t.alpha_func,
                                 a.diffuse,
                                 b.diffuse,
                                 c.diffuse,
@@ -5056,88 +5089,94 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, owner: &[u8; PLAN_MOD]) {
                         }
                         continue;
                     }
-                    if t.zwrite != 0 {
-                        depth_write(m, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
-                    }
-                }
 
-                let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
-                let color = if t.alpha_blend != 0 {
-                    let dst = depth_read(m, pixel_addr, 2) as u16;
-                    blend_565(dst, color, sa, t.src_blend, t.dst_blend)
-                } else {
-                    color
-                };
-                depth_write(m, pixel_addr, 2, color as u32);
-                written += 1;
-                last = color as u32;
-                if let Some((x, y, w, h)) = probe
-                    && !cmd.probe_hit.load(Ordering::Relaxed)
-                    && (x..=x + w).contains(&px)
-                    && (y..=y + h).contains(&py)
-                {
-                    cmd.probe_hit.store(true, Ordering::Relaxed);
-                    log::warn!(
-                        "rasterize probe: prim={} fvf={:#x} rt={:#x} tex={:#x} fmt={} {}x{} mips={} color={color:#06x} sa={} zen={} zw={} zf={} atest={} afunc={} aref={} blend={} sb={} db={} a=({},{},z={} d={:#x} uv={},{}) b=({},{},z={} d={:#x} uv={},{}) c=({},{},z={} d={:#x} uv={},{})",
-                        cmd.prim,
-                        cmd.fvf,
-                        t.rt_addr,
-                        t.tex_addr,
-                        t.tex_fmt,
-                        t.tex_width,
-                        t.tex_height,
-                        t.tex_mips.len(),
-                        sa as u32,
-                        t.zenable,
-                        t.zwrite,
-                        t.zfunc,
-                        t.alpha_test,
-                        t.alpha_func,
-                        t.alpha_ref,
-                        t.alpha_blend,
-                        t.src_blend,
-                        t.dst_blend,
-                        a.x,
-                        a.y,
-                        a.z,
-                        a.diffuse,
-                        a.u,
-                        a.v,
-                        b.x,
-                        b.y,
-                        b.z,
-                        b.diffuse,
-                        b.u,
-                        b.v,
-                        c.x,
-                        c.y,
-                        c.z,
-                        c.diffuse,
-                        c.u,
-                        c.v,
-                    );
-                    // Dump each distinct texture feeding the probed draws.
-                    if t.tex_addr != 0 {
-                        static DUMPED: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
-                            std::sync::Mutex::new(None);
-                        if DUMPED
-                            .lock()
-                            .unwrap()
-                            .get_or_insert_with(Default::default)
-                            .insert(t.tex_addr)
-                        {
-                            let (ta, tw, th) = base_level;
-                            let mut out = format!("P6\n{tw} {th}\n255\n").into_bytes();
-                            for i in 0..(tw * th) {
-                                let p = m.rd16(ta + i * 2).unwrap_or(0);
-                                let (r, g, b, _a) = decode_texel(p, t.tex_fmt);
-                                out.push(r);
-                                out.push(g);
-                                out.push(b);
+                    // The depth test already ran up front; only the write is
+                    // deferred to here so an alpha-tested-out fragment leaves
+                    // the z-buffer alone (D3D's alpha-then-depth order). The
+                    // mask keeps non-depth bits (e.g. a D24S8 stencil byte).
+                    if z_in && t.zwrite != 0 {
+                        depth_write(m, zaddr, t.zbuf_bpp, (zcur & !zbuf_mask) | z);
+                    }
+
+                    let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
+                    let color = if t.alpha_blend != 0 {
+                        let dst = depth_read(m, pixel_addr, 2) as u16;
+                        blend_565(dst, color, sa, t.src_blend, t.dst_blend)
+                    } else {
+                        color
+                    };
+                    depth_write(m, pixel_addr, 2, color as u32);
+                    written += 1;
+                    last = color as u32;
+                    if let Some((x, y, w, h)) = probe
+                        && !cmd.probe_hit.load(Ordering::Relaxed)
+                        && (x..=x + w).contains(&px)
+                        && (y..=y + h).contains(&py)
+                    {
+                        cmd.probe_hit.store(true, Ordering::Relaxed);
+                        log::warn!(
+                            "rasterize probe: prim={} fvf={:#x} rt={:#x} tex={:#x} fmt={} {}x{} mips={} color={color:#06x} sa={} zen={} zw={} zf={} atest={} afunc={} aref={} blend={} sb={} db={} a=({},{},z={} d={:#x} uv={},{}) b=({},{},z={} d={:#x} uv={},{}) c=({},{},z={} d={:#x} uv={},{})",
+                            cmd.prim,
+                            cmd.fvf,
+                            t.rt_addr,
+                            t.tex_addr,
+                            t.tex_fmt,
+                            t.tex_width,
+                            t.tex_height,
+                            t.tex_mips.len(),
+                            sa as u32,
+                            t.zenable,
+                            t.zwrite,
+                            t.zfunc,
+                            t.alpha_test,
+                            t.alpha_func,
+                            t.alpha_ref,
+                            t.alpha_blend,
+                            t.src_blend,
+                            t.dst_blend,
+                            a.x,
+                            a.y,
+                            a.z,
+                            a.diffuse,
+                            a.u,
+                            a.v,
+                            b.x,
+                            b.y,
+                            b.z,
+                            b.diffuse,
+                            b.u,
+                            b.v,
+                            c.x,
+                            c.y,
+                            c.z,
+                            c.diffuse,
+                            c.u,
+                            c.v,
+                        );
+                        // Dump each distinct texture feeding the probed draws.
+                        if t.tex_addr != 0 {
+                            static DUMPED: std::sync::Mutex<
+                                Option<std::collections::HashSet<u32>>,
+                            > = std::sync::Mutex::new(None);
+                            if DUMPED
+                                .lock()
+                                .unwrap()
+                                .get_or_insert_with(Default::default)
+                                .insert(t.tex_addr)
+                            {
+                                let (ta, tw, th) = base_level;
+                                let mut out = format!("P6\n{tw} {th}\n255\n").into_bytes();
+                                for i in 0..(tw * th) {
+                                    let p = m.rd16(ta + i * 2).unwrap_or(0);
+                                    let (r, g, b, _a) = decode_texel(p, t.tex_fmt);
+                                    out.push(r);
+                                    out.push(g);
+                                    out.push(b);
+                                }
+                                let path = format!("/tmp/probe_tex_{ta:08x}.ppm");
+                                let _ = std::fs::write(&path, out);
+                                log::warn!("probe tex dump: addr={ta:#x} {tw}x{th} -> {path}");
                             }
-                            let path = format!("/tmp/probe_tex_{ta:08x}.ppm");
-                            let _ = std::fs::write(&path, out);
-                            log::warn!("probe tex dump: addr={ta:#x} {tw}x{th} -> {path}");
                         }
                     }
                 }
