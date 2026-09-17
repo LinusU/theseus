@@ -4895,6 +4895,10 @@ struct TriSetup {
     c: RhwVertex,
     min_y: i32,
     max_y: i32,
+    /// Bit `s` set iff residue class `s` owns a scanline in
+    /// [min_y, max_y) — precomputed so a claimed class skips a tri with
+    /// one bit test instead of the modular first-row solve.
+    class_mask: u32,
     min_x: i32,
     max_x: i32,
     area: f32,
@@ -4938,6 +4942,17 @@ fn tri_setup(a: RhwVertex, b: RhwVertex, c: RhwVertex, t: &RastTargets) -> Optio
     let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
     let min_y = min_y.min(t.rt_height as i32).max(0);
     let max_y = max_y.min(t.rt_height as i32);
+    // Class s's first in-range row is min_y + ((s - min_y) mod PLAN_MOD);
+    // it exists iff that offset is below the tri height — i.e. class s is
+    // among the h consecutive classes starting at min_y mod PLAN_MOD.
+    let tri_h = max_y - min_y;
+    let class_mask = if tri_h >= PLAN_MOD as i32 {
+        u32::MAX
+    } else if tri_h <= 0 {
+        0
+    } else {
+        ((1u32 << tri_h) - 1).rotate_left((min_y & (PLAN_MOD as i32 - 1)) as u32)
+    };
 
     // Triangle area in screen space; in the y-down convention a positive
     // signed area is the clockwise (front) face.
@@ -5084,6 +5099,7 @@ fn tri_setup(a: RhwVertex, b: RhwVertex, c: RhwVertex, t: &RastTargets) -> Optio
         c,
         min_y,
         max_y,
+        class_mask,
         min_x,
         max_x,
         area,
@@ -6440,11 +6456,15 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         // the precomputed integer range keeps that path a couple of ops.
         let (min_y, max_y) = (tri.min_y, tri.max_y);
         // First row >= min_y in this residue class: `(slot-min_y) mod
-        // PLAN_MOD` is a mask because PLAN_MOD is a power of two. When
-        // the class has no scanline in range, nothing below runs.
+        // PLAN_MOD` is a mask because PLAN_MOD is a power of two. The
+        // per-tri class_mask answers the same "does this class own a
+        // row" question with one bit test.
         let first = if slot < 0 {
             min_y
         } else {
+            if tri.class_mask & (1 << slot) == 0 {
+                continue;
+            }
             min_y + ((slot - min_y) & (PLAN_MOD as i32 - 1))
         };
         if first >= max_y {
