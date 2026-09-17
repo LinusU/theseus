@@ -452,27 +452,51 @@ impl Surface {
                 let pf = &self.pixel_format;
                 let masked = pf.dwFlags & 0x40 != 0;
                 out.clear();
-                out.reserve_exact(pixels.len() * 2);
-                for pixel in pixels.chunks_exact(2) {
-                    let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
+                out.resize(pixels.len() * 2, 0);
+                let conv = |src: &[u8], dst: &mut [u8]| {
                     if masked {
-                        out.extend_from_slice(&[
-                            mask_to_u8(v, pf.dwRBitMask, 0),
-                            mask_to_u8(v, pf.dwGBitMask, 0),
-                            mask_to_u8(v, pf.dwBBitMask, 0),
-                            mask_to_u8(v, pf.dwRGBAlphaBitMask, 255),
-                        ]);
+                        for (pixel, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                            let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
+                            o[0] = mask_to_u8(v, pf.dwRBitMask, 0);
+                            o[1] = mask_to_u8(v, pf.dwGBitMask, 0);
+                            o[2] = mask_to_u8(v, pf.dwBBitMask, 0);
+                            o[3] = mask_to_u8(v, pf.dwRGBAlphaBitMask, 255);
+                        }
                     } else {
-                        let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
-                        // Replicate the high bits into the low ones so
-                        // full-scale values stay full-scale.
-                        out.extend_from_slice(&[
-                            (r << 3 | r >> 2) as u8,
-                            (g << 2 | g >> 4) as u8,
-                            (b << 3 | b >> 2) as u8,
-                            0,
-                        ]);
+                        for (pixel, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                            let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
+                            let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
+                            // Replicate the high bits into the low ones so
+                            // full-scale values stay full-scale.
+                            o[0] = (r << 3 | r >> 2) as u8;
+                            o[1] = (g << 2 | g >> 4) as u8;
+                            o[2] = (b << 3 | b >> 2) as u8;
+                            o[3] = 0;
+                        }
                     }
+                };
+                // Big surfaces (the 640x480 back buffer every flip) are a
+                // uniform pixel map — split rows across the band-worker
+                // count. Small texture uploads stay serial.
+                let k = if pixels.len() >= 128 * 1024 {
+                    crate::ddraw::d3d7::ENV_KNOBS.par_threads.max(1)
+                } else {
+                    1
+                };
+                let h = self.height as usize;
+                let (srow, drow) = (self.width as usize * 2, self.width as usize * 4);
+                if k <= 1 || h < k {
+                    conv(pixels, &mut out[..]);
+                } else {
+                    let rows_per = h.div_ceil(k);
+                    std::thread::scope(|s| {
+                        for (sc, dc) in pixels
+                            .chunks(srow * rows_per)
+                            .zip(out[..].chunks_mut(drow * rows_per))
+                        {
+                            s.spawn(|| conv(sc, dc));
+                        }
+                    });
                 }
                 &out[..]
             }

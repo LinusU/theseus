@@ -25,7 +25,7 @@ use crate::{
 
 /// Debug env knobs read once. `env::var` allocates and scans environ, so
 /// the per-draw and per-segment sites below cannot afford to call it.
-struct EnvKnobs {
+pub(crate) struct EnvKnobs {
     no_clear_skip: bool,
     tex_dump: Option<String>,
     no_yflip: bool,
@@ -34,10 +34,10 @@ struct EnvKnobs {
     line_debug: bool,
     /// Scanline-band workers for the deferred raster queue; <= 1 renders
     /// every draw inline exactly as before.
-    par_threads: usize,
+    pub(crate) par_threads: usize,
 }
 
-static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
+pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     no_clear_skip: std::env::var("THESEUS_NO_CLEAR_SKIP").is_ok(),
     tex_dump: std::env::var("THESEUS_TEX_DUMP").ok(),
     no_yflip: std::env::var("THESEUS_NO_YFLIP").is_ok(),

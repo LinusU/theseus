@@ -182,7 +182,6 @@ Suspects worth a look when the backlog is otherwise blocked:
   `win32/winapi/src/ddraw/ddraw7.rs`. Check: `check.sh: OK (fmt 2 files,
   clippy+test winapi, build mm2, whitespace)`. Next: recheck windowed
   pacing on a display; remaining single-thread levers are thin.
-
 - 2026-09-17 scanline-incremental attribute stepping: What: the triangle
   pixel loop now steps w_sum, the persp U/V numerators, affine u/v, and
   the four diffuse channels by per-triangle x-gradients instead of
@@ -663,3 +662,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   build mm2, whitespace)`. Next: host costs are now a minority —
   DrawPrimitive ~19%, Flip ~11%, Clear ~6%; guest `call32_x86` is the
   ceiling. Windowed real-time check still needs a display machine.
+- 2026-09-10 deferred-raster followups: strided stripes + parallel
+  back-buffer upload: What: the band workers now own row stripes
+  (worker b owns y%k==b) instead of contiguous bands — equal-height
+  bands left sky-heavy vs street-level rows imbalanced. `to_rgba`'s
+  565->RGBA decode (640x480 back buffer, every flip, previously
+  serial per-pixel extend_from_slice) writes through
+  chunks_exact_mut and row-chunks surfaces >=128KB across the
+  band-worker count. Async experiments that measured worse and were
+  reverted: a barrier-parked worker pool (benchmark later found
+  contaminated by a leftover mm2 process) and an async batch model
+  where Clear became queued fill ops (14.6-16.1/s vs ~18 — the
+  post-Clear overlap window is too short). Repro: same London roam;
+  headless ~24.9k -> ~33.7k total flips in 60s (+35%), in-race tail
+  ~18/s, frame dumps clean. Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `win32/winapi/src/ddraw/ddraw7.rs`,
+  `win32/winapi/src/ddraw/ddraw.rs`. Check: `check.sh: OK (fmt 2
+  files, clippy+test winapi, build mm2, whitespace)`. Next: windowed
+  pacing recheck on a display; physical input still needs
+  out/mm2/probe-input.sh with a human.
