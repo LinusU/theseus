@@ -21,6 +21,9 @@ fn check_ptr<T>(t: *mut T) -> *mut T {
     t
 }
 
+/// A gamepad SDL has opened, and its instance id.
+type OpenGamepad = (sdl::joystick::SDL_JoystickID, *mut sdl::gamepad::SDL_Gamepad);
+
 pub struct MainThread {
     headless: bool,
     /// Mouse buttons currently held. Button events carry no mask of their own,
@@ -35,6 +38,9 @@ pub struct MainThread {
     window_size: Option<(u32, u32)>,
     /// THESEUS_FULLSCREEN=1: windows cover the screen.
     fullscreen: bool,
+    /// Gamepads opened so far, by instance id. None until a program first
+    /// asks about gamepads.
+    gamepads: std::cell::RefCell<Option<Vec<OpenGamepad>>>,
 }
 
 /// The size of the (single) window's contents as the program sees them. The
@@ -338,6 +344,7 @@ impl MainThread {
             window_scale,
             window_size,
             fullscreen,
+            gamepads: Default::default(),
         }
     }
 
@@ -365,6 +372,111 @@ impl MainThread {
             if let Some(msg) = self.msg_from_event(&event) {
                 return msg;
             }
+        }
+    }
+}
+
+/// SDL gamepad button -> host button.
+const GAMEPAD_BUTTONS: &[(sdl::gamepad::SDL_GamepadButton, host::GamepadButton)] = {
+    use host::GamepadButton as B;
+    use sdl::gamepad::SDL_GamepadButton as SB;
+    &[
+        (SB::SOUTH, B::South),
+        (SB::EAST, B::East),
+        (SB::WEST, B::West),
+        (SB::NORTH, B::North),
+        (SB::BACK, B::Back),
+        (SB::GUIDE, B::Guide),
+        (SB::START, B::Start),
+        (SB::LEFT_STICK, B::LeftStick),
+        (SB::RIGHT_STICK, B::RightStick),
+        (SB::LEFT_SHOULDER, B::LeftShoulder),
+        (SB::RIGHT_SHOULDER, B::RightShoulder),
+        (SB::DPAD_UP, B::DpadUp),
+        (SB::DPAD_DOWN, B::DpadDown),
+        (SB::DPAD_LEFT, B::DpadLeft),
+        (SB::DPAD_RIGHT, B::DpadRight),
+    ]
+};
+
+impl MainThread {
+    /// The index-th connected gamepad, opened on first use. Gamepads keep
+    /// their index while earlier ones stay connected.
+    fn open_gamepad(&self, index: usize) -> Option<*mut sdl::gamepad::SDL_Gamepad> {
+        use sdl::gamepad::*;
+        let mut gamepads = self.gamepads.borrow_mut();
+        let gamepads = gamepads.get_or_insert_with(|| {
+            // Initialized here rather than up front, like audio: most programs
+            // never ask about gamepads.
+            if !unsafe { sdl::init::SDL_InitSubSystem(sdl::init::SDL_INIT_GAMEPAD) } {
+                let err = unsafe { std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()) };
+                log::warn!("no gamepads: {}", err.to_string_lossy());
+            }
+            Vec::new()
+        });
+        let ids = unsafe {
+            let mut count = 0;
+            let ids = SDL_GetGamepads(&mut count);
+            if ids.is_null() {
+                return None;
+            }
+            let list = std::slice::from_raw_parts(ids, count as usize).to_vec();
+            sdl::stdinc::SDL_free(ids.cast());
+            list
+        };
+        gamepads.retain(|&(id, gamepad)| {
+            let connected = ids.contains(&id);
+            if !connected {
+                unsafe { SDL_CloseGamepad(gamepad) };
+            }
+            connected
+        });
+        let id = *ids.get(index)?;
+        if let Some(&(_, gamepad)) = gamepads.iter().find(|(i, _)| *i == id) {
+            return Some(gamepad);
+        }
+        let gamepad = unsafe { SDL_OpenGamepad(id) };
+        if gamepad.is_null() {
+            let err = unsafe { std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()) };
+            log::warn!("opening gamepad: {}", err.to_string_lossy());
+            return None;
+        }
+        gamepads.push((id, gamepad));
+        Some(gamepad)
+    }
+
+    pub fn gamepad_name(&self, index: usize) -> Option<String> {
+        let gamepad = self.open_gamepad(index)?;
+        let name = unsafe { sdl::gamepad::SDL_GetGamepadName(gamepad) };
+        if name.is_null() {
+            return Some(String::new());
+        }
+        Some(
+            unsafe { std::ffi::CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    /// The gamepad's state as of the last time events were pumped.
+    pub fn gamepad(&self, index: usize) -> Option<host::GamepadState> {
+        use sdl::gamepad::{SDL_GamepadAxis as Axis, SDL_GetGamepadAxis, SDL_GetGamepadButton};
+        let gamepad = self.open_gamepad(index)?;
+        unsafe {
+            let axis = |axis| SDL_GetGamepadAxis(gamepad, axis);
+            let mut buttons = host::GamepadButton::empty();
+            for &(button, flag) in GAMEPAD_BUTTONS {
+                if SDL_GetGamepadButton(gamepad, button) {
+                    buttons |= flag;
+                }
+            }
+            Some(host::GamepadState {
+                left_stick: (axis(Axis::LEFTX), axis(Axis::LEFTY)),
+                right_stick: (axis(Axis::RIGHTX), axis(Axis::RIGHTY)),
+                left_trigger: axis(Axis::LEFT_TRIGGER),
+                right_trigger: axis(Axis::RIGHT_TRIGGER),
+                buttons,
+            })
         }
     }
 }
@@ -685,6 +797,13 @@ impl Host {
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
         self.main_thread.get().create_window(title, width, height)
+    }
+
+    pub fn gamepad_name(&self, index: usize) -> Option<String> {
+        self.main_thread.get().gamepad_name(index)
+    }
+    pub fn gamepad(&self, index: usize) -> Option<host::GamepadState> {
+        self.main_thread.get().gamepad(index)
     }
 
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {

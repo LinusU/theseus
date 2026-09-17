@@ -112,6 +112,15 @@ impl Host {
         todo!()
     }
 
+    /// The web build has no gamepad support yet.
+    pub fn gamepad_name(&self, _index: usize) -> Option<String> {
+        None
+    }
+
+    pub fn gamepad(&self, _index: usize) -> Option<host::GamepadState> {
+        None
+    }
+
     pub fn time(&self) -> u32 {
         js_sys::global()
             .unchecked_into::<web_sys::WorkerGlobalScope>()

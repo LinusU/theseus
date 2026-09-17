@@ -60,6 +60,41 @@ pub struct KeyMessage {
     pub repeat: bool,
 }
 
+bitflags::bitflags! {
+    /// Gamepad buttons, named by position like SDL does: `South` is the
+    /// bottom face button (A on an Xbox controller).
+    #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
+    pub struct GamepadButton: u32 {
+        const South = 1 << 0;
+        const East = 1 << 1;
+        const West = 1 << 2;
+        const North = 1 << 3;
+        const Back = 1 << 4;
+        const Guide = 1 << 5;
+        const Start = 1 << 6;
+        const LeftStick = 1 << 7;
+        const RightStick = 1 << 8;
+        const LeftShoulder = 1 << 9;
+        const RightShoulder = 1 << 10;
+        const DpadUp = 1 << 11;
+        const DpadDown = 1 << 12;
+        const DpadLeft = 1 << 13;
+        const DpadRight = 1 << 14;
+    }
+}
+
+/// A snapshot of a connected gamepad, laid out like an Xbox controller.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GamepadState {
+    /// Stick positions, -32768..=32767 with right and down positive.
+    pub left_stick: (i16, i16),
+    pub right_stick: (i16, i16),
+    /// Trigger positions, 0 (released) ..= 32767.
+    pub left_trigger: i16,
+    pub right_trigger: i16,
+    pub buttons: GamepadButton,
+}
+
 pub enum Message {
     #[cfg(not(target_family = "wasm"))] // no "quit" menu on web
     Quit,
