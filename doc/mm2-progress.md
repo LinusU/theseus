@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 work-stealing row slots replace the owner map: What: the
+  adaptive owner-map/rebalance is gone; a unit of work is now a
+  row-residue class mod PLAN_MOD (32), claimed off a shared atomic
+  cursor by any free worker — fully work-conserving, so a band parked
+  on an efficiency core just takes fewer classes and the join wait
+  drops to under a slot's render time. Per-tri per-claim cost is only
+  area/cull/bbox + a mask first-row check (gradient setup sits behind
+  it); also dropped a 120B vertex copy per tri per claim. Serial path
+  passes slot -1 = all rows. Repro: London roam -> in-race ~42/s (was
+  ~37/s); frame dump clean. Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: flush is ~12ms work-bound; remaining levers are
+  SIMD span shading or guest-side emulation (~half the frame).
 - 2026-09-17 single-slice vertex fetch: What: `read_vertex`,
   `read_clip_vertex`, and `light_vertex` each did 6-14 `Memory::read`
   calls per vertex (check_access + bounds + parse per field). A new
