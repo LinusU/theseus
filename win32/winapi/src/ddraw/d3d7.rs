@@ -3000,18 +3000,25 @@ fn fill_pattern(buf: &mut [u8], pixel: &[u8]) {
 }
 
 /// Read a depth element of `bpp` bytes (1..=4) as a little-endian u32.
-fn depth_read(mem: &Memory, addr: u32, bpp: u32) -> u32 {
+/// Out-of-range reads return zero, matching the rasterizer's clamped spans.
+fn depth_read(bytes: &[u8], addr: u32, bpp: u32) -> u32 {
+    let Some(px) = bytes.get(addr as usize..addr as usize + bpp as usize) else {
+        return 0;
+    };
     let mut v = 0u32;
-    for i in 0..bpp {
-        v |= (mem.read::<u8>(addr + i) as u32) << (i * 8);
+    for (i, &b) in px.iter().enumerate() {
+        v |= (b as u32) << (i * 8);
     }
     v
 }
 
 /// Write the low `bpp` bytes (1..=4) of a depth element little-endian.
-fn depth_write(mem: &mut Memory, addr: u32, bpp: u32, v: u32) {
-    for i in 0..bpp {
-        mem.write::<u8>(addr + i, (v >> (i * 8)) as u8);
+fn depth_write(bytes: &mut [u8], addr: u32, bpp: u32, v: u32) {
+    let Some(px) = bytes.get_mut(addr as usize..addr as usize + bpp as usize) else {
+        return;
+    };
+    for (i, b) in px.iter_mut().enumerate() {
+        *b = (v >> (i * 8)) as u8;
     }
 }
 
@@ -3159,7 +3166,7 @@ fn addr_index(t: i32, n: u32, mode: u32) -> u32 {
 
 /// Sample one texel (nearest), returning the decoded (r, g, b, a) channels.
 fn sample_texel(
-    mem: &Memory,
+    bytes: &[u8],
     addr: u32,
     width: u32,
     height: u32,
@@ -3177,7 +3184,11 @@ fn sample_texel(
     // the address mode.
     let x = addr_index((u * width as f32).floor() as i32, width, au);
     let y = addr_index((v * height as f32).floor() as i32, height, av);
-    let p = mem.read::<u16>(addr + (y * width + x) * 2);
+    let at = (addr + (y * width + x) * 2) as usize;
+    let p = bytes
+        .get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .unwrap_or(0);
     Some(decode_texel(p, fmt))
 }
 
@@ -3185,7 +3196,7 @@ fn sample_texel(
 /// Texel centers sit at half-integer coordinates, so the footprint is
 /// offset by 0.5; each tap is remapped by the address mode.
 fn sample_texel_linear(
-    mem: &Memory,
+    bytes: &[u8],
     addr: u32,
     width: u32,
     height: u32,
@@ -3207,7 +3218,11 @@ fn sample_texel_linear(
     let tap = |x: i32, y: i32| {
         let x = addr_index(x, width, au);
         let y = addr_index(y, height, av);
-        let p = mem.read::<u16>(addr + (y * width + x) * 2);
+        let at = (addr + (y * width + x) * 2) as usize;
+        let p = bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .unwrap_or(0);
         decode_texel(p, fmt)
     };
     let c00 = tap(x0, y0);
@@ -4127,6 +4142,10 @@ fn rasterize(
 
     let tri_count = tri_verts.len();
     let seg_count = seg_verts.len();
+    // The pixel loops below do every surface access through this one borrow
+    // of the guest bytes — the typed Memory read/write helpers would repeat
+    // their bounds and bookkeeping checks for every pixel.
+    let bytes = &mut *ctx.memory.bytes;
     for [mut a, mut b, mut c] in tri_verts {
         if let Some(m) = &t.tex_matrix {
             transform_texcoords(&mut a, m);
@@ -4329,28 +4348,10 @@ fn rasterize(
                     };
                     if linear {
                         sample_texel_linear(
-                            &ctx.memory,
-                            taddr,
-                            tw,
-                            th,
-                            u,
-                            v,
-                            t.tex_fmt,
-                            t.addr_u,
-                            t.addr_v,
+                            bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v,
                         )
                     } else {
-                        sample_texel(
-                            &ctx.memory,
-                            taddr,
-                            tw,
-                            th,
-                            u,
-                            v,
-                            t.tex_fmt,
-                            t.addr_u,
-                            t.addr_v,
-                        )
+                        sample_texel(bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                     }
                     .unwrap_or((0xff, 0, 0, 0xff))
                 } else {
@@ -4415,7 +4416,7 @@ fn rasterize(
                 if zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height {
                     let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
                     let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
-                    let cur = depth_read(&ctx.memory, zaddr, t.zbuf_bpp);
+                    let cur = depth_read(bytes, zaddr, t.zbuf_bpp);
                     if !z_passes(t.zfunc, z, cur & zbuf_mask) {
                         if !probe_hit
                             && !probe_miss
@@ -4440,18 +4441,18 @@ fn rasterize(
                         continue;
                     }
                     if t.zwrite != 0 {
-                        depth_write(&mut ctx.memory, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
+                        depth_write(bytes, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
                     }
                 }
 
                 let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
                 let color = if t.alpha_blend != 0 {
-                    let dst = ctx.memory.read::<u16>(pixel_addr);
+                    let dst = depth_read(bytes, pixel_addr, 2) as u16;
                     blend_565(dst, color, sa, t.src_blend, t.dst_blend)
                 } else {
                     color
                 };
-                ctx.memory.write::<u16>(pixel_addr, color);
+                depth_write(bytes, pixel_addr, 2, color as u32);
                 pixels_written += 1;
                 last_color = color;
                 if !probe_hit
@@ -4510,9 +4511,7 @@ fn rasterize(
                             let (ta, tw, th) = base_level;
                             let mut out = format!("P6\n{tw} {th}\n255\n").into_bytes();
                             for i in 0..(tw * th) {
-                                let p = ctx
-                                    .memory
-                                    .bytes
+                                let p = bytes
                                     .get((ta + i * 2) as usize..(ta + (i + 1) * 2) as usize)
                                     .and_then(|b| <[u8; 2]>::try_from(b).ok())
                                     .map(u16::from_le_bytes)
@@ -4628,29 +4627,9 @@ fn rasterize(
                 // magnification filter picks nearest vs linear.
                 let (taddr, tw, th) = (t.tex_addr, t.tex_width, t.tex_height);
                 if t.mag_filter == 2 {
-                    sample_texel_linear(
-                        &ctx.memory,
-                        taddr,
-                        tw,
-                        th,
-                        u,
-                        v,
-                        t.tex_fmt,
-                        t.addr_u,
-                        t.addr_v,
-                    )
+                    sample_texel_linear(bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                 } else {
-                    sample_texel(
-                        &ctx.memory,
-                        taddr,
-                        tw,
-                        th,
-                        u,
-                        v,
-                        t.tex_fmt,
-                        t.addr_u,
-                        t.addr_v,
-                    )
+                    sample_texel(bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                 }
                 .unwrap_or((0xff, 0, 0, 0xff))
             } else {
@@ -4687,23 +4666,23 @@ fn rasterize(
             if zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height {
                 let z = depth_to_field(one * a.z + ti * b.z, zbuf_mask);
                 let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
-                let cur = depth_read(&ctx.memory, zaddr, t.zbuf_bpp);
+                let cur = depth_read(bytes, zaddr, t.zbuf_bpp);
                 if !z_passes(t.zfunc, z, cur & zbuf_mask) {
                     continue;
                 }
                 if t.zwrite != 0 {
-                    depth_write(&mut ctx.memory, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
+                    depth_write(bytes, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
                 }
             }
 
             let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
             let color = if t.alpha_blend != 0 {
-                let dst = ctx.memory.read::<u16>(pixel_addr);
+                let dst = depth_read(bytes, pixel_addr, 2) as u16;
                 blend_565(dst, color, sa, t.src_blend, t.dst_blend)
             } else {
                 color
             };
-            ctx.memory.write::<u16>(pixel_addr, color);
+            depth_write(bytes, pixel_addr, 2, color as u32);
             pixels_written += 1;
             last_color = color;
         }
@@ -4789,14 +4768,14 @@ mod tests {
 
     #[test]
     fn depth_elements_read_and_write_their_own_width() {
-        let mut memory = Memory::leak_new(0x1000);
-        depth_write(&mut memory, 0x100, 2, 0xABCD);
-        assert_eq!(depth_read(&memory, 0x100, 2), 0xABCD);
+        let memory = Memory::leak_new(0x1000);
+        depth_write(&mut memory.bytes[..], 0x100, 2, 0xABCD);
+        assert_eq!(depth_read(&memory.bytes[..], 0x100, 2), 0xABCD);
         assert_eq!(memory.read::<u8>(0x102), 0); // byte past the element untouched
-        depth_write(&mut memory, 0x104, 4, 0xDEAD_BEEF);
-        assert_eq!(depth_read(&memory, 0x104, 4), 0xDEAD_BEEF);
-        depth_write(&mut memory, 0x108, 3, 0x12_3456);
-        assert_eq!(depth_read(&memory, 0x108, 3), 0x12_3456);
+        depth_write(&mut memory.bytes[..], 0x104, 4, 0xDEAD_BEEF);
+        assert_eq!(depth_read(&memory.bytes[..], 0x104, 4), 0xDEAD_BEEF);
+        depth_write(&mut memory.bytes[..], 0x108, 3, 0x12_3456);
+        assert_eq!(depth_read(&memory.bytes[..], 0x108, 3), 0x12_3456);
         assert_eq!(memory.read::<u8>(0x10B), 0);
     }
 
@@ -4806,8 +4785,9 @@ mod tests {
         let mut memory = Memory::leak_new(0x1000);
         memory.write::<u16>(0x100, pack_565(255, 0, 0));
         memory.write::<u16>(0x102, pack_565(0, 0, 255));
-        let sample =
-            |u: f32| sample_texel(&memory, 0x100, 2, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap();
+        let sample = |u: f32| {
+            sample_texel(&memory.bytes[..], 0x100, 2, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap()
+        };
         assert_eq!(sample(0.25).0, 255);
         assert_eq!(sample(0.5).2, 255);
         assert_eq!(sample(0.75).2, 255);
@@ -4818,7 +4798,7 @@ mod tests {
         }
         let sample4 = |u: f32| {
             let (r, g, b, _a) =
-                sample_texel(&memory, 0x100, 4, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap();
+                sample_texel(&memory.bytes[..], 0x100, 4, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap();
             pack_565(r, g, b)
         };
         assert_eq!(sample4(0.9), pack_565(180, 0, 0));

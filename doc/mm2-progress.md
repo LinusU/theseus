@@ -492,3 +492,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 3 files,
   clippy+test host winapi, build mm2, whitespace)`. Next: rasterize's
   per-pixel `memory.read/write` bounds checks — hoist row slices.
+- 2026-09-17 rasterizer pixel loops use one slice borrow: What: the
+  triangle and segment spans called the typed `Memory::read`/`write`
+  helpers ~5x per pixel (bounds + null-page + watch checks each).
+  `depth_read`/`depth_write`/`sample_texel`/`sample_texel_linear` now
+  take `&[u8]`/`&mut [u8]`, and `rasterize` holds
+  `&mut *ctx.memory.bytes` across both loops. Out-of-range accesses
+  return 0/skip instead of logging (unreachable for locked surfaces).
+  Repro: headless blitz -> in-race ~160/s -> ~170-200/s (scene
+  dependent); menu steady ~620-700/s. Menu frame dump renders fully.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt
+  1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  interpolate barycentric weights incrementally per pixel (drop the
+  per-pixel divides), or windowed pacing recheck.
