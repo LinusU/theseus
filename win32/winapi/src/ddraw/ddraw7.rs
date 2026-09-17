@@ -1372,9 +1372,10 @@ pub mod IDirectDrawSurface7 {
         } else {
             // GDI draws 32-bit, so a DC over a narrower surface gets a scratch
             // RGBA buffer that ReleaseDC converts back.
+            let mut conv = Vec::new();
             let rgba = surface
-                .to_rgba(&ctx.memory, &surface.palette)
-                .map(|px| px.into_owned());
+                .to_rgba(&ctx.memory, &surface.palette, &mut conv)
+                .map(|px| px.to_vec());
             // Surface dimensions are bounded at creation, so only heap
             // exhaustion can fail this allocation.
             let Some(scratch) = kernel32::lock()

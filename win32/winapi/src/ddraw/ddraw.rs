@@ -262,6 +262,7 @@ impl DirectDraw {
             uniqueness: 1,
             priority: 0,
             max_lod: 0,
+            rgba_scratch: Vec::new(),
         }));
         // TODO: move surf to ddraw
         state().surf.borrow_mut().insert(addr, surf.clone());
@@ -357,6 +358,10 @@ pub struct Surface {
     /// device has no eviction policy or mip chain to act on them.
     pub priority: u32,
     pub max_lod: u32,
+
+    /// Reusable RGBA conversion buffer for `to_rgba` — a fresh multi-MB
+    /// allocation every frame would pay mmap/page-fault costs per call.
+    pub rgba_scratch: Vec<u8>,
 }
 
 impl Surface {
@@ -407,11 +412,15 @@ impl Surface {
     /// `palette` for palettized formats. Borrows the pixels directly when they
     /// are already RGBA. Returns None when there is nothing to show, e.g. an
     /// 8-bit surface with no palette attached yet.
+    /// Convert this surface's pixels to RGBA. Narrow formats fill `out`
+    /// (callers pass the surface's `rgba_scratch` so per-frame conversions
+    /// reuse one allocation); 32bpp surfaces borrow guest memory directly.
     pub(crate) fn to_rgba<'a>(
         &self,
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
-    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        out: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
         let addr = self.pixels?;
         let size = self.width * self.height * self.bytes_per_pixel;
         let Some(pixels) = mem
@@ -431,9 +440,10 @@ impl Surface {
             1 => {
                 let palette = palette.as_ref()?;
                 let entries = &palette.borrow().entries;
-                let mut buf = Vec::with_capacity(pixels.len() * 4);
-                expand_palettized(pixels, entries, &mut buf);
-                buf.into()
+                out.clear();
+                out.reserve_exact(pixels.len() * 4);
+                expand_palettized(pixels, entries, out);
+                &out[..]
             }
             2 => {
                 // Decode through the surface's declared channel masks so
@@ -441,11 +451,12 @@ impl Surface {
                 // trip; a plain 565 surface lands on the same values.
                 let pf = &self.pixel_format;
                 let masked = pf.dwFlags & 0x40 != 0;
-                let mut buf = Vec::with_capacity(pixels.len() * 2);
+                out.clear();
+                out.reserve_exact(pixels.len() * 2);
                 for pixel in pixels.chunks_exact(2) {
                     let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
                     if masked {
-                        buf.extend_from_slice(&[
+                        out.extend_from_slice(&[
                             mask_to_u8(v, pf.dwRBitMask, 0),
                             mask_to_u8(v, pf.dwGBitMask, 0),
                             mask_to_u8(v, pf.dwBBitMask, 0),
@@ -455,7 +466,7 @@ impl Surface {
                         let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
                         // Replicate the high bits into the low ones so
                         // full-scale values stay full-scale.
-                        buf.extend_from_slice(&[
+                        out.extend_from_slice(&[
                             (r << 3 | r >> 2) as u8,
                             (g << 2 | g >> 4) as u8,
                             (b << 3 | b >> 2) as u8,
@@ -463,9 +474,9 @@ impl Surface {
                         ]);
                     }
                 }
-                buf.into()
+                &out[..]
             }
-            4 => pixels.into(),
+            4 => pixels,
             bpp => {
                 log::warn!("unsupported surface format: {bpp} bytes per pixel");
                 return None;
@@ -505,22 +516,24 @@ impl Surface {
     // App can write pixels to back buffer but attach palette to front buffer,
     // so take palette as an argument.
     fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
-        let Some(pixels) = self.to_rgba(mem, palette) else {
-            return;
-        };
+        let mut scratch = std::mem::take(&mut self.rgba_scratch);
+        let pixels = self.to_rgba(mem, palette, &mut scratch);
         let width = self.width;
-        match &mut self.target {
-            // A window-target surface has no texture of its own; present()
-            // borrows the back buffer's. AddAttachedSurface can make such a
-            // surface another surface's flip link, so this is a soft no-op
-            // rather than a panic — flip() reports ERR_INVALIDSURFACETYPE.
-            Target::Window(_) => {
-                log::debug!("update_texture on a window-target surface; nothing to upload")
-            }
-            Target::Texture(texture) => {
-                texture.set_pixels(&pixels, width * 4);
+        if let Some(pixels) = pixels {
+            match &mut self.target {
+                // A window-target surface has no texture of its own; present()
+                // borrows the back buffer's. AddAttachedSurface can make such a
+                // surface another surface's flip link, so this is a soft no-op
+                // rather than a panic — flip() reports ERR_INVALIDSURFACETYPE.
+                Target::Window(_) => {
+                    log::debug!("update_texture on a window-target surface; nothing to upload")
+                }
+                Target::Texture(texture) => {
+                    texture.set_pixels(pixels, width * 4);
+                }
             }
         }
+        self.rgba_scratch = scratch;
     }
 
     /// Present this surface's own pixel buffer to the window it targets, used
@@ -534,15 +547,20 @@ impl Surface {
         let Some(back) = self.attached.clone() else {
             return;
         };
-        let Some(pixels) = self.to_rgba(mem, &self.palette) else {
+        let mut scratch = std::mem::take(&mut self.rgba_scratch);
+        let pixels = self.to_rgba(mem, &self.palette, &mut scratch);
+        let Some(pixels) = pixels else {
+            self.rgba_scratch = scratch;
             return;
         };
         let mut back = back.borrow_mut();
         let Target::Texture(texture) = &mut back.target else {
+            self.rgba_scratch = scratch;
             return;
         };
-        texture.set_pixels(&pixels, self.width * 4);
+        texture.set_pixels(pixels, self.width * 4);
         window.borrow_mut().host.render(texture);
+        self.rgba_scratch = scratch;
     }
 
     pub fn flip(&mut self, mem: &mut Memory) -> DD {
@@ -2469,6 +2487,7 @@ mod tests {
             uniqueness: 1,
             priority: 0,
             max_lod: 0,
+            rgba_scratch: Vec::new(),
         }
     }
 
@@ -2496,7 +2515,11 @@ mod tests {
         ] {
             let mut surf = surf16(pixfmt, window.clone());
             ctx.memory.write::<u16>(0x2000, value);
-            let rgba = surf.to_rgba(&ctx.memory, &None).unwrap().into_owned();
+            let mut scratch = Vec::new();
+            let rgba = surf
+                .to_rgba(&ctx.memory, &None, &mut scratch)
+                .unwrap()
+                .to_vec();
             surf.write_rgba(&mut ctx.memory, &rgba, 0x3000);
             assert_eq!(ctx.memory.read::<u16>(0x3000), value);
         }

@@ -528,3 +528,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   1 files, clippy+test winapi, build mm2, whitespace)`. Next: the
   remaining host cost is Flip's per-frame convert+upload (~11%) —
   could try a 565->RGBA LUT; guest execution is now the majority.
+- 2026-09-17 reuse the per-surface RGBA conversion buffer: What:
+  `to_rgba` allocated ~1.2MB per call, so every flip paid a fresh
+  mmap/page-fault cycle filling the converted frame. The buffer now
+  lives on `Surface` as `rgba_scratch` and is passed through
+  `to_rgba`'s new `out` parameter (`Option<&[u8]>` return replaces the
+  Cow; 32bpp still borrows guest memory). Repro: headless blitz ->
+  in-race median ~198/s, max ~244/s (n=40 probes, deduped). Menu frame
+  renders fully. Change: `win32/winapi/src/ddraw/ddraw.rs`,
+  `win32/winapi/src/ddraw/ddraw7.rs`, `win32/winapi/src/ddraw/d3d7.rs`
+  (test ctor). Check: `check.sh: OK (fmt 3 files, clippy+test winapi,
+  build mm2, whitespace)`. Next: host costs are now a minority —
+  DrawPrimitive ~19%, Flip ~11%, Clear ~6%; guest `call32_x86` is the
+  ceiling. Windowed real-time check still needs a display machine.

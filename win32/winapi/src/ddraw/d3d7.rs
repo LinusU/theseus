@@ -5041,6 +5041,7 @@ mod tests {
                     uniqueness: 1,
                     priority: 0,
                     max_lod: 0,
+                    rgba_scratch: Vec::new(),
                 })),
             );
         }
