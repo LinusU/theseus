@@ -1782,3 +1782,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: rasterizer throughput work (the only lever for
   real-time play) or fresh blocker hunts.
+- 2026-09-17 per-draw `env::var` reads moved to a cached EnvKnobs: What:
+  a `sample` profile of an in-race run put 84% of samples in
+  `rasterize` (honest per-pixel work) but `std::env::__var` appeared in
+  the hot path — the THESEUS_* debug knobs were re-read per draw call
+  (TEX_DUMP, NO_YFLIP, NO_ZTEST, PROBE — the last re-parsing its
+  `x,y,w,h` string every draw — plus LINE_DEBUG per segment and
+  NO_CLEAR_SKIP per Clear). They now live in one `LazyLock<EnvKnobs>`
+  read once at first use; runtime `WATCH_MEM`/`WATCH_MEMVAL` were
+  already one-time reads in `Memory::new`. Repro: `sample` on a headless
+  SF roam -> `env::__var` samples inside rasterize; post-change 264
+  winapi tests pass, fast build green, 25 s smoke clean (profile loaded,
+  GameLoop, no missing.txt). Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 1 files, clippy+test
+  winapi, build mm2, whitespace)`. Next: rasterizer throughput or a
+  fresh blocker hunt.

@@ -22,6 +22,34 @@ use crate::{
     kernel32,
 };
 
+/// Debug env knobs read once. `env::var` allocates and scans environ, so
+/// the per-draw and per-segment sites below cannot afford to call it.
+struct EnvKnobs {
+    no_clear_skip: bool,
+    tex_dump: Option<String>,
+    no_yflip: bool,
+    probe: Option<(i32, i32, i32, i32)>,
+    no_ztest: bool,
+    line_debug: bool,
+}
+
+static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
+    no_clear_skip: std::env::var("THESEUS_NO_CLEAR_SKIP").is_ok(),
+    tex_dump: std::env::var("THESEUS_TEX_DUMP").ok(),
+    no_yflip: std::env::var("THESEUS_NO_YFLIP").is_ok(),
+    probe: std::env::var("THESEUS_PROBE").ok().and_then(|s| {
+        let mut f = s.split(',').map(|p| p.parse::<i32>().ok());
+        Some((
+            f.next()??,
+            f.next()??,
+            f.next().flatten().unwrap_or(0),
+            f.next().flatten().unwrap_or(0),
+        ))
+    }),
+    no_ztest: std::env::var("THESEUS_NO_ZTEST").is_ok(),
+    line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
+});
+
 fn log_vertex_start(ctx: &mut Context, v: u32, vcount: u32, fvf: u32) {
     if !log::log_enabled!(log::Level::Debug) || v == 0 || vcount == 0 || fvf == 0 {
         return;
@@ -1118,9 +1146,7 @@ pub mod IDirect3DDevice7 {
             // consistent reading is that this clear is meant to refresh just
             // the depth buffer for the HUD pass. Skip the color fill once
             // geometry has landed since the last clear.
-            let skip = device.in_scene
-                && device.drew_since_clear
-                && std::env::var("THESEUS_NO_CLEAR_SKIP").is_err();
+            let skip = device.in_scene && device.drew_since_clear && !ENV_KNOBS.no_clear_skip;
             (device.render_target, skip)
         };
         log::debug!(
@@ -3648,7 +3674,7 @@ fn rasterize(
             drop(s_borrow);
             // THESEUS_TEX_DUMP=<dir> writes each bound texture's pixel data
             // once as a PPM, for diagnosing what the rasterizer samples.
-            if let (Some(addr), Ok(dir)) = (pixels_addr, std::env::var("THESEUS_TEX_DUMP"))
+            if let (Some(addr), Some(dir)) = (pixels_addr, ENV_KNOBS.tex_dump.as_deref())
                 && bpp == 2
                 && d3d_state().dumped_textures.borrow_mut().insert(tex)
             {
@@ -3774,7 +3800,7 @@ fn rasterize(
         } else {
             None
         };
-        let flip_y = std::env::var("THESEUS_NO_YFLIP").is_err();
+        let flip_y = !ENV_KNOBS.no_yflip;
         let vp = device
             .viewport
             .map(|v| {
@@ -3893,23 +3919,12 @@ fn rasterize(
     // THESEUS_PROBE=x,y logs every draw that writes that render-target
     // pixel; THESEUS_PROBE=x,y,w,h widens it to a rectangle for artifacts
     // that move between runs.
-    let probe = std::env::var("THESEUS_PROBE").ok().and_then(|s| {
-        let mut f = s.split(',').map(|p| p.parse::<i32>().ok());
-        Some((
-            f.next()??,
-            f.next()??,
-            f.next().flatten().unwrap_or(0),
-            f.next().flatten().unwrap_or(0),
-        ))
-    });
+    let probe = ENV_KNOBS.probe;
     let mut probe_hit = false;
     let mut probe_miss = false;
     // Z-testing is only meaningful when a z-buffer is actually attached and
     // its element width is one the depth path can address.
-    let zbuf_addr = if t.zenable != 0
-        && (1..=4).contains(&t.zbuf_bpp)
-        && std::env::var("THESEUS_NO_ZTEST").is_err()
-    {
+    let zbuf_addr = if t.zenable != 0 && (1..=4).contains(&t.zbuf_bpp) && !ENV_KNOBS.no_ztest {
         t.zbuf_addr
     } else {
         0
@@ -4499,7 +4514,7 @@ fn rasterize(
             transform_texcoords(&mut b, m);
         }
         let clipped = clip_segment_t(a.x, a.y, b.x, b.y, xmax, ymax);
-        if std::env::var("THESEUS_LINE_DEBUG").is_ok() {
+        if ENV_KNOBS.line_debug {
             log::debug!(
                 "line seg: ({},{},z={} w={} d={:#x}) -> ({},{},z={} w={} d={:#x}) clip={:?} zen={} zw={} zf={} zbuf={:#x} atest={} afunc={} aref={} blend={} sb={} db={}",
                 a.x,
