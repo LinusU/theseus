@@ -1691,3 +1691,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   in frame dumps. Change: `doc/mm2-progress.md`. Check: `check.sh: OK
   (fmt 0 files, whitespace)`. Next: every reachable menu path is now
   verified; fresh blocker hunts or external items remain.
+- 2026-09-17 in-game QUIT path exits the process cleanly: What: the
+  main-menu X button (598,20) opens a `QUIT?` confirm dialog
+  (CANCEL ~370,255 / OK ~465,255); OK terminates the guest normally —
+  the process exits code 0 with the game's own shutdown sequence
+  (`gfxPacket::FreeAllVertexBuffers: Freeing 4 vertex buffers`,
+  `Max files open at once: 2`), not a host kill. CANCEL-side clicks on
+  the dialog dismiss nothing stray (X repeats while the dialog is up
+  were inert). Repro: `THESEUS_INJECT_CLICK="598,20@25000;465,255@35000"`
+  headless on /tmp/mm2g -> `EXITED code=0`. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: fresh blocker hunts or external items remain.
