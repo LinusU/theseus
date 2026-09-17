@@ -1744,3 +1744,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   `message: 0x12` in the wm trace, `mm2 exited`. Change:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: fresh blocker hunts or external items remain.
+- 2026-09-17 window minimize/restore verified live: What: AX-driven
+  `AXMinimized` on the game window minimized it to the Dock; restoring
+  re-delivered the activation sequence. wm trace across the cycle:
+  WM_KILLFOCUS on minimize, WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS on
+  restore; the guest kept running throughout, the window came back
+  `frontmost=mm2`, and WM_MOUSEMOVE resumed. Repro: windowed run +
+  `osascript ... set AXMinimized true/false` mid-run -> KILLFOCUS edge,
+  then activation seq on restore, game alive. Change:
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: fresh blocker hunts or external items remain.
