@@ -1134,6 +1134,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 vertex-buffer pool sized for in-flight draws: What:
+  VERT_POOL_CAP 64 -> 256 so the whole per-drain draw batch (~95-117
+  cmds in-race) recycles instead of the excess Vec<TriSetup>/
+  seg_verts dropping and regrowing from zero each frame; a
+  POOL_ELEM_CAP=512 ceiling keeps a pathological draw's buffer out of
+  the pool. Repro: same London roam -> in-race ~88 flips/s (within
+  noise of ~92); realloc leaf samples under the TriSetup extend fell
+  ~54 -> ~19/6s (residual is steady-state capacity growth). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: guest
+  call32_x86 dominates; API side has clip_poly_near (~2%) and the
+  tri_verts materialization copies — fusing clip+setup when no
+  texture matrix is set would skip a pass.
 - 2026-09-18 enqueue-path trims: index slice, dedup max scan, scalar
   mat_mul: What: (a) the index stream did a checked `Memory::read<u16>`
   per index even though `guest_range` already proved it in-bounds — now

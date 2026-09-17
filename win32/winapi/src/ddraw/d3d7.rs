@@ -4845,8 +4845,12 @@ thread_local! {
 }
 
 /// Bound on how many buffers each pool keeps — a flush usually drains a
-/// whole batch, so this only grows to the largest in-flight draw count.
-const VERT_POOL_CAP: usize = 64;
+/// whole batch, so this only needs to cover the largest in-flight draw
+/// count (~120 seen per drain in-race). A buffer holding more than
+/// POOL_ELEM_CAP elements is dropped instead so one pathological draw
+/// can't pin megabytes in the pool.
+const VERT_POOL_CAP: usize = 256;
+const POOL_ELEM_CAP: usize = 512;
 
 /// The command-level row range uses the same clamping the per-triangle
 /// test applies so the residue-class early-out skips exactly the classes
@@ -6359,7 +6363,7 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
 /// kept, contents discarded. Runs on the emulation thread at flush.
 fn recycle_verts(b: &mut DrawCmd) {
     let tri = std::mem::take(&mut b.tris);
-    if tri.capacity() != 0 {
+    if tri.capacity() != 0 && tri.capacity() <= POOL_ELEM_CAP {
         TRI_VERT_POOL.with(|p| {
             let mut p = p.borrow_mut();
             if p.len() < VERT_POOL_CAP {
@@ -6368,7 +6372,7 @@ fn recycle_verts(b: &mut DrawCmd) {
         });
     }
     let seg = std::mem::take(&mut b.seg_verts);
-    if seg.capacity() != 0 {
+    if seg.capacity() != 0 && seg.capacity() <= POOL_ELEM_CAP {
         SEG_VERT_POOL.with(|p| {
             let mut p = p.borrow_mut();
             if p.len() < VERT_POOL_CAP {
