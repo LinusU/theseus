@@ -691,3 +691,10 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: profile again — guest `call32_x86` and the
   band-join park are the remaining shares.
+- 2026-09-10 dynamic row-chunk stealing (reverted): What: tried
+  replacing the static row stripes with a per-cmd AtomicI32 row
+  cursor — workers claim 48-row chunks until empty. Repro: same
+  London roam; in-race ~24.3/s vs ~27 strided — each chunk re-walks
+  the command's whole tri list, and the extra per-chunk setup cost
+  more than the balance it bought. Reverted to static striding;
+  `render_band` keeps the (lo..hi) form.
