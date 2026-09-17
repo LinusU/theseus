@@ -698,3 +698,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   the command's whole tri list, and the extra per-chunk setup cost
   more than the balance it bought. Reverted to static striding;
   `render_band` keeps the (lo..hi) form.
+- 2026-09-10 fewer flush rounds + parallel clear fill: What:
+  `EndScene` no longer drains the deferred queue (the flip's
+  observation point drains it in order anyway — one fewer
+  spawn+join round per frame), and `Clear`'s whole-surface fills
+  split the contiguous pixel range across the band-worker count on
+  the element pitch (rect lists stay serial). Repro: same London
+  roam; in-race tail ~27.5/s, total ~33k flips/60s, frame dump
+  clean. Also verified windowed (console display) in-race pacing at
+  ~30 flips/s real-time — the SDL presentation path keeps up.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK
+  (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  physical input still needs probe-input.sh with a human; remaining
+  in-race cost is band-0 render + join stragglers.

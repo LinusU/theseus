@@ -1063,11 +1063,11 @@ pub mod IDirect3DDevice7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn EndScene(ctx: &mut Context, this: u32) -> DD {
+    pub fn EndScene(_ctx: &mut Context, this: u32) -> DD {
         log::debug!("EndScene dev={this:#x}");
-        // The scene's draws are complete from the game's perspective;
-        // drain the deferred queue at the boundary.
-        flush_raster(&mut ctx.memory);
+        // The queue is left alone: the next observation point (the flip)
+        // drains it in submission order, and deferring saves one
+        // spawn+join round per frame.
         if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
             device.in_scene = false;
         }
@@ -1215,10 +1215,12 @@ pub mod IDirect3DDevice7 {
             Vec::new()
         };
         // Rows covered by the clear rects; without a list this is the whole
-        // surface. Calls `write` per scanline run to fill.
+        // surface. Calls `write` per scanline run to fill. Whole-surface
+        // fills split the pixel range across the band-worker count — the
+        // pattern is uniform so disjoint byte chunks give the same result.
         let fill = |ctx: &mut Context,
                     surf: &std::rc::Rc<RefCell<crate::ddraw::Surface>>,
-                    write: &dyn Fn(&mut [u8])| {
+                    write: &(dyn Fn(&mut [u8]) + Send + Sync)| {
             let mut surf = surf.borrow_mut();
             let Some(addr) = surf.lock(&mut ctx.memory) else {
                 return;
@@ -1236,7 +1238,29 @@ pub mod IDirect3DDevice7 {
                 f(buf);
             };
             if rects.is_empty() {
-                write_range(ctx, addr, (surf.height * stride) as usize, write);
+                let total = (surf.height * stride) as usize;
+                let Some(end) = (addr as usize).checked_add(total) else {
+                    return;
+                };
+                let Some(buf) = ctx.memory.bytes.get_mut(addr as usize..end) else {
+                    return;
+                };
+                let k = if total >= 128 * 1024 {
+                    ENV_KNOBS.par_threads.max(1)
+                } else {
+                    1
+                };
+                if k <= 1 {
+                    write(buf);
+                } else {
+                    // Split on the element pitch so pattern phases line up.
+                    let per = total.div_ceil(k) / (bpp as usize) * (bpp as usize);
+                    std::thread::scope(|s| {
+                        for chunk in buf.chunks_mut(per.max(bpp as usize)) {
+                            s.spawn(|| write(chunk));
+                        }
+                    });
+                }
                 return;
             }
             for &(x1, y1, x2, y2) in &rects {
