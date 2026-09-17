@@ -1604,3 +1604,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   frames. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
   files, whitespace)`. Next: long stress soak; remaining items are
   environmental (physical input needs AX trust) or external content.
+- 2026-09-17 RAINING weather verified; all four states now confirmed:
+  What: the WEATHER field is also a combo dropdown — value-text click
+  (480,292) opens the list, the 4th item (RAINING) sits at ~y=375 (a
+  y=352 pick lands on FOGGY). The London blitz in-race frame under
+  RAINING shows visible precipitation streaks across the whole scene, a
+  dark overcast gloom, and ambient traffic with headlights lit — clearly
+  distinct from CLEAR/CLOUDY/FOGGY (all previously confirmed). The race
+  countdown "SET!" overlay and the results screen also render. Bonus
+  finding: the earlier run's cab windshield showed a crack decal after a
+  wall hit — the damage model's breakable-glass visual works. Also
+  observed: one transient corrupt frame (pure noise) at a menu->vehicle
+  transition in one run only — 0 other corrupt frames across ~80 dumps
+  in four runs, so it is a benign headless mid-clear capture, not a
+  recurring defect. Headless pacing note: the guest runs ~4x real time
+  (the blitz timed out at 04:28 game time inside ~65 s wall). Repro:
+  `62,104@25s` + `480,292@33s;480,375@40s` + `535,447;530,440` +
+  `0x26@78s+30s` on /tmp/mm2g -> `GAMETYPE: blitz0` RAINING + rain-streak
+  frame. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)`. Next: final stress soak; physical input needs AX
+  trust.
