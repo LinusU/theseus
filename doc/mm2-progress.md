@@ -52,7 +52,11 @@ User-requested priority backlog, in order. Open items outrank every audit:
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
-   click times). Only `UIreplay.22k` is genuinely absent. Music: DONE
+   click times). Three `aud\aud22` names are genuinely absent from the
+   archive (the game asks for them by literal name): `UIreplay.22k`,
+   `impacts\caroncobble.22k` (shipped under `surfaces\`), and
+   `surfaces\skidflagstone.22k` (shipped as `skidflagstone1.22k`) —
+   authentic content quirks, not translation gaps. Music: DONE
    2026-09-14 — in-race `PlaySegment`+`MedTraffic` playback confirmed by
    mixer WAV and dmusic debug log; the game's notification thread frees
    every PMSG unread, so the notification stubs are complete for MM2.
