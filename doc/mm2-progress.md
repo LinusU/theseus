@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 scanline-incremental attribute stepping: What: the triangle
+  pixel loop now steps w_sum, the persp U/V numerators, affine u/v, and
+  the four diffuse channels by per-triangle x-gradients instead of
+  re-evaluating barycentric fma chains per pixel (~29 flops -> ~9 adds +
+  a 4-channel pack). z stays exact (depth ties) and specular keeps
+  shade3 (rare). Repro: same London roam -> in-race ~11.7 -> ~12.0/s
+  (noisy; one 16.7/s stretch). Frame check: menu + in-race dumps render
+  correctly. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: remaining single-thread levers are thin
+  (fixed-point taps, kernel specialization) — next look is the
+  565->RGBA flip conversion and DrawIndexedPrimitiveVB repack overhead.
+
 - 2026-09-17 parallel-scanline rasterizer attempt (reverted): What:
   rebuilt the pixel loops on a shared `&[AtomicU8]` view (Relaxed = plain
   ld/st on arm64) plus a persistent condvar pool that fans one triangle's

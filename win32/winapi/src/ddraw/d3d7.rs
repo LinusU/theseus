@@ -4340,6 +4340,35 @@ fn rasterize(
             None
         };
 
+        // Screen-space attribute gradients: every interpolated quantity
+        // is affine in x, so its x-derivative is constant across the
+        // triangle. The pixel loop steps these across each span instead
+        // of re-evaluating the barycentric fma chains; z stays exact
+        // because depth ties at the z-buffer matter.
+        let grad = |pa: f32, pb: f32, pc: f32| inv_area * (dw0dx * (pa - pc) + dw1dx * (pb - pc));
+        let (g_wsum, g_uw, g_vw, g_u, g_v) = (
+            grad(a.w, b.w, c.w),
+            grad(a.u_w, b.u_w, c.u_w),
+            grad(a.v_w, b.v_w, c.v_w),
+            grad(a.u, b.u, c.u),
+            grad(a.v, b.v, c.v),
+        );
+        let dch = |d: u32| {
+            (
+                ((d >> 16) & 0xff) as f32,
+                ((d >> 8) & 0xff) as f32,
+                (d & 0xff) as f32,
+                (d >> 24) as f32,
+            )
+        };
+        let (dva, dvb, dvc) = (dch(a.diffuse), dch(b.diffuse), dch(c.diffuse));
+        let g_diff = (
+            grad(dva.0, dvb.0, dvc.0),
+            grad(dva.1, dvb.1, dvc.1),
+            grad(dva.2, dvb.2, dvc.2),
+            grad(dva.3, dvb.3, dvc.3),
+        );
+
         for py in min_y..max_y {
             let py_f = py as f32 + 0.5;
 
@@ -4370,6 +4399,20 @@ fn rasterize(
             // span by their constant x-derivatives.
             let mut w0 = dw0dx * (xs as f32 + 0.5) + dw0dy * py_f + w0_const;
             let mut w1 = dw1dx * (xs as f32 + 0.5) + dw1dy * py_f + w1_const;
+            // Interpolated attributes at the first pixel, then stepped by
+            // their gradients alongside the edge functions.
+            let a0 = w0 * inv_area;
+            let b0 = w1 * inv_area;
+            let g0 = 1.0 - a0 - b0;
+            let mut wsum = a0 * a.w + b0 * b.w + g0 * c.w;
+            let mut unum = a0 * a.u_w + b0 * b.u_w + g0 * c.u_w;
+            let mut vnum = a0 * a.v_w + b0 * b.v_w + g0 * c.v_w;
+            let mut uaff = a0 * a.u + b0 * b.u + g0 * c.u;
+            let mut vaff = a0 * a.v + b0 * b.v + g0 * c.v;
+            let mut dfr = a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0;
+            let mut dfg = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
+            let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
+            let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
             let mut entered = false;
             for px in xs..xe {
                 // Barycentric weights using sub-triangle areas.
@@ -4380,6 +4423,15 @@ fn rasterize(
                 let inside = w0 * area >= 0.0 && w1 * area >= 0.0 && w2 * area >= 0.0;
                 w0 += dw0dx;
                 w1 += dw1dx;
+                wsum += g_wsum;
+                unum += g_uw;
+                vnum += g_vw;
+                uaff += g_u;
+                vaff += g_v;
+                dfr += g_diff.0;
+                dfg += g_diff.1;
+                dfb += g_diff.2;
+                dfa += g_diff.3;
                 if !inside {
                     // Coverage on a scanline is contiguous; nothing further
                     // right can re-enter the triangle.
@@ -4391,19 +4443,13 @@ fn rasterize(
                 entered = true;
 
                 // Perspective-correct texture coordinate interpolation.
-                let w_sum = alpha * a.w + beta * b.w + gamma * c.w;
+                let w_sum = wsum;
                 let persp = t.tex_addr != 0 && w_sum != 0.0;
                 let (u, v) = if persp {
                     let inv_w = 1.0 / w_sum;
-                    (
-                        (alpha * a.u_w + beta * b.u_w + gamma * c.u_w) * inv_w,
-                        (alpha * a.v_w + beta * b.v_w + gamma * c.v_w) * inv_w,
-                    )
+                    (unum * inv_w, vnum * inv_w)
                 } else {
-                    (
-                        alpha * a.u + beta * b.u + gamma * c.u,
-                        alpha * a.v + beta * b.v + gamma * c.v,
-                    )
+                    (uaff, vaff)
                 };
 
                 // Source color and alpha through the stage-0 texture-stage
@@ -4411,15 +4457,14 @@ fn rasterize(
                 // and the vertex colors feed the COLOROP/ALPHAOP operators.
                 // D3DSHADE_FLAT uses the first vertex's colors for the whole
                 // triangle, GOURAUD interpolates them.
-                let diffuse = shade3(
-                    t.flat_shade,
-                    a.diffuse,
-                    b.diffuse,
-                    c.diffuse,
-                    alpha,
-                    beta,
-                    gamma,
-                );
+                let diffuse = if t.flat_shade {
+                    a.diffuse
+                } else {
+                    ((dfa as u32).min(255) << 24)
+                        | ((dfr as u32).min(255) << 16)
+                        | ((dfg as u32).min(255) << 8)
+                        | (dfb as u32).min(255)
+                };
                 let specular = if t.uses_specular {
                     shade3(
                         t.flat_shade,
