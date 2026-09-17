@@ -2973,17 +2973,19 @@ fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// Fixed-capacity clip polygon — a triangle clipped by two planes yields
-/// at most five vertices, so a stack buffer replaces the per-tri Vec
-/// churn the hot enqueue path used to pay.
+/// at most five vertices, so a small stack buffer replaces the per-tri
+/// Vec churn the hot enqueue path used to pay.
+const CLIP_POLY_CAP: usize = 8;
+
 struct ClipPoly {
-    v: [ClipVertex; 16],
+    v: [ClipVertex; CLIP_POLY_CAP],
     n: usize,
 }
 
 impl ClipPoly {
     fn from_slice(s: &[ClipVertex]) -> Self {
         let mut p = ClipPoly {
-            v: [ClipVertex::ZERO; 16],
+            v: [ClipVertex::ZERO; CLIP_POLY_CAP],
             n: 0,
         };
         p.v[..s.len()].copy_from_slice(s);
@@ -3037,8 +3039,13 @@ fn lerp_clip(a: &ClipVertex, b: &ClipVertex, t: f32) -> ClipVertex {
 fn clip_poly_near(poly: &[ClipVertex]) -> ClipPoly {
     let planes: [fn(&ClipVertex) -> f32; 2] = [|v: &ClipVertex| v.cw - 1e-6, |v: &ClipVertex| v.cz];
     let mut out = ClipPoly::from_slice(poly);
+    // Most triangles land fully in front of both near planes — skip the
+    // second scratch buffer and the plane passes entirely.
+    if poly.iter().all(|v| v.cw >= 1e-6 && v.cz >= 0.0) {
+        return out;
+    }
     let mut next = ClipPoly {
-        v: [ClipVertex::ZERO; 16],
+        v: [ClipVertex::ZERO; CLIP_POLY_CAP],
         n: 0,
     };
     for dist in planes {

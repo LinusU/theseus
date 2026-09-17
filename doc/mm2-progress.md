@@ -1134,6 +1134,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 clip_poly_near fast path + smaller scratch poly: What:
+  the clipper zero-filled two [ClipVertex;16] buffers (~1KB memset)
+  per triangle and ran both plane passes even when nothing clipped;
+  an all-verts-inside check now returns the input verbatim, and the
+  scratch buffers shrink to CLIP_POLY_CAP=8 (a 3-vert input yields at
+  most 5 after two planes). Repro: same London roam -> in-race ~90.6
+  flips/s; clip tests still pass (straddling-tri fan preserved).
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt
+  1 files, clippy+test winapi, build mm2, whitespace)`. Next: guest
+  call32_x86 dominates; remaining API cost is mostly `rasterize`'s
+  per-vertex VRec slice gets and DrawIndexedPrimitive state reads.
 - 2026-09-18 clip+project+setup fused when no texture matrix: What:
   `tri_verts` materialized every triangle's [RhwVertex;3] (a 120B copy
   + Vec round-trip per tri) only for tri_setup to consume them a pass
