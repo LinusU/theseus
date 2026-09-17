@@ -4264,6 +4264,31 @@ fn rasterize(
         // reciprocal per triangle replaces a divide per weight.
         let inv_area = 1.0 / area;
 
+        // Texel-space uv derivatives for the mip/filter choice. The
+        // barycentric weights are affine in x/y, so attribute gradients
+        // are constant across the triangle: d(attr)/dx =
+        // (dw0dx*(a-c) + dw1dx*(b-c))/area. Under the perspective divide
+        // u = U/W still gives du/dx = (dU/dx - u*dW/dx)/W per pixel.
+        let uv_grad = if t.tex_addr != 0
+            && (!t.tex_mips.is_empty() || t.min_filter == 2 || t.mag_filter == 2)
+        {
+            let g = |pa: f32, pb: f32, pc: f32| {
+                (
+                    inv_area * (dw0dx * (pa - pc) + dw1dx * (pb - pc)),
+                    inv_area * (dw0dy * (pa - pc) + dw1dy * (pb - pc)),
+                )
+            };
+            Some((
+                g(a.u, b.u, c.u),
+                g(a.v, b.v, c.v),
+                g(a.u_w, b.u_w, c.u_w),
+                g(a.v_w, b.v_w, c.v_w),
+                g(a.w, b.w, c.w),
+            ))
+        } else {
+            None
+        };
+
         for py in min_y..max_y {
             let py_f = py as f32 + 0.5;
 
@@ -4362,38 +4387,22 @@ fn rasterize(
                     // rho is the texel-space UV derivative magnitude, needed
                     // both to pick the mip level and to choose between the
                     // magnification and minification filters.
-                    let filtered = t.min_filter == 2 || t.mag_filter == 2; // D3DTFG_LINEAR
-                    let rho = if !t.tex_mips.is_empty() || filtered {
-                        // d(uv)/dx and d(uv)/dy: re-evaluate the barycentrics
-                        // one pixel right and one down (w0/w1 were already
-                        // stepped in x, so step them back for the y probe).
-                        let alpha2 = w0 * inv_area;
-                        let beta2 = w1 * inv_area;
-                        let alpha3 = (w0 - dw0dx + dw0dy) * inv_area;
-                        let beta3 = (w1 - dw1dx + dw1dy) * inv_area;
-                        let uv_at = |al: f32, be: f32| {
-                            let ga = 1.0 - al - be;
-                            if persp {
-                                let w = al * a.w + be * b.w + ga * c.w;
-                                let iw = 1.0 / w;
-                                (
-                                    (al * a.u_w + be * b.u_w + ga * c.u_w) * iw,
-                                    (al * a.v_w + be * b.v_w + ga * c.v_w) * iw,
-                                )
-                            } else {
-                                (
-                                    al * a.u + be * b.u + ga * c.u,
-                                    al * a.v + be * b.v + ga * c.v,
-                                )
-                            }
-                        };
-                        let (u2, v2) = uv_at(alpha2, beta2);
-                        let (u3, v3) = uv_at(alpha3, beta3);
-                        ((u2 - u) * t.tex_width as f32)
-                            .abs()
-                            .max(((v2 - v) * t.tex_height as f32).abs())
-                            .max(((u3 - u) * t.tex_width as f32).abs())
-                            .max(((v3 - v) * t.tex_height as f32).abs())
+                    let rho = if let Some((du, dv, duw, dvw, dw)) = uv_grad {
+                        let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
+                        if persp {
+                            let iw = 1.0 / w_sum;
+                            ((duw.0 - u * dw.0) * iw * tw)
+                                .abs()
+                                .max(((dvw.0 - v * dw.0) * iw * th).abs())
+                                .max(((duw.1 - u * dw.1) * iw * tw).abs())
+                                .max(((dvw.1 - v * dw.1) * iw * th).abs())
+                        } else {
+                            (du.0 * tw)
+                                .abs()
+                                .max((dv.0 * th).abs())
+                                .max((du.1 * tw).abs())
+                                .max((dv.1 * th).abs())
+                        }
                     } else {
                         0.0
                     };

@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 mip/filter rho from per-triangle UV gradients: What: the
+  per-pixel rho probe re-evaluated the barycentrics at (x+1,y) and
+  (x,y+1) with a persp divide each. The barycentric weights are affine in
+  x/y, so attribute gradients are per-triangle constants; under the
+  perspective divide u=U/W gives du/dx=(dU/dx-u*dW/dx)/W per pixel.
+  Affine draws now pay zero per-pixel rho work. Repro: same London roam
+  -> in-race ~9.8/s -> ~10.9/s (baseline 5.3/s). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: re-profile;
+  `rasterize` loop body and `shade3`/`blend_565` remain, then the
+  windowed pacing recheck.
+
 - 2026-09-17 texel-address early-out + direct bilinear lerps: What:
   `addr_index` short-circuits `0 <= t < n` (identity under every handled
   mode, skipping the remap division) with the unhandled-mode warn moved
