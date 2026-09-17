@@ -1134,6 +1134,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 per-draw FVF offset hoist: What: `read_clip_vertex`
+  recomputed `fvf_offsets` and `light_vertex` recomputed the normal
+  offset for every vertex — both are draw-invariant, so `rasterize`
+  derives them once and passes them in. Repro: same London roam ->
+  in-race ~96 flips/s vs ~90. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` (first attempt flagged
+  the long signature; rustfmt fixed). Next: guest call32_x86
+  dominates (~60-70% of main); a real win there needs
+  codegen/runtime-level work (lazy flags, return-stack shadow), not
+  more leaf trimming.
 - 2026-09-18 per-tri class_mask bitmap for the residue walk: What:
   each claimed residue class walked every tri computing the modular
   first-row test (~6 ops) even though ~31/32 of visits skip; a u32

@@ -2624,12 +2624,12 @@ impl ClipVertex {
 
 /// Read an untransformed vertex and multiply it through the device's
 /// world*view*projection matrix into clip space.
-fn read_clip_vertex(rec: VRec, fvf: u32, mvp: &[f32; 16]) -> ClipVertex {
+fn read_clip_vertex(rec: VRec, fvf: u32, mvp: &[f32; 16], offs: (u32, u32, u32)) -> ClipVertex {
     let x = rec.f(0);
     let y = rec.f(4);
     let z = rec.f(8);
     // D3D row-vector convention: clip = v * mvp.
-    let (doff, soff, toff) = fvf_offsets(fvf);
+    let (doff, soff, toff) = offs;
     ClipVertex {
         cx: x * mvp[0] + y * mvp[4] + z * mvp[8] + mvp[12],
         cy: x * mvp[1] + y * mvp[5] + z * mvp[9] + mvp[13],
@@ -2946,13 +2946,7 @@ fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
 /// model. The vertex normal (at the FVF offset after position and the
 /// optional last-beta field) and position move to view space through
 /// `wv`; the result replaces the vertex's diffuse and specular colors.
-fn light_vertex(rec: VRec, fvf: u32, l: &Lighting, cv: &mut ClipVertex) {
-    let noff = 12
-        + if fvf & 0x1000 != 0 || fvf & 0x8000 != 0 {
-            4
-        } else {
-            0
-        };
+fn light_vertex(rec: VRec, noff: u32, l: &Lighting, cv: &mut ClipVertex) {
     let n = [rec.f(noff), rec.f(noff + 4), rec.f(noff + 8)];
     let p = [rec.f(0), rec.f(4), rec.f(8)];
     let n_view = vec_norm(xform_dir(&l.wv, n));
@@ -5701,14 +5695,22 @@ fn rasterize(
     tris.clear();
     let direct = t.tex_matrix.is_none();
     if untransformed {
+        // FVF-derived field offsets are constant for the whole draw.
+        let offs = fvf_offsets(dwVertexTypeDesc);
+        let noff = 12
+            + if dwVertexTypeDesc & 0x1000 != 0 || dwVertexTypeDesc & 0x8000 != 0 {
+                4
+            } else {
+                0
+            };
         let cbuf = &mut sc.cbuf;
         cbuf.clear();
         cbuf.extend((0..count).map(|i| {
             let addr = lpvVertices + i * vsize;
             let rec = VRec::new(&ctx.memory, addr, vsize);
-            let mut cv = read_clip_vertex(rec, dwVertexTypeDesc, &t.mvp);
+            let mut cv = read_clip_vertex(rec, dwVertexTypeDesc, &t.mvp, offs);
             if let Some(lighting) = &t.lighting {
-                light_vertex(rec, dwVertexTypeDesc, lighting, &mut cv);
+                light_vertex(rec, noff, lighting, &mut cv);
             }
             cv
         }));
@@ -7671,7 +7673,12 @@ mod tests {
         mvp[10] = 1.0;
         mvp[15] = 2.0;
         let vp = (10.0, 20.0, 200.0, 100.0, 0.0, 1.0, true);
-        let cv = read_clip_vertex(VRec::new(&memory, 0x100, 44), 0x1e2, &mvp);
+        let cv = read_clip_vertex(
+            VRec::new(&memory, 0x100, 44),
+            0x1e2,
+            &mvp,
+            fvf_offsets(0x1e2),
+        );
         let v = project_clip(&cv, &vp).unwrap();
         // x_ndc = (4*0.25)/2 = 0.5 -> sx = 10 + 1.5*100 = 160
         // y_ndc = (2*0.5)/2 = 0.5 -> sy = 20 + 0.5*50 = 45
@@ -7682,7 +7689,12 @@ mod tests {
         // w <= 0 fails projection.
         let mut back = mvp;
         back[15] = -1.0;
-        let cb = read_clip_vertex(VRec::new(&memory, 0x100, 44), 0x1e2, &back);
+        let cb = read_clip_vertex(
+            VRec::new(&memory, 0x100, 44),
+            0x1e2,
+            &back,
+            fvf_offsets(0x1e2),
+        );
         assert!(project_clip(&cb, &vp).is_none());
     }
 
