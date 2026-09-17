@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 multiply-mix maps + narrower depth-read liveness: What: (a)
+  the per-draw state maps (`Device::render_states`,
+  `texture_stage_states`, `textures`, `transforms`, `lights*`,
+  `clip_planes`, `D3DState::{devices,vertex_buffers,d3d7_objects}`,
+  `ddraw::State::{surf,palette,surface_dcs}`) now hash with a
+  multiply-mix `KeyHasher` instead of SipHash (~2.5% of main-thread
+  samples). (b) The depth buffer read is skipped when `zfunc` isn't a
+  real test and the mask covers the whole word (e.g. ALWAYS+write on a
+  16-bit zbuf). Repro: London roam -> ~45/s in-race (within the ~30%
+  run noise; both are strictly less work). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `win32/winapi/src/ddraw/mod.rs`.
+  Check: `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: SIMD span shading or guest-side emulation time.
 - 2026-09-17 stack clip polygon replaces per-tri Vecs: What:
   `clip_poly_near` (HWTNL enqueue path, ~2000 tris/frame) allocated a
   Vec for the input plus one per clip plane; a fixed-capacity

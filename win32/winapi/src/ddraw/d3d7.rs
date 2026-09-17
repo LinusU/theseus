@@ -406,21 +406,47 @@ fn vertex_size(fvf: u32) -> u32 {
     size
 }
 
+/// D3D state maps are keyed by small integer ids and read several times
+/// per draw call, so SipHash's ~15ns/lookup shows up in profiles. A
+/// multiply-mix is enough at these cardinalities.
+#[derive(Default)]
+pub struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0;
+        h ^ (h >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x9E3779B97F4A7C15);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ i as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u32(i as u32);
+    }
+}
+
+pub type SmallMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
 pub struct Device {
     pub addr: u32,
     pub refs: u32,
     pub d3d: u32,
     pub render_target: u32,
-    pub(crate) transforms: HashMap<u32, [f32; 16]>,
+    pub(crate) transforms: SmallMap<u32, [f32; 16]>,
     viewport: Option<D3DVIEWPORT7>,
     material: Option<D3DMATERIAL7>,
-    lights: HashMap<u32, [u8; D3DLIGHT7_SIZE]>,
-    lights_enabled: HashMap<u32, bool>,
-    render_states: HashMap<u32, u32>,
-    texture_stage_states: HashMap<(u32, u32), u32>,
-    textures: HashMap<u32, u32>,
+    lights: SmallMap<u32, [u8; D3DLIGHT7_SIZE]>,
+    lights_enabled: SmallMap<u32, bool>,
+    render_states: SmallMap<u32, u32>,
+    texture_stage_states: SmallMap<(u32, u32), u32>,
+    textures: SmallMap<u32, u32>,
     clip_status: Option<D3DCLIPSTATUS>,
-    clip_planes: HashMap<u32, [f32; 4]>,
+    clip_planes: SmallMap<u32, [f32; 4]>,
     in_scene: bool,
     /// Pixels rasterized since the last full-target clear.
     drew_since_clear: bool,
@@ -433,16 +459,16 @@ impl Device {
             refs: 1,
             d3d,
             render_target,
-            transforms: HashMap::new(),
+            transforms: SmallMap::default(),
             viewport: None,
             material: None,
-            lights: HashMap::new(),
-            lights_enabled: HashMap::new(),
-            render_states: HashMap::new(),
-            texture_stage_states: HashMap::new(),
-            textures: HashMap::new(),
+            lights: SmallMap::default(),
+            lights_enabled: SmallMap::default(),
+            render_states: SmallMap::default(),
+            texture_stage_states: SmallMap::default(),
+            textures: SmallMap::default(),
             clip_status: None,
-            clip_planes: HashMap::new(),
+            clip_planes: SmallMap::default(),
             in_scene: false,
             drew_since_clear: false,
         }
@@ -461,9 +487,9 @@ pub struct VertexBuffer {
 pub struct D3DState {
     /// IDirect3D7 top-level objects, tracked so AddRef/Release can manage
     /// their lifetime instead of returning constant stub values.
-    pub d3d7_objects: RefCell<HashMap<u32, u32>>,
-    pub devices: RefCell<HashMap<u32, Device>>,
-    pub vertex_buffers: RefCell<HashMap<u32, VertexBuffer>>,
+    pub d3d7_objects: RefCell<SmallMap<u32, u32>>,
+    pub devices: RefCell<SmallMap<u32, Device>>,
+    pub vertex_buffers: RefCell<SmallMap<u32, VertexBuffer>>,
     /// Texture surface addresses already reported as never-written, so the
     /// rasterizer diagnostic logs each one only once.
     unwritten_textures: RefCell<std::collections::HashSet<u32>>,
@@ -5040,12 +5066,15 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 let (z, zaddr, zcur) = if z_in {
                     let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
                     let zaddr = zrow + px as u32 * t.zbuf_bpp;
-                    // A NEVER func fails without looking at the buffer, so
-                    // its read is dead too.
-                    let cur = if t.zfunc == 1 {
-                        0
-                    } else {
+                    // The current depth word is only live for a real test
+                    // (func 2..=7) or to preserve non-depth bits on an
+                    // always-pass write (e.g. D24S8 stencil); a NEVER func
+                    // fails outright and a full-width mask leaves nothing
+                    // to preserve.
+                    let cur = if matches!(t.zfunc, 2..=7) || !zbuf_mask != 0 {
                         depth_read(m, zaddr, t.zbuf_bpp)
+                    } else {
+                        0
                     };
                     if !z_passes(t.zfunc, z, cur & zbuf_mask) {
                         if let Some((x, y, w, h)) = probe
