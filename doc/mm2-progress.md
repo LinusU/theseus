@@ -1660,3 +1660,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 0 files, whitespace)`. Next: every
   physical-input item is closed; remaining backlog is external content,
   DirectPlay remote transport (out of scope), or fresh blocker hunts.
+- 2026-09-17 live display drive verified — real held keys drive the car:
+  What: the last sub-item of backlog #4 (a display capture while the car
+  is actually driven) is done. Windowed build on /tmp/mm2g: real CGEvent
+  nav (down x3 + Return) reached SELECT VEHICLE, a real click hit GO
+  DRIVE, then the new `/tmp/probe-hold` held the physical Up arrow 15 s:
+  the cab launched off the London start gantry, crossed checkpoint 1
+  (CHECK 004 -> 104), veered onto a pedestrian plaza, and the segment
+  timer expired to a TIME'S UP banner while the elapsed clock kept
+  counting — held-key delivery through SDL -> DirectInput -> car physics
+  on real hardware, with world/HUD/minimap/checkpoint-arrow rendering
+  throughout. probe-hold.swift posts CGEvent keyDown, sleeps, keyUp
+  (`/tmp/probe-hold 126@15000`) where probe-key only taps. Repro:
+  windowed run + probe-hold -> f3200 start-line vs f3400 wedged+
+  TIME'S-UP frames in /tmp/livedrv. Change: `out/mm2/probe-hold.swift`,
+  `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files, build mm2,
+  whitespace)`. Next: backlog #4 fully closed; fresh blocker hunts or
+  external items remain.
