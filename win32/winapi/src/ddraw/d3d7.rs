@@ -479,6 +479,12 @@ pub struct D3DState {
     /// `flush_raster` before any host-side surface read or write, and at
     /// every flip; only ever touched on the guest thread.
     raster_queue: RefCell<Vec<DrawCmd>>,
+    /// Unique render-target and texture pixel spans of the draws in
+    /// `raster_queue`, kept deduplicated so the render-to-texture overlap
+    /// check at enqueue is O(unique spans) with no allocation instead of
+    /// O(queued draws) with two Vec builds each. Cleared with the queue.
+    raster_rt_spans: RefCell<Vec<std::ops::Range<u32>>>,
+    raster_tex_spans: RefCell<Vec<std::ops::Range<u32>>>,
 }
 
 impl D3DState {
@@ -4366,28 +4372,45 @@ fn rasterize(
     // queued render target and its render target doesn't overlap a queued
     // texture — either direction would race a read against a write across
     // band workers, and render-to-texture ordering must be preserved.
-    let span = |addr: u32, w: u32, h: u32, bpp: u32| addr..addr.saturating_add(w * h * bpp);
-    let tex_spans = |t: &RastTargets| {
-        std::iter::once(span(t.tex_addr, t.tex_width, t.tex_height, t.tex_bpp))
-            .chain(t.tex_mips.iter().map(|&(p, w, h)| span(p, w, h, 2)))
-            .filter(|s| s.start != 0)
-            .collect::<Vec<_>>()
+    // The queue keeps deduplicated span lists so this check walks unique
+    // surfaces rather than every queued draw.
+    let new_rt = tex_span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
+    let overlap =
+        |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
+    let hazard = {
+        let q_rts = d3d_state().raster_rt_spans.borrow();
+        let q_texs = d3d_state().raster_tex_spans.borrow();
+        tex_spans(&cmd.t).any(|s| q_rts.iter().any(|r| overlap(&s, r)))
+            || q_texs.iter().any(|s| overlap(s, &new_rt))
     };
-    let new_rt = span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
-    let new_tex = tex_spans(&cmd.t);
-    let hazard = d3d_state().raster_queue.borrow().iter().any(|q| {
-        let q_rt = span(q.t.rt_addr, q.t.rt_width, q.t.rt_height, q.t.rt_bpp);
-        new_tex
-            .iter()
-            .any(|s| s.start < q_rt.end && q_rt.start < s.end)
-            || tex_spans(&q.t)
-                .iter()
-                .any(|s| s.start < new_rt.end && new_rt.start < s.end)
-    });
     if hazard {
         flush_raster(&mut ctx.memory);
     }
+    {
+        let mut q_rts = d3d_state().raster_rt_spans.borrow_mut();
+        let mut q_texs = d3d_state().raster_tex_spans.borrow_mut();
+        if !q_rts.contains(&new_rt) {
+            q_rts.push(new_rt);
+        }
+        for s in tex_spans(&cmd.t) {
+            if !q_texs.contains(&s) {
+                q_texs.push(s);
+            }
+        }
+    }
     d3d_state().raster_queue.borrow_mut().push(cmd);
+}
+
+/// Pixel span of a surface (saturating at the 4GB edge).
+fn tex_span(addr: u32, w: u32, h: u32, bpp: u32) -> std::ops::Range<u32> {
+    addr..addr.saturating_add(w * h * bpp)
+}
+
+/// The base texture plus mip spans a target samples; addr==0 means unset.
+fn tex_spans(t: &RastTargets) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+    std::iter::once(tex_span(t.tex_addr, t.tex_width, t.tex_height, t.tex_bpp))
+        .chain(t.tex_mips.iter().map(|&(p, w, h)| tex_span(p, w, h, 2)))
+        .filter(|s| s.start != 0)
 }
 
 /// Emit the per-draw diagnostics and mark the device as having drawn.
@@ -4427,6 +4450,8 @@ fn finish_draw(cmd: &DrawCmd) {
 pub(crate) fn flush_raster(mem: &mut Memory) {
     let mut cmds = Vec::new();
     std::mem::swap(&mut cmds, &mut d3d_state().raster_queue.borrow_mut());
+    d3d_state().raster_rt_spans.borrow_mut().clear();
+    d3d_state().raster_tex_spans.borrow_mut().clear();
     if cmds.is_empty() {
         return;
     }

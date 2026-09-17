@@ -681,3 +681,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   files, clippy+test winapi, build mm2, whitespace)`. Next: windowed
   pacing recheck on a display; physical input still needs
   out/mm2/probe-input.sh with a human.
+- 2026-09-10 deduplicated hazard spans: What: the enqueue-time
+  render-to-texture check scanned every queued DrawCmd and built two
+  span Vecs per draw (O(queue) + allocs — ~27% of the guest thread in
+  the post-stride profile). The queue now keeps deduplicated rt/tex
+  span lists, cleared on drain, so the check walks unique surfaces
+  with no allocation. Repro: same London roam; in-race tail ~18.5/s
+  -> ~27/s. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: profile again — guest `call32_x86` and the
+  band-join park are the remaining shares.
