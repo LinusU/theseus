@@ -1624,3 +1624,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   frame. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
   files, whitespace)`. Next: final stress soak; physical input needs AX
   trust.
+- 2026-09-17 EVENT RESULTS -> NEXT RACE series advance verified: What:
+  a London blitz ran to its result, the results screen appeared, and a
+  click on NEXT RACE (500,138) loaded the NEXT race in the series —
+  `GAMETYPE: blitz0` then `GAMETYPE: blitz1`, a second level load, and
+  the in-race frame of blitz1 is a distinct course (CHECK 2/6, a
+  different orange-sunset time-of-day, the cab driving). So the results
+  screen's series navigation works end to end, not just RESTART/EXIT.
+  A blitz only reaches results once the car crosses the start line (the
+  countdown arms on the first crossing) — an undriven grid sit never
+  times out, which is why the earlier no-input runs stayed in-race.
+  Repro: `62,104@25s` + `535,447;530,440` + `0x26@75s+60s` +
+  `500,138@110s,130s,150s` on /tmp/mm2g -> `blitz0` -> results ->
+  `blitz1`. Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0
+  files, whitespace)`. Next: remaining items are environmental
+  (physical input needs AX trust) or external content; a long soak adds
+  only marginal signal at this point.
