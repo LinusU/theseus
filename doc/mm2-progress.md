@@ -166,9 +166,12 @@ Suspects worth a look when the backlog is otherwise blocked:
   windowed (console session) in-race 13-21/s between RPL samples. The
   earlier per-triangle pool failed because dispatch cost exceeded
   ~50-150us jobs; per-frame banding pays one thread::scope per flush.
-  A persistent barrier-parked pool was also tried and measured slower
-  (12 vs 16-18 flips/s — parked workers settle on efficiency cores), so
-  each flush keeps paying one spawn round.
+  A persistent barrier-parked pool was also tried; its early numbers
+  (12-15/s) were later found contaminated by a leftover mm2 process, so
+  pool-vs-scope is unresolved — scope stays because it measured fine.
+  Bands are row-STRIDED (worker b owns y%k==b), not contiguous: equal
+  band heights left sky-heavy/ground-heavy imbalance; interleaved rows
+  measured ~18/s in-race on a clean host.
   Change: `win32/winapi/src/ddraw/d3d7.rs`,
   `win32/winapi/src/ddraw/ddraw7.rs`. Check: `check.sh: OK (fmt 2 files,
   clippy+test winapi, build mm2, whitespace)`. Next: recheck windowed

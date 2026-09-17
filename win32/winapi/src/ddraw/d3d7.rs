@@ -4358,12 +4358,7 @@ fn rasterize(
         }
     }
     if ENV_KNOBS.par_threads <= 1 {
-        render_band(
-            &cmd,
-            PixMem::new(ctx.memory.bytes),
-            0,
-            cmd.t.rt_height as i32,
-        );
+        render_band(&cmd, PixMem::new(ctx.memory.bytes), 0, 1);
         finish_draw(&cmd);
         return;
     }
@@ -4419,22 +4414,16 @@ fn finish_draw(cmd: &DrawCmd) {
     }
 }
 
-/// Row range a worker owns for a target of `h` scanlines: bands split
-/// evenly so every pixel belongs to exactly one worker.
-fn band_range(k: usize, band: usize, h: u32) -> (i32, i32) {
-    let h = h as usize;
-    ((band * h / k) as i32, ((band + 1) * h / k) as i32)
-}
-
 /// Drain the deferred raster queue, splitting each command's scanlines
-/// into contiguous bands across worker threads. Every covered pixel
-/// belongs to exactly one band, so the parallel result is identical to
+/// into stripes across worker threads (worker `b` owns rows `y % k == b`
+/// — interleaved rows keep cheap sky and expensive street-level work
+/// balanced, which contiguous bands did not). Every covered pixel
+/// belongs to exactly one worker, so the parallel result is identical to
 /// the serial draw order — the only shared writes stay within a worker's
 /// own rows. Runs before any host-side surface read or write and at
 /// every flip, the points where the guest could observe or mutate the
-/// render targets. A persistent barrier-parked pool measured slower than
-/// fresh scoped threads (12 vs 16-18 flips/s — parked workers land on
-/// efficiency cores), so each flush pays one spawn round instead.
+/// render targets. A persistent barrier-parked pool was tried but its
+/// benchmark was contaminated, so the simple scoped spawn stays.
 pub(crate) fn flush_raster(mem: &mut Memory) {
     let mut cmds = Vec::new();
     std::mem::swap(&mut cmds, &mut d3d_state().raster_queue.borrow_mut());
@@ -4442,20 +4431,18 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         return;
     }
     let m = PixMem::new(mem.bytes);
-    let k = ENV_KNOBS.par_threads.max(1);
+    let k = ENV_KNOBS.par_threads.max(1) as i32;
     let cmds = &cmds;
     std::thread::scope(|s| {
         for b in 1..k {
             s.spawn(move || {
                 for cmd in cmds {
-                    let (lo, hi) = band_range(k, b, cmd.t.rt_height);
-                    render_band(cmd, m, lo, hi);
+                    render_band(cmd, m, b, k);
                 }
             });
         }
         for cmd in cmds {
-            let (_, hi) = band_range(k, 0, cmd.t.rt_height);
-            render_band(cmd, m, 0, hi);
+            render_band(cmd, m, 0, k);
         }
     });
     for cmd in cmds {
@@ -4463,11 +4450,13 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     }
 }
 
-/// Rasterize one queued command's scanline band into the shared
-/// guest-memory view. `band_lo..band_hi` bounds the rows this worker owns;
-/// identical inputs per worker keep each band's output equal to the
+/// Rasterize one queued command's scanline stripe into the shared
+/// guest-memory view: this worker owns the rows `y % k == band`. Rows
+/// interleave rather than forming contiguous bands so cheap (sky) and
+/// expensive (street-level) scanlines spread across workers evenly;
+/// identical inputs per worker keep each stripe's output equal to the
 /// serial render.
-fn render_band(cmd: &DrawCmd, m: PixMem, band_lo: i32, band_hi: i32) {
+fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
     let t = &*cmd.t;
     let (zbuf_addr, zbuf_mask, zstride, stride) =
         (cmd.zbuf_addr, cmd.zbuf_mask, cmd.zstride, cmd.stride);
@@ -4572,7 +4561,8 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band_lo: i32, band_hi: i32) {
             grad(dva.3, dvb.3, dvc.3),
         );
 
-        for py in min_y.max(band_lo)..max_y.min(band_hi) {
+        let first_row = min_y + (band - min_y).rem_euclid(k);
+        for py in (first_row..max_y).step_by(k as usize) {
             let py_f = py as f32 + 0.5;
 
             // Scanline bounds from the triangle/edge crossings.
@@ -4974,7 +4964,10 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band_lo: i32, band_hi: i32) {
             };
             let px = (a.x + dx * ti).round() as i32;
             let py = (a.y + dy * ti).round() as i32;
-            if !(0..t.rt_width as i32).contains(&px) || !(band_lo..band_hi).contains(&py) {
+            if !(0..t.rt_width as i32).contains(&px)
+                || !(0..t.rt_height as i32).contains(&py)
+                || py.rem_euclid(k) != band
+            {
                 continue;
             }
             let one = 1.0 - ti;
