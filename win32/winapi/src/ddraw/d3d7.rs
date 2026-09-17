@@ -4751,7 +4751,7 @@ struct DrawCmd {
     zbuf_mask: u32,
     zstride: u32,
     stride: u32,
-    tri_verts: Vec<[RhwVertex; 3]>,
+    tris: Vec<TriSetup>,
     seg_verts: Vec<[RhwVertex; 2]>,
     /// Screen-space row range over every vertex, clamped the same way the
     /// per-triangle test clamps — a residue class with no scanline inside
@@ -4774,6 +4774,9 @@ struct DrawScratch {
     segs: Vec<[u32; 2]>,
     cbuf: Vec<ClipVertex>,
     vbuf: Vec<RhwVertex>,
+    /// Candidate vertex triples before the per-tri setup filters out
+    /// degenerate and culled geometry.
+    tri_verts: Vec<[RhwVertex; 3]>,
 }
 
 thread_local! {
@@ -4781,9 +4784,9 @@ thread_local! {
     /// reclaim path both run on the emulation thread, so a plain
     /// thread-local `RefCell` is enough — no locking.
     static DRAW_SCRATCH: RefCell<DrawScratch> = RefCell::new(DrawScratch::default());
-    /// `tri_verts`/`seg_verts` buffers move into the DrawCmd and come
+    /// `tris`/`seg_verts` buffers move into the DrawCmd and come
     /// back when `flush_raster` reclaims it.
-    static TRI_VERT_POOL: RefCell<Vec<Vec<[RhwVertex; 3]>>> = const { RefCell::new(Vec::new()) };
+    static TRI_VERT_POOL: RefCell<Vec<Vec<TriSetup>>> = const { RefCell::new(Vec::new()) };
     static SEG_VERT_POOL: RefCell<Vec<Vec<[RhwVertex; 2]>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -4794,21 +4797,259 @@ const VERT_POOL_CAP: usize = 64;
 /// The command-level row range uses the same clamping the per-triangle
 /// test applies so the residue-class early-out skips exactly the classes
 /// with no scanline in the draw.
-fn row_range(
-    tri_verts: &[[RhwVertex; 3]],
-    seg_verts: &[[RhwVertex; 2]],
-    rt_height: u32,
-) -> (i32, i32) {
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for v in tri_verts.iter().flatten().chain(seg_verts.iter().flatten()) {
-        lo = lo.min(v.y);
-        hi = hi.max(v.y);
+fn row_range(tris: &[TriSetup], seg_verts: &[[RhwVertex; 2]], rt_height: u32) -> (i32, i32) {
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for tri in tris {
+        lo = lo.min(tri.min_y);
+        hi = hi.max(tri.max_y);
     }
-    (
-        (lo.floor().max(0.0) as i32).min(rt_height as i32).max(0),
-        (hi.ceil() as i32).min(rt_height as i32),
-    )
+    for [a, b] in seg_verts {
+        lo = lo.min(
+            (a.y.min(b.y).floor().max(0.0) as i32)
+                .min(rt_height as i32)
+                .max(0),
+        );
+        hi = hi.max((a.y.max(b.y).ceil() as i32).min(rt_height as i32));
+    }
+    (lo.min(rt_height as i32).max(0), hi.min(rt_height as i32))
+}
+
+/// Texel-space uv derivatives for the mip/filter choice: (du, dv, duw,
+/// dvw, dw), each a (d/dx, d/dy) pair.
+type UvGrad = ((f32, f32), (f32, f32), (f32, f32), (f32, f32), (f32, f32));
+
+/// One triangle's class-invariant raster setup — every value the row
+/// walk and pixel loop read that depends only on the three vertices and
+/// the render target snapshot. Computed once at enqueue so a residue
+/// class claim doesn't re-derive it; degenerate and culled triangles
+/// produce `None` and are never stored.
+struct TriSetup {
+    a: RhwVertex,
+    b: RhwVertex,
+    c: RhwVertex,
+    min_y: i32,
+    max_y: i32,
+    min_x: i32,
+    max_x: i32,
+    area: f32,
+    inv_area: f32,
+    dw0dx: f32,
+    dw0dy: f32,
+    dw1dx: f32,
+    dw1dy: f32,
+    w0_const: f32,
+    w1_const: f32,
+    // (w_const + 0.5*dw_dx, dw_dy, 1/dw_dx) per bound direction.
+    blo: [(f32, f32, f32); 3],
+    nlo: usize,
+    bhi: [(f32, f32, f32); 3],
+    nhi: usize,
+    // x-independent constraints: (sgn*w_const, sgn*dw_dy).
+    flat: [(f32, f32); 3],
+    nfl: usize,
+    uv_grad: Option<UvGrad>,
+    const_w: f32,
+    uniform_w: bool,
+    tri_tex: Option<(u32, u32, u32, bool)>,
+    /// rho under the affine-only approximation, for the NEON span.
+    rho_aff: f32,
+    g_wsum: f32,
+    g_uw: f32,
+    g_vw: f32,
+    g_u: f32,
+    g_v: f32,
+    g_diff: (f32, f32, f32, f32),
+    dva: (f32, f32, f32, f32),
+    dvb: (f32, f32, f32, f32),
+    dvc: (f32, f32, f32, f32),
+}
+
+/// Derive one triangle's raster setup; `None` when the triangle is
+/// degenerate or culled. Pure function of the vertices and the target
+/// snapshot, so enqueue-time and drain-time evaluation agree bitwise.
+fn tri_setup(a: RhwVertex, b: RhwVertex, c: RhwVertex, t: &RastTargets) -> Option<TriSetup> {
+    let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
+    let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
+    let min_y = min_y.min(t.rt_height as i32).max(0);
+    let max_y = max_y.min(t.rt_height as i32);
+
+    // Triangle area in screen space; in the y-down convention a positive
+    // signed area is the clockwise (front) face.
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if area == 0.0 {
+        return None;
+    }
+    match t.cull {
+        D3DCULL_CW if area > 0.0 => return None,
+        D3DCULL_CCW if area < 0.0 => return None,
+        _ => {}
+    }
+
+    let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
+    let max_x = a.x.max(b.x).max(c.x).ceil() as i32;
+    let min_x = min_x.min(t.rt_width as i32).max(0);
+    let max_x = max_x.min(t.rt_width as i32);
+
+    let dw0dx = b.y - c.y;
+    let dw0dy = c.x - b.x;
+    let dw1dx = c.y - a.y;
+    let dw1dy = a.x - c.x;
+    let w0_const = b.x * c.y - c.x * b.y;
+    let w1_const = c.x * a.y - a.x * c.y;
+    let inv_area = 1.0 / area;
+
+    let sgn = if area >= 0.0 { 1.0f32 } else { -1.0 };
+    let dw2dx = -(dw0dx + dw1dx);
+    let dw2dy = -(dw0dy + dw1dy);
+    let w2_const = area - w0_const - w1_const;
+    let mut blo = [(0.0f32, 0.0f32, 0.0f32); 3];
+    let mut bhi = [(0.0f32, 0.0f32, 0.0f32); 3];
+    let mut flat = [(0.0f32, 0.0f32); 3];
+    let (mut nlo, mut nhi, mut nfl) = (0usize, 0usize, 0usize);
+    for &(wc, ddx, ddy) in &[
+        (w0_const, dw0dx, dw0dy),
+        (w1_const, dw1dx, dw1dy),
+        (w2_const, dw2dx, dw2dy),
+    ] {
+        if ddx == 0.0 {
+            flat[nfl] = (sgn * wc, sgn * ddy);
+            nfl += 1;
+        } else {
+            let b = (wc + 0.5 * ddx, ddy, 1.0 / ddx);
+            if sgn * ddx > 0.0 {
+                blo[nlo] = b;
+                nlo += 1;
+            } else {
+                bhi[nhi] = b;
+                nhi += 1;
+            }
+        }
+    }
+
+    let uv_grad =
+        if t.tex_addr != 0 && (!t.tex_mips.is_empty() || t.min_filter == 2 || t.mag_filter == 2) {
+            let g = |pa: f32, pb: f32, pc: f32| {
+                (
+                    inv_area * (dw0dx * (pa - pc) + dw1dx * (pb - pc)),
+                    inv_area * (dw0dy * (pa - pc) + dw1dy * (pb - pc)),
+                )
+            };
+            Some((
+                g(a.u, b.u, c.u),
+                g(a.v, b.v, c.v),
+                g(a.u_w, b.u_w, c.u_w),
+                g(a.v_w, b.v_w, c.v_w),
+                g(a.w, b.w, c.w),
+            ))
+        } else {
+            None
+        };
+
+    let grad = |pa: f32, pb: f32, pc: f32| inv_area * (dw0dx * (pa - pc) + dw1dx * (pb - pc));
+    let (g_wsum, g_uw, g_vw, g_u, g_v) = (
+        grad(a.w, b.w, c.w),
+        grad(a.u_w, b.u_w, c.u_w),
+        grad(a.v_w, b.v_w, c.v_w),
+        grad(a.u, b.u, c.u),
+        grad(a.v, b.v, c.v),
+    );
+    let const_w = if a.w == b.w && b.w == c.w && a.w != 0.0 {
+        1.0 / a.w
+    } else {
+        0.0
+    };
+    let uniform_w = a.w == b.w && b.w == c.w;
+    let base_level = (t.tex_addr, t.tex_width, t.tex_height);
+    let tri_tex = if t.tex_addr != 0 {
+        if t.tex_mips.is_empty() && t.min_filter == t.mag_filter {
+            Some(mip_pick(t, base_level, 0.0))
+        } else if uniform_w {
+            let rho = uv_grad.map_or(0.0, |(du, dv, duw, dvw, _dw)| {
+                let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
+                if const_w != 0.0 {
+                    (duw.0 * const_w * tw)
+                        .abs()
+                        .max((dvw.0 * const_w * th).abs())
+                        .max((duw.1 * const_w * tw).abs())
+                        .max((dvw.1 * const_w * th).abs())
+                } else {
+                    (du.0 * tw)
+                        .abs()
+                        .max((dv.0 * th).abs())
+                        .max((du.1 * tw).abs())
+                        .max((dv.1 * th).abs())
+                }
+            });
+            Some(mip_pick(t, base_level, rho))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let rho_aff = uv_grad.map_or(0.0, |(du, dv, _, _, _)| {
+        let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
+        (du.0 * tw)
+            .abs()
+            .max((dv.0 * th).abs())
+            .max((du.1 * tw).abs())
+            .max((dv.1 * th).abs())
+    });
+
+    let dch = |d: u32| {
+        (
+            ((d >> 16) & 0xff) as f32,
+            ((d >> 8) & 0xff) as f32,
+            (d & 0xff) as f32,
+            (d >> 24) as f32,
+        )
+    };
+    let (dva, dvb, dvc) = (dch(a.diffuse), dch(b.diffuse), dch(c.diffuse));
+    let g_diff = (
+        grad(dva.0, dvb.0, dvc.0),
+        grad(dva.1, dvb.1, dvc.1),
+        grad(dva.2, dvb.2, dvc.2),
+        grad(dva.3, dvb.3, dvc.3),
+    );
+
+    Some(TriSetup {
+        a,
+        b,
+        c,
+        min_y,
+        max_y,
+        min_x,
+        max_x,
+        area,
+        inv_area,
+        dw0dx,
+        dw0dy,
+        dw1dx,
+        dw1dy,
+        w0_const,
+        w1_const,
+        blo,
+        nlo,
+        bhi,
+        nhi,
+        flat,
+        nfl,
+        uv_grad,
+        const_w,
+        uniform_w,
+        tri_tex,
+        rho_aff,
+        g_wsum,
+        g_uw,
+        g_vw,
+        g_u,
+        g_v,
+        g_diff,
+        dva,
+        dvb,
+        dvc,
+    })
 }
 
 fn rasterize(
@@ -5359,11 +5600,11 @@ fn rasterize(
     // near plane before projection — D3D's real clip volume — so a
     // camera-straddling primitive shrinks to its visible part instead of
     // degenerating (dropped triangles) or exploding (near-plane slivers).
-    // The materialized vertex sets move into the DrawCmd — pull recycled
-    // buffers from the pool; the flush reclaim returns them.
-    let mut tri_verts: Vec<[RhwVertex; 3]> = TRI_VERT_POOL
-        .with(|p| p.borrow_mut().pop())
-        .unwrap_or_default();
+    // The materialized seg buffer moves into the DrawCmd — pull a
+    // recycled Vec from the pool; the flush reclaim returns it.
+    // Candidate tris are transient scratch — the visible ones materialize
+    // as TriSetups below.
+    let tri_verts = &mut sc.tri_verts;
     let mut seg_verts: Vec<[RhwVertex; 2]> = SEG_VERT_POOL
         .with(|p| p.borrow_mut().pop())
         .unwrap_or_default();
@@ -5421,12 +5662,35 @@ fn rasterize(
             seg_verts.push([vbuf[seg[0] as usize], vbuf[seg[1] as usize]]);
         }
     }
+    // Texture-coordinate transforms ride along with the queued vertex
+    // copies — each materialized vertex is transformed exactly once, and
+    // before tri_setup since the uv gradients read the transformed coords.
+    if let Some(m) = &t.tex_matrix {
+        for v in tri_verts
+            .iter_mut()
+            .flatten()
+            .chain(seg_verts.iter_mut().flatten())
+        {
+            transform_texcoords(v, m);
+        }
+    }
+    // Per-tri setup runs once here, not once per claimed residue class:
+    // every derived constant is a pure function of the vertices and the
+    // render-target snapshot. Degenerate and culled tris drop out.
+    let mut tris: Vec<TriSetup> = TRI_VERT_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_default();
+    tris.clear();
+    tris.extend(
+        tri_verts
+            .iter()
+            .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t)),
+    );
+    let (cmd_min_y, cmd_max_y) = row_range(&tris, &seg_verts, t.rt_height);
     // The transient buffers are done — return them for the next draw.
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
 
-    let (cmd_min_y, cmd_max_y) = row_range(&tri_verts, &seg_verts, t.rt_height);
-
-    let mut cmd = DrawCmd {
+    let cmd = DrawCmd {
         this,
         prim: dptPrimitiveType,
         fvf: dwVertexTypeDesc,
@@ -5436,7 +5700,7 @@ fn rasterize(
         zbuf_mask,
         zstride,
         stride,
-        tri_verts,
+        tris,
         seg_verts,
         min_y: cmd_min_y,
         max_y: cmd_max_y,
@@ -5445,18 +5709,6 @@ fn rasterize(
         probe_hit: AtomicBool::new(false),
         probe_miss: AtomicBool::new(false),
     };
-    // Texture-coordinate transforms ride along with the queued vertex
-    // copies — each materialized vertex is transformed exactly once.
-    if let Some(m) = &cmd.t.tex_matrix {
-        for v in cmd
-            .tri_verts
-            .iter_mut()
-            .flatten()
-            .chain(cmd.seg_verts.iter_mut().flatten())
-        {
-            transform_texcoords(v, m);
-        }
-    }
     if ENV_KNOBS.par_threads <= 1 {
         render_band(&cmd, PixMem::new(ctx.memory.bytes), -1);
         finish_draw(&cmd);
@@ -5541,7 +5793,7 @@ fn finish_draw(cmd: &DrawCmd) {
         "rasterize: prim={} verts={} tris={} segs={} wrote {} px rt_surf={:#x} rt={:#x} {}x{} tex={:#x} color={:#06x}",
         cmd.prim,
         cmd.vcount,
-        cmd.tri_verts.len(),
+        cmd.tris.len(),
         cmd.seg_verts.len(),
         px,
         cmd.t.rt_surface,
@@ -6045,7 +6297,7 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
 /// Return a completed draw's vertex buffers to the pools — capacity is
 /// kept, contents discarded. Runs on the emulation thread at flush.
 fn recycle_verts(b: &mut DrawCmd) {
-    let tri = std::mem::take(&mut b.tri_verts);
+    let tri = std::mem::take(&mut b.tris);
     if tri.capacity() != 0 {
         TRI_VERT_POOL.with(|p| {
             let mut p = p.borrow_mut();
@@ -6094,19 +6346,15 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     // claim so the hot loop does no atomic traffic.
     let mut written = 0u32;
     let mut last = 0u32;
-    for [a, b, c] in &cmd.tri_verts {
+    let base_level = (t.tex_addr, t.tex_width, t.tex_height);
+    for tri in &cmd.tris {
         // Row-range test first: every claimed residue class walks the
         // whole tri list, and ~31/32 of visits miss this tri's rows —
-        // keep that path a couple of min/max ops rather than the full
-        // area/cull/bbox prologue.
-        let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
-        let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
-        let min_y = min_y.min(t.rt_height as i32).max(0);
-        let max_y = max_y.min(t.rt_height as i32);
+        // the precomputed integer range keeps that path a couple of ops.
+        let (min_y, max_y) = (tri.min_y, tri.max_y);
         // First row >= min_y in this residue class: `(slot-min_y) mod
         // PLAN_MOD` is a mask because PLAN_MOD is a power of two. When
-        // the class has no scanline in range, the gradient setup below
-        // is skipped entirely.
+        // the class has no scanline in range, nothing below runs.
         let first = if slot < 0 {
             min_y
         } else {
@@ -6117,175 +6365,21 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         }
         let row_step = if slot < 0 { 1 } else { PLAN_MOD };
 
-        // Triangle area in screen space; in the y-down convention a positive
-        // signed area is the clockwise (front) face.
-        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        if area == 0.0 {
-            continue;
-        }
-        match t.cull {
-            D3DCULL_CW if area > 0.0 => continue,
-            D3DCULL_CCW if area < 0.0 => continue,
-            _ => {}
-        }
-
-        // With mips available, λ = log2(max texel-space UV derivative) picks
-        // the level per pixel, evaluated below in the pixel loop.
-        let base_level = (t.tex_addr, t.tex_width, t.tex_height);
-
-        // Compute the 2D bounding box, clamped to the render target.
-        let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
-        let max_x = a.x.max(b.x).max(c.x).ceil() as i32;
-        let min_x = min_x.min(t.rt_width as i32).max(0);
-        let max_x = max_x.min(t.rt_width as i32);
-
-        // The covered pixels on each scanline form a contiguous span, so
-        // bound it by the edge intercepts and walk the barycentric edge
-        // functions incrementally instead of testing the whole bounding box.
-        // w0(x,y) = (b.x-x)(c.y-y) - (b.y-y)(c.x-x)
-        //         = (b.y-c.y)*x + (c.x-b.x)*y + (b.x*c.y - c.x*b.y)
-        // and likewise for w1 along edge c->a; w2 = area - w0 - w1.
-        let dw0dx = b.y - c.y;
-        let dw0dy = c.x - b.x;
-        let dw1dx = c.y - a.y;
-        let dw1dy = a.x - c.x;
-        let w0_const = b.x * c.y - c.x * b.y;
-        let w1_const = c.x * a.y - a.x * c.y;
-        // Every covered pixel normalizes its edge weights by area; one
-        // reciprocal per triangle replaces a divide per weight.
-        let inv_area = 1.0 / area;
-
-        // The span on each scanline is bounded by the weights' zero
-        // crossings, which are affine in the row: weight w_i crosses at
-        // px_i(py) = -(w_i_const + 0.5*dw_i_dx + dw_i_dy*py_f)/dw_i_dx.
-        // Reciprocals are per-triangle, so the per-row solve is one fma
-        // per bound. A dw_i_dx == 0 constraint is x-independent — it
-        // voids the row when sgn*w_i < 0 (flat). `sgn` normalizes the
-        // inside direction for counter-clockwise (negative-area) tris.
-        let sgn = if area >= 0.0 { 1.0f32 } else { -1.0 };
-        let dw2dx = -(dw0dx + dw1dx);
-        let dw2dy = -(dw0dy + dw1dy);
-        let w2_const = area - w0_const - w1_const;
-        // (w_const + 0.5*dw_dx, dw_dy, 1/dw_dx) per bound direction.
-        let mut blo = [(0.0f32, 0.0f32, 0.0f32); 3];
-        let mut bhi = [(0.0f32, 0.0f32, 0.0f32); 3];
-        // x-independent constraints: (sgn*w_const, sgn*dw_dy).
-        let mut flat = [(0.0f32, 0.0f32); 3];
-        let (mut nlo, mut nhi, mut nfl) = (0usize, 0usize, 0usize);
-        for &(wc, ddx, ddy) in &[
-            (w0_const, dw0dx, dw0dy),
-            (w1_const, dw1dx, dw1dy),
-            (w2_const, dw2dx, dw2dy),
-        ] {
-            if ddx == 0.0 {
-                flat[nfl] = (sgn * wc, sgn * ddy);
-                nfl += 1;
-            } else {
-                let b = (wc + 0.5 * ddx, ddy, 1.0 / ddx);
-                if sgn * ddx > 0.0 {
-                    blo[nlo] = b;
-                    nlo += 1;
-                } else {
-                    bhi[nhi] = b;
-                    nhi += 1;
-                }
-            }
-        }
-
-        // Texel-space uv derivatives for the mip/filter choice. The
-        // barycentric weights are affine in x/y, so attribute gradients
-        // are constant across the triangle: d(attr)/dx =
-        // (dw0dx*(a-c) + dw1dx*(b-c))/area. Under the perspective divide
-        // u = U/W still gives du/dx = (dU/dx - u*dW/dx)/W per pixel.
-        let uv_grad = if t.tex_addr != 0
-            && (!t.tex_mips.is_empty() || t.min_filter == 2 || t.mag_filter == 2)
-        {
-            let g = |pa: f32, pb: f32, pc: f32| {
-                (
-                    inv_area * (dw0dx * (pa - pc) + dw1dx * (pb - pc)),
-                    inv_area * (dw0dy * (pa - pc) + dw1dy * (pb - pc)),
-                )
-            };
-            Some((
-                g(a.u, b.u, c.u),
-                g(a.v, b.v, c.v),
-                g(a.u_w, b.u_w, c.u_w),
-                g(a.v_w, b.v_w, c.v_w),
-                g(a.w, b.w, c.w),
-            ))
-        } else {
-            None
-        };
-
-        // Screen-space attribute gradients: every interpolated quantity
-        // is affine in x, so its x-derivative is constant across the
-        // triangle. The pixel loop steps these across each span instead
-        // of re-evaluating the barycentric fma chains; z stays exact
-        // because depth ties at the z-buffer matter.
-        let grad = |pa: f32, pb: f32, pc: f32| inv_area * (dw0dx * (pa - pc) + dw1dx * (pb - pc));
-        let (g_wsum, g_uw, g_vw, g_u, g_v) = (
-            grad(a.w, b.w, c.w),
-            grad(a.u_w, b.u_w, c.u_w),
-            grad(a.v_w, b.v_w, c.v_w),
-            grad(a.u, b.u, c.u),
-            grad(a.v, b.v, c.v),
-        );
-        // RHW draws almost always share w across the triangle; when they
-        // do, the per-pixel perspective divide collapses to one multiply.
-        let const_w = if a.w == b.w && b.w == c.w && a.w != 0.0 {
-            1.0 / a.w
-        } else {
-            0.0
-        };
-        // rho collapses to a per-triangle constant when the vertex w is
-        // uniform (w_sum == a.w at every pixel, so the u,v terms in rho
-        // cancel and the all-zero-w case is always affine). It is fully
-        // dead when it can change no outcome — no mip chain and the
-        // min/mag filters agree. Pick the mip level and filter once per
-        // triangle instead of per pixel.
-        let uniform_w = a.w == b.w && b.w == c.w;
-        let tri_tex: Option<(u32, u32, u32, bool)> = if t.tex_addr != 0 {
-            if t.tex_mips.is_empty() && t.min_filter == t.mag_filter {
-                Some(mip_pick(t, base_level, 0.0))
-            } else if uniform_w {
-                let rho = uv_grad.map_or(0.0, |(du, dv, duw, dvw, _dw)| {
-                    let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
-                    if const_w != 0.0 {
-                        (duw.0 * const_w * tw)
-                            .abs()
-                            .max((dvw.0 * const_w * th).abs())
-                            .max((duw.1 * const_w * tw).abs())
-                            .max((dvw.1 * const_w * th).abs())
-                    } else {
-                        (du.0 * tw)
-                            .abs()
-                            .max((dv.0 * th).abs())
-                            .max((du.1 * tw).abs())
-                            .max((dv.1 * th).abs())
-                    }
-                });
-                Some(mip_pick(t, base_level, rho))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let dch = |d: u32| {
-            (
-                ((d >> 16) & 0xff) as f32,
-                ((d >> 8) & 0xff) as f32,
-                (d & 0xff) as f32,
-                (d >> 24) as f32,
-            )
-        };
-        let (dva, dvb, dvc) = (dch(a.diffuse), dch(b.diffuse), dch(c.diffuse));
-        let g_diff = (
-            grad(dva.0, dvb.0, dvc.0),
-            grad(dva.1, dvb.1, dvc.1),
-            grad(dva.2, dvb.2, dvc.2),
-            grad(dva.3, dvb.3, dvc.3),
-        );
+        // Everything below was derived once at enqueue — see tri_setup.
+        let (a, b, c) = (tri.a, tri.b, tri.c);
+        let (min_x, max_x) = (tri.min_x, tri.max_x);
+        let (area, inv_area) = (tri.area, tri.inv_area);
+        let (dw0dx, dw0dy, dw1dx, dw1dy) = (tri.dw0dx, tri.dw0dy, tri.dw1dx, tri.dw1dy);
+        let (w0_const, w1_const) = (tri.w0_const, tri.w1_const);
+        let (blo, nlo) = (tri.blo, tri.nlo);
+        let (bhi, nhi) = (tri.bhi, tri.nhi);
+        let (flat, nfl) = (tri.flat, tri.nfl);
+        let uv_grad = tri.uv_grad;
+        let const_w = tri.const_w;
+        let uniform_w = tri.uniform_w;
+        let tri_tex = tri.tri_tex;
+        let (g_wsum, g_uw, g_vw, g_u, g_v) = (tri.g_wsum, tri.g_uw, tri.g_vw, tri.g_u, tri.g_v);
+        let (dva, dvb, dvc, g_diff) = (tri.dva, tri.dvb, tri.dvc, tri.g_diff);
 
         // On aarch64 the dominant texture*diffuse RGB565+Z16 span runs
         // through a 4-wide NEON kernel (dither and the SRCALPHA/
@@ -6313,14 +6407,7 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
                 base_level,
                 tri_tex,
                 uv_grad,
-                rho_aff: uv_grad.map_or(0.0, |(du, dv, _, _, _)| {
-                    let (tw, th) = (t.tex_width as f32, t.tex_height as f32);
-                    (du.0 * tw)
-                        .abs()
-                        .max((dv.0 * th).abs())
-                        .max((du.1 * tw).abs())
-                        .max((dv.1 * th).abs())
-                }),
+                rho_aff: tri.rho_aff,
                 const_w,
                 area,
                 inv_area,
@@ -7700,8 +7787,11 @@ mod tests {
         t.tex_width = 4;
         t.tex_height = 1;
         t.tex_bpp = 2;
-        let tri_verts = vec![[v(0.0, 0.0, 0.0), v(8.0, 0.0, 2.0), v(0.0, 8.0, 0.0)]];
-        let (min_y, max_y) = row_range(&tri_verts, &[], t.rt_height);
+        let tris: Vec<TriSetup> = [[v(0.0, 0.0, 0.0), v(8.0, 0.0, 2.0), v(0.0, 8.0, 0.0)]]
+            .iter()
+            .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
+            .collect();
+        let (min_y, max_y) = row_range(&tris, &[], t.rt_height);
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -7712,7 +7802,7 @@ mod tests {
             zbuf_mask: 0,
             zstride: 0,
             stride: 32,
-            tri_verts,
+            tris,
             seg_verts: Vec::new(),
             min_y,
             max_y,
@@ -7805,6 +7895,10 @@ mod tests {
                 v(&mut r, cx, cy, w2, h2),
             ]);
         }
+        let tris: Vec<TriSetup> = tris
+            .iter()
+            .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
+            .collect();
         let (min_y, max_y) = row_range(&tris, &[], RH);
         let cmd = DrawCmd {
             this: 0,
@@ -7816,7 +7910,7 @@ mod tests {
             zbuf_mask: 0xffff,
             zstride: RW * 2,
             stride: RW * 2,
-            tri_verts: tris,
+            tris,
             seg_verts: Vec::new(),
             min_y,
             max_y,
@@ -7954,6 +8048,10 @@ mod tests {
             }
             let zb = t.zbuf_addr;
             let zmask = t.zbuf_mask;
+            let tris: Vec<TriSetup> = tris
+                .iter()
+                .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
+                .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
             let cmd = DrawCmd {
                 this: 0,
@@ -7965,7 +8063,7 @@ mod tests {
                 zbuf_mask: zmask,
                 zstride: RW * 2,
                 stride: RW * 2,
-                tri_verts: tris,
+                tris,
                 seg_verts: Vec::new(),
                 min_y,
                 max_y,
@@ -8186,6 +8284,10 @@ mod tests {
                 tris.push([v(&mut r), v(&mut r), v(&mut r)]);
             }
             let zb = t.zbuf_addr;
+            let tris: Vec<TriSetup> = tris
+                .iter()
+                .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
+                .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
             cmds.push(DrawCmd {
                 this: 0,
@@ -8197,7 +8299,7 @@ mod tests {
                 zbuf_mask: 0xffff,
                 zstride: RW * 2,
                 stride: RW * 2,
-                tri_verts: tris,
+                tris,
                 seg_verts: Vec::new(),
                 min_y,
                 max_y,

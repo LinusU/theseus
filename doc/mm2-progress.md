@@ -1134,3 +1134,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 per-tri setup hoisted to enqueue (`TriSetup`):
+  What: the worker profile showed `FastSpan` (the NEON span kernel) at
+  only ~5% of `render_band` — ~94% of raster time was the per-tri setup
+  (edge functions, bound arrays, uv grads, mip pick) plus the per-row
+  span solve, and that setup ran once per *claimed residue class* —
+  every tri covering rows in N classes paid the same ~80-line math
+  block N times. `DrawCmd.tri_verts` is now `tris: Vec<TriSetup>`:
+  the whole class-invariant derivation (row/col range, area+cull,
+  edge constants, blo/bhi/flat bound tables, uv_grad, const_w,
+  uniform_w, tri_tex mip pick, rho_aff, attribute gradients, diffuse
+  channel tuples) runs once at enqueue inside `tri_setup`, which
+  returns `None` for degenerate/culled tris so they are never stored.
+  `render_band_sel` just binds `tri.*` fields. The texture-matrix
+  pass had to move *before* setup (it rewrites u/v that feed the
+  gradients). Repro: London roam -> in-race 86.2 -> 91.4 flips/s.
+  In-race frame verified (London street, UNDERGROUND STATION, black
+  cab, opponent car, minimap). `raster_pool_drains_queued_draws_
+  bit_for_bit` and `simd_span_kernel_matches_scalar` still pass.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK
+  (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  guest `call32_x86` (~60% of main) and the per-row span solve +
+  scalar spans for non-fast-path draws.
