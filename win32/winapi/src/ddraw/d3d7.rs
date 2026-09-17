@@ -2678,12 +2678,18 @@ struct LitLight {
     specular: [f32; 3],
     ambient: [f32; 3],
     position: [f32; 3],
+    /// Normalized light direction — the spot axis for spots, and the
+    /// vector the directional case negates toward the vertex.
     direction: [f32; 3],
+    /// No specular channel product can be nonzero (either side black),
+    /// so lit_vertex skips the half-vector and powf entirely.
+    spec_dead: bool,
     range: f32,
     falloff: f32,
     attenuation: [f32; 3],
-    theta: f32,
-    phi: f32,
+    /// Spot cone cosines: cos(theta/2), cos(phi/2).
+    ct: f32,
+    cp: f32,
 }
 
 /// Lighting inputs resolved once per draw when `D3DRS_LIGHTING` is on
@@ -2697,6 +2703,8 @@ struct LitLight {
 struct Lighting {
     ambient: [f32; 4],
     material: D3DMATERIAL7,
+    /// material.power clamped >= 0, resolved once per draw.
+    power: f32,
     lights: [LitLight; MAX_LIGHTS],
     nlights: usize,
     wv: [f32; 16],
@@ -2750,11 +2758,14 @@ fn parse_light(raw: &[u8; D3DLIGHT7_SIZE]) -> LitLight {
         ambient: rgb(36),
         position: [f(52), f(56), f(60)],
         direction: [f(64), f(68), f(72)],
+        spec_dead: false,
         range: f(76),
         falloff: f(80),
         attenuation: [f(84), f(88), f(92)],
-        theta: f(96),
-        phi: f(100),
+        // Spot cone cosines, derived here so lit_vertex never
+        // recomputes them per vertex.
+        ct: (f(96) * 0.5).cos(),
+        cp: (f(100) * 0.5).cos(),
     }
 }
 
@@ -2768,6 +2779,7 @@ fn build_lighting(device: &Device, ambient_argb: u32, local_viewer: bool) -> Lig
     }
     let view = device.transforms.get(&2).copied().unwrap_or(ident);
     let world = device.transforms.get(&256).copied().unwrap_or(ident);
+    let material = device.material.unwrap_or_default();
     let mut lights = [LitLight::default(); MAX_LIGHTS];
     let mut nlights = 0;
     for (idx, _) in device.lights_enabled.iter().filter(|&(_, on)| *on) {
@@ -2779,13 +2791,21 @@ fn build_lighting(device: &Device, ambient_argb: u32, local_viewer: bool) -> Lig
         };
         let mut l = parse_light(raw);
         l.position = xform_point(&view, l.position);
-        l.direction = xform_dir(&view, l.direction);
+        // Normalize once per draw: the directional case negates this
+        // (-vec_norm(d) == vec_norm(-d) bit-identically, including the
+        // zero vector) and the spot case uses it as the cone axis.
+        l.direction = vec_norm(xform_dir(&view, l.direction));
+        // A specular channel contributes only when both sides are
+        // nonzero; if every product is zero (or underflows to zero)
+        // the half-vector/powf work provably adds nothing.
+        l.spec_dead = !(0..3).any(|i| l.specular[i] * material.specular[i] != 0.0);
         lights[nlights] = l;
         nlights += 1;
     }
     Lighting {
         ambient: unpack_argb(ambient_argb),
-        material: device.material.unwrap_or_default(),
+        material,
+        power: material.power.max(0.0),
         lights,
         nlights,
         wv: mat_mul(world, view),
@@ -2824,14 +2844,16 @@ fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
     let mut s = [0.0f32; 3];
     for light in &l.lights[..l.nlights] {
         // Direction toward the light and the attenuation/spot factors.
+        // `direction` was normalized at build time, so the directional
+        // case is a bare negation.
         let (lv, mut att) = if light.kind == 3 {
             // D3DLIGHT_DIRECTIONAL: the negated, normalized direction.
             (
-                vec_norm([
+                [
                     -light.direction[0],
                     -light.direction[1],
                     -light.direction[2],
-                ]),
+                ],
                 1.0f32,
             )
         } else {
@@ -2851,19 +2873,27 @@ fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
             )
         };
         // Spotlight cone: rho is the cosine between the light direction
-        // and the direction from the light to the vertex.
+        // and the direction from the light to the vertex; ct/cp are the
+        // precomputed inner/outer cone cosines.
         let mut spot = 1.0f32;
         if light.kind == 2 {
-            let dir = vec_norm(light.direction);
-            let rho = -vec_dot(lv, dir);
-            let (ct, cp) = ((light.theta * 0.5).cos(), (light.phi * 0.5).cos());
-            if rho <= cp {
+            let rho = -vec_dot(lv, light.direction);
+            if rho <= light.cp {
                 continue;
             }
-            spot = if rho >= ct {
+            spot = if rho >= light.ct {
                 1.0
             } else {
-                ((rho - cp) / (ct - cp).max(1e-6)).powf(light.falloff)
+                let x = (rho - light.cp) / (light.ct - light.cp).max(1e-6);
+                if light.falloff == 0.0 {
+                    1.0
+                } else if light.falloff == 1.0 {
+                    x
+                } else if light.falloff == 2.0 {
+                    x * x
+                } else {
+                    x.powf(light.falloff)
+                }
             };
         }
         att *= spot;
@@ -2872,12 +2902,29 @@ fn lit_vertex(n_view: [f32; 3], p_view: [f32; 3], l: &Lighting) -> (u32, u32) {
             *d_ch +=
                 att * (light.ambient[i] * m.ambient[i] + light.diffuse[i] * m.diffuse[i] * ndl);
         }
-        let h = vec_norm([
-            lv[0] + view_dir[0],
-            lv[1] + view_dir[1],
-            lv[2] + view_dir[2],
-        ]);
-        let ndh = vec_dot(n_view, h).max(0.0).powf(m.power.max(0.0));
+        if light.spec_dead {
+            continue;
+        }
+        // power 0 makes ndh^0 == 1 for every ndh (including 0^0), so
+        // the half-vector never needs computing; powers 1 and 2 are
+        // exact multiplies, anything else takes libm powf.
+        let ndh = if l.power == 0.0 {
+            1.0
+        } else {
+            let h = vec_norm([
+                lv[0] + view_dir[0],
+                lv[1] + view_dir[1],
+                lv[2] + view_dir[2],
+            ]);
+            let c = vec_dot(n_view, h).max(0.0);
+            if l.power == 1.0 {
+                c
+            } else if l.power == 2.0 {
+                c * c
+            } else {
+                c.powf(l.power)
+            }
+        };
         for (i, s_ch) in s.iter_mut().enumerate() {
             *s_ch += att * light.specular[i] * m.specular[i] * ndh;
         }
@@ -6107,13 +6154,16 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
         // A flip-time band job typically lands tens of µs after the
         // drain that precedes it, and a parked wake costs far more —
         // spin briefly so the imminent job is caught without the
-        // sleep/wake round trip. `has_claimable` scans all 32 classes,
-        // so it polls every 32nd iteration rather than every spin.
+        // sleep/wake round trip. `has_claimable` scans all 32 classes
+        // (~64 atomic loads on lines claimers CAS), so it polls every
+        // 128th iteration — roughly the old ~1µs cadence at the now
+        // cheaper ~10ns/iter; a clock read runs every 1024th.
         let spin = std::time::Instant::now();
         let mut spin_n = 0u32;
-        while spin.elapsed() < std::time::Duration::from_micros(400)
-            && pool.job_epoch.load(Ordering::Acquire) <= seen
-            && !(spin_n.is_multiple_of(32) && pool.has_claimable())
+        while pool.job_epoch.load(Ordering::Acquire) <= seen
+            && !(spin_n.is_multiple_of(128) && pool.has_claimable())
+            && !(spin_n.is_multiple_of(1024)
+                && spin.elapsed() >= std::time::Duration::from_micros(400))
         {
             spin_n += 1;
             std::hint::spin_loop();
@@ -8525,6 +8575,7 @@ mod tests {
                 emissive: [0.0; 4],
                 power: 0.0,
             },
+            power: 0.0,
             lights,
             nlights: 1,
             wv: [

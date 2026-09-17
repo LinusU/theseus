@@ -1134,6 +1134,31 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 lit-vertex invariants hoisted + spin-loop poll retune:
+  What: (a) `build_lighting` now normalizes each light's view-space
+  direction once per draw (the directional case — MM2's only kind —
+  becomes a bare negation), derives spot cone cosines at parse, and
+  flags `spec_dead` lights whose specular product with the material
+  is all-zero; `lit_vertex` skips the half-vector+powf block for
+  those, collapses power==0 to ndh=1 without touching `h`, and runs
+  exact multiplies for powers 1/2 (only pow=0.4 keeps libm `powf`).
+  (b) The worker idle-spin read `Instant::elapsed` every iteration
+  (~2900 time-fn leaf samples/8s across threads); `elapsed` now polls
+  every 1024th iter and the 32-class `has_claimable` scan every
+  128th. An earlier variant polling the scan every 32nd on the
+  cheaper loop tripled its rate and cost ~30% in-race via
+  cls_done/cls_owner contention — cadence preserved instead.
+  Repro: `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
+  THESEUS_INJECT_VKEY="0x28@15000,0x0d@17500"
+  THESEUS_INJECT_CLICK="62,73@25000;535,447@43000;530,440@45000"
+  ./target/fast/mm2 /tmp/mm2g` -> in-race 86-88 flips/s vs 84
+  baseline; lit in-race frame clean (cab taillights, UNDERGROUND
+  STATION, minimap); light_vertex/powf/clock leaves gone from the
+  top-40 sample. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: guest call32_x86 (~60-70%) dominates; host
+  side is `rasterize` vertex fetch (VRec reads, mat_mul folds),
+  TriSetup pool reallocs, clip_poly_near.
 - 2026-09-18 per-tri setup hoisted to enqueue (`TriSetup`):
   What: the worker profile showed `FastSpan` (the NEON span kernel) at
   only ~5% of `render_band` — ~94% of raster time was the per-tri setup
