@@ -18,7 +18,8 @@ gaps): the attract-mode demo renders correctly, HUD included, at the
 window's full resolution (any window size, fullscreen, the display's
 refresh rate), and its textures can be dumped and replaced by upscaled ones
 (see "Texture packs").
-Not yet exercised: multiplayer, joystick, an actual race in `-D3D`.
+Not yet exercised: multiplayer, an actual race in `-D3D`; a game controller
+is detected but not yet raced with (see "Joystick").
 
 ## Layout
 
@@ -377,6 +378,29 @@ Found by counting how many vertices arrived with integer coordinates (all
 of them), then logging the return addresses of `IDirect3DExecuteBuffer::Lock`
 and `IDirect3DDevice::Execute` and probing the array from the hook.
 
+## Joystick
+
+The game reads joysticks only through winmm (`joyGetNumDevs`,
+`joyGetDevCapsA`, `joyGetPosEx`; no DirectInput). Its joystick object is at
+0x51ae88. 0x4189c0 finds up to eight sticks and 0x418da0 reads one every
+frame, asking for X, Y and buttons (flags 0x483). It applies its own dead
+zone (0x800 by default) and scales X/Y to 0..0xffff using the caps' min/max,
+storing them at 0x51bcf4/0x51bcf8, with digital directions at 0x51bd04 and
+buttons at 0x51bd00. The race code at 0x411924 copies analog X into each
+player's controls, so steering is proportional. 0x411b30 maps directions
+and buttons to actions through the controls settings, inverting an axis
+where bound that way. Control modes 2 and 4 in 0x4dc11c are joystick modes,
+chosen in the options menu; with no stick 0 (0x51bcd4 clear), the game falls
+back to the keyboard.
+
+Theseus presents the host's gamepads (SDL) the way Windows' Xbox controller
+driver does: left stick on X/Y, triggers together on Z, right stick on R/U,
+the d-pad as the POV hat, and buttons A, B, X, Y, LB, RB, Back, Start, LS,
+RS as 1-10. The game uses only X/Y and the buttons, so the triggers do
+nothing and throttle and brake go on buttons (or on the stick's Y, if the
+controls settings allow it). The log shows `joystick 0: <name>` when a controller is
+found.
+
 ## Known gaps, in likely order of mattering
 
 0. **Multiple real (host-backed) windows.** user32 still models exactly one
@@ -401,7 +425,8 @@ and `IDirect3DDevice::Execute` and probing the array from the hook.
    copies, color keys and color fills; stretching, mirroring and `DDBLTFX`
    effects are not implemented. Palettes only for 8-bit surfaces.
 5. **Input.** The game reads keys via window messages and `GetKeyState` (no
-   DirectInput import). Joystick reports no devices.
+   DirectInput import). Game controllers work through the winmm joystick
+   API; see "Joystick".
 6. **Music volume.** The game applies `MasterVolume`, `CDVolume` and
    `WaveVolume` from its config to the system mixer, once at startup —
    there is no in-game slider behind it. `winmm/mixer.rs` reports no mixer
@@ -573,3 +598,8 @@ re-run `translate.sh` whenever `winapi::*::VTABLES`, `DYNAMIC_EXPORTS`,
   "Sub-pixel vertices". Also a Topaz-upscaled pack: Topaz's image edges
   don't tile, so the sky's panels showed seams (blended by hand), and fonts
   bleed when smoothed (left out of the pack).
+- 2026-09-17: Game controllers. The game has analog joystick steering through
+  winmm, which reported no devices. The SDL host now reads gamepads and winmm
+  presents them as Xbox-layout joysticks; see "Joystick". The cursor
+  functions also got real handles and state, which stopped a stream of
+  `SetCursor` stub warnings from the menus.
