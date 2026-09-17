@@ -516,3 +516,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`. Next: re-profile —
   guest execution should now dominate; the remaining host costs are
   Flip's 565->RGBA convert+upload and `Clear`.
+- 2026-09-17 devirtualize per-pixel vertex shading: What: each covered
+  pixel built two `&dyn Fn` closures (`shade(&|v| v.diffuse)` etc.) —
+  two indirect calls per pixel that also blocked inlining of the
+  channel lerps. Now static `shade3`/`shade2` helpers; D3DSHADE_FLAT
+  early-returns vertex a's color instead of running 8 lerps. Repro:
+  headless blitz -> in-race ~185-205/s -> ~200-222/s; menus ~630-700/s
+  unchanged. Post-change in-race sample: DrawPrimitive ~19%, Flip ~11%
+  (to_rgba ~5%), Clear ~6%, guest `call32_x86` dominates the rest.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt
+  1 files, clippy+test winapi, build mm2, whitespace)`. Next: the
+  remaining host cost is Flip's per-frame convert+upload (~11%) —
+  could try a 565->RGBA LUT; guest execution is now the majority.

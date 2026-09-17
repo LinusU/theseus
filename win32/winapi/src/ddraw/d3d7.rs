@@ -3245,6 +3245,37 @@ fn sample_texel_linear(
     Some((r, g, b, a))
 }
 
+/// Interpolate a packed ARGB vertex color across three barycentric
+/// weights, channel by channel. D3DSHADE_FLAT returns vertex a's color
+/// for the whole primitive.
+fn shade3(flat: bool, a: u32, b: u32, c: u32, w0: f32, w1: f32, w2: f32) -> u32 {
+    if flat {
+        return a;
+    }
+    let lerp = |shift: u32| {
+        (w0 * ((a >> shift) & 0xff) as f32
+            + w1 * ((b >> shift) & 0xff) as f32
+            + w2 * ((c >> shift) & 0xff) as f32) as u32
+    };
+    (lerp(24).min(255) << 24)
+        | (lerp(16).min(255) << 16)
+        | (lerp(8).min(255) << 8)
+        | lerp(0).min(255)
+}
+
+/// Same channel-wise lerp for a two-vertex segment.
+fn shade2(flat: bool, a: u32, b: u32, w0: f32, w1: f32) -> u32 {
+    if flat {
+        return a;
+    }
+    let lerp =
+        |shift: u32| (w0 * ((a >> shift) & 0xff) as f32 + w1 * ((b >> shift) & 0xff) as f32) as u32;
+    (lerp(24).min(255) << 24)
+        | (lerp(16).min(255) << 16)
+        | (lerp(8).min(255) << 8)
+        | lerp(0).min(255)
+}
+
 static WARNED_TSS_OPS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static WARNED_TSS_ARGS: LazyLock<Mutex<HashSet<u32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -4267,31 +4298,24 @@ fn rasterize(
                 // and the vertex colors feed the COLOROP/ALPHAOP operators.
                 // D3DSHADE_FLAT uses the first vertex's colors for the whole
                 // triangle, GOURAUD interpolates them.
-                let shade = |pick: &dyn Fn(&RhwVertex) -> u32| {
-                    if t.flat_shade {
-                        pick(&a)
-                    } else {
-                        let rr = (alpha * ((pick(&a) >> 16) & 0xff) as f32
-                            + beta * ((pick(&b) >> 16) & 0xff) as f32
-                            + gamma * ((pick(&c) >> 16) & 0xff) as f32)
-                            as u32;
-                        let gg = (alpha * ((pick(&a) >> 8) & 0xff) as f32
-                            + beta * ((pick(&b) >> 8) & 0xff) as f32
-                            + gamma * ((pick(&c) >> 8) & 0xff) as f32)
-                            as u32;
-                        let bb = (alpha * (pick(&a) & 0xff) as f32
-                            + beta * (pick(&b) & 0xff) as f32
-                            + gamma * (pick(&c) & 0xff) as f32)
-                            as u32;
-                        let aa = (alpha * ((pick(&a) >> 24) & 0xff) as f32
-                            + beta * ((pick(&b) >> 24) & 0xff) as f32
-                            + gamma * ((pick(&c) >> 24) & 0xff) as f32)
-                            as u32;
-                        (aa.min(255) << 24) | (rr.min(255) << 16) | (gg.min(255) << 8) | bb.min(255)
-                    }
-                };
-                let diffuse = shade(&|v: &RhwVertex| v.diffuse);
-                let specular = shade(&|v: &RhwVertex| v.specular);
+                let diffuse = shade3(
+                    t.flat_shade,
+                    a.diffuse,
+                    b.diffuse,
+                    c.diffuse,
+                    alpha,
+                    beta,
+                    gamma,
+                );
+                let specular = shade3(
+                    t.flat_shade,
+                    a.specular,
+                    b.specular,
+                    c.specular,
+                    alpha,
+                    beta,
+                    gamma,
+                );
                 let diff_a = ((diffuse >> 24) & 0xff) as f32;
                 let texel = if t.tex_addr != 0 {
                     // rho is the texel-space UV derivative magnitude, needed
@@ -4610,23 +4634,8 @@ fn rasterize(
                 one * a.v + ti * b.v
             };
 
-            let shade = |pick: &dyn Fn(&RhwVertex) -> u32| {
-                if t.flat_shade {
-                    pick(&a)
-                } else {
-                    let ch = |shift: u32| {
-                        (one * ((pick(&a) >> shift) & 0xff) as f32
-                            + ti * ((pick(&b) >> shift) & 0xff) as f32)
-                            as u32
-                    };
-                    (ch(24).min(255) << 24)
-                        | (ch(16).min(255) << 16)
-                        | (ch(8).min(255) << 8)
-                        | ch(0).min(255)
-                }
-            };
-            let diffuse = shade(&|v: &RhwVertex| v.diffuse);
-            let specular = shade(&|v: &RhwVertex| v.specular);
+            let diffuse = shade2(t.flat_shade, a.diffuse, b.diffuse, one, ti);
+            let specular = shade2(t.flat_shade, a.specular, b.specular, one, ti);
             let diff_a = ((diffuse >> 24) & 0xff) as f32;
             let texel = if t.tex_addr != 0 {
                 // A one-pixel line has no cross direction for a mip
