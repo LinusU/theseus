@@ -1270,7 +1270,10 @@ pub mod IDirect3DDevice7 {
                 let Some(buf) = ctx.memory.bytes.get_mut(addr as usize..end) else {
                     return;
                 };
-                let k = if total >= 128 * 1024 {
+                // A fill is a memset — ~40µs for a whole 640x480 surface.
+                // Banding pays the pool's wake+join latency (~ms), so it
+                // only wins when the serial pass would take far longer.
+                let k = if total >= 16 * 1024 * 1024 {
                     ENV_KNOBS.par_threads.clamp(1, MAX_BANDS)
                 } else {
                     1
@@ -3656,7 +3659,7 @@ fn mip_pick(t: &RastTargets, base: (u32, u32, u32), rho: f32) -> (u32, u32, u32,
 /// buffer writes stay scalar per lane since NEON has no gather and
 /// `PixMem` is byte-addressed.
 #[cfg(target_arch = "aarch64")]
-mod neon {
+pub(crate) mod neon {
     use super::*;
     use core::arch::aarch64::*;
 
@@ -3732,6 +3735,43 @@ mod neon {
         unsafe { vst1q_s32(a.as_mut_ptr(), t4) };
         let a = a.map(|t| addr_index(t, n, mode) as i32);
         unsafe { vld1q_s32(a.as_ptr()) }
+    }
+
+    /// RGB565 → RGBA conversion, 8 pixels per iteration. Lane-identical
+    /// to the scalar `(r<<3|r>>2)` expansion — `vst4_u8` interleaves the
+    /// four channel vectors straight into RGBA order.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn conv_565(src: &[u8], dst: &mut [u8]) {
+        let n = src.len() / 2;
+        let (sp, dp) = (src.as_ptr() as *const u16, dst.as_mut_ptr());
+        let m5 = vdupq_n_u16(0x1f);
+        let a8 = vdup_n_u8(255);
+        unsafe {
+            let mut i = 0;
+            while i + 8 <= n {
+                let v = vld1q_u16(sp.add(i));
+                let r = vshrq_n_u16(v, 11);
+                let g = vandq_u16(vshrq_n_u16(v, 5), vdupq_n_u16(0x3f));
+                let b = vandq_u16(v, m5);
+                let px = uint8x8x4_t(
+                    vmovn_u16(vorrq_u16(vshlq_n_u16(r, 3), vshrq_n_u16(r, 2))),
+                    vmovn_u16(vorrq_u16(vshlq_n_u16(g, 2), vshrq_n_u16(g, 4))),
+                    vmovn_u16(vorrq_u16(vshlq_n_u16(b, 3), vshrq_n_u16(b, 2))),
+                    a8,
+                );
+                vst4_u8(dp.add(i * 4), px);
+                i += 8;
+            }
+            for k in i..n {
+                let v = *sp.add(k) as u32;
+                let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
+                let o = dp.add(k * 4);
+                *o = (r << 3 | r >> 2) as u8;
+                *o.add(1) = (g << 2 | g >> 4) as u8;
+                *o.add(2) = (b << 3 | b >> 2) as u8;
+                *o.add(3) = 255;
+            }
+        }
     }
 
     /// Per-triangle constants for `run`, built once when the draw's state
@@ -5454,9 +5494,10 @@ const PLAN_MOD: usize = 32;
 pub(crate) const MAX_BANDS: usize = 16;
 
 /// A generic band job published to the pool instead of a raster claim:
-/// workers run `f(ctx, band)` for band in 1..=nworkers while the caller
-/// runs band 0. The ctx pointer must stay valid until `pending` drains —
-/// the same contract the raster publish uses for its slices.
+/// `f(ctx, band)` runs once per band in 0..nbands, claimed by whoever
+/// wakes first — workers and the publisher share the counter. The ctx
+/// pointer must stay valid until `inflight` drains — the same contract
+/// the raster publish uses for its slices.
 type BandJob = unsafe fn(usize, usize);
 
 /// A persistent raster pool and streaming scheduler. `rasterize` appends
@@ -5528,8 +5569,14 @@ struct JobShared {
     epoch: u64,
     f: Option<BandJob>,
     ctx: usize,
-    /// Workers that have not yet finished the current job.
-    pending: usize,
+    /// Next unclaimed band index; both workers and the publisher claim
+    /// from it, so a job self-completes even if some workers are still
+    /// waking up.
+    next: usize,
+    nbands: usize,
+    /// Bands currently executing on workers (the publisher's own claims
+    /// run synchronously and aren't counted).
+    inflight: usize,
 }
 
 impl RasterPool {
@@ -5573,7 +5620,9 @@ fn raster_pool() -> &'static RasterPool {
                 epoch: 0,
                 f: None,
                 ctx: 0,
-                pending: 0,
+                next: 0,
+                nbands: 0,
+                inflight: 0,
             }),
             job_epoch: AtomicU64::new(0),
             park: Mutex::new(0),
@@ -5678,7 +5727,7 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
                 {
                     let ctx = j.ctx;
                     seen = j.epoch;
-                    Some((f, ctx))
+                    Some((f, ctx, j.epoch))
                 } else {
                     // The job already ran to completion — mark it seen
                     // so the epoch check stops firing.
@@ -5686,17 +5735,37 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
                     None
                 }
             };
-            if let Some((f, ctx)) = job {
+            if let Some((f, ctx, epoch)) = job {
                 let t0 = std::time::Instant::now();
-                // SAFETY: the publisher stays in `run_bands` until
-                // `pending` reaches zero, so ctx outlives this call.
-                unsafe { f(ctx, band as usize) };
-                let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
-                j.pending -= 1;
-                if j.pending == 0 {
-                    pool.job_done.notify_one();
+                // Claim bands until the counter runs out — whoever wakes
+                // first does the work, so a slow wake can't stall the
+                // publisher. `inflight` covers a claimed band until its
+                // `f` returns, so the publisher's join can't drop `ctx`
+                // while it runs. The epoch check stops this worker
+                // claiming a NEW job's band with the OLD job's ctx if a
+                // publish lands between the snapshot and the claim.
+                loop {
+                    let b = {
+                        let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+                        if j.epoch != epoch || j.next >= j.nbands {
+                            None
+                        } else {
+                            let b = j.next;
+                            j.next += 1;
+                            j.inflight += 1;
+                            Some(b)
+                        }
+                    };
+                    let Some(b) = b else { break };
+                    // SAFETY: the publisher stays in `run_bands` until
+                    // `inflight` reaches zero, so ctx outlives this call.
+                    unsafe { f(ctx, b) };
+                    let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+                    j.inflight -= 1;
+                    if j.inflight == 0 {
+                        pool.job_done.notify_one();
+                    }
                 }
-                drop(j);
                 pool.band_ns[band as usize]
                     .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -5708,6 +5777,20 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
             run_class(pool, band as u8, s, m, Some(&mut seen));
             pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             continue;
+        }
+        // A flip-time band job typically lands tens of µs after the
+        // drain that precedes it, and a parked wake costs far more —
+        // spin briefly so the imminent job is caught without the
+        // sleep/wake round trip. `has_claimable` scans all 32 classes,
+        // so it polls every 32nd iteration rather than every spin.
+        let spin = std::time::Instant::now();
+        let mut spin_n = 0u32;
+        while spin.elapsed() < std::time::Duration::from_micros(400)
+            && pool.job_epoch.load(Ordering::Acquire) <= seen
+            && !(spin_n.is_multiple_of(32) && pool.has_claimable())
+        {
+            spin_n += 1;
+            std::hint::spin_loop();
         }
         // Park — serialized with the producer's notify under `park`, so
         // a wakeup can't slip between the work recheck and the wait.
@@ -5731,7 +5814,9 @@ pub(crate) fn run_bands(job: BandJob, ctx: usize) {
         let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
         j.f = Some(job);
         j.ctx = ctx;
-        j.pending = pool.nworkers;
+        j.next = 0;
+        j.nbands = pool.nworkers + 1;
+        j.inflight = 0;
         j.epoch += 1;
         pool.job_epoch.store(j.epoch, Ordering::Release);
     }
@@ -5739,11 +5824,29 @@ pub(crate) fn run_bands(job: BandJob, ctx: usize) {
         let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
         pool.go.notify_all();
     }
-    // SAFETY: ctx outlives this call — the join below waits for every
-    // worker to report done before returning.
-    unsafe { job(ctx, 0) };
+    // Claim bands the same way workers do — if a worker is still waking
+    // up, its share gets done here instead of stalling the join on a
+    // sleeping thread.
+    loop {
+        let b = {
+            let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
+            if j.next >= j.nbands {
+                None
+            } else {
+                let b = j.next;
+                j.next += 1;
+                Some(b)
+            }
+        };
+        let Some(b) = b else { break };
+        // SAFETY: ctx is owned by this call's caller and outlives the
+        // join below.
+        unsafe { job(ctx, b) };
+    }
+    // Join the bands a worker managed to claim before the counter ran
+    // out; each stays in `inflight` until its `f` returns.
     let mut j = pool.job.lock().unwrap_or_else(|e| e.into_inner());
-    while j.pending != 0 {
+    while j.inflight > 0 {
         j = pool.job_done.wait(j).unwrap_or_else(|e| e.into_inner());
     }
     j.f = None;
@@ -7843,6 +7946,32 @@ mod tests {
             let mut out = [0u16; 4];
             unsafe { vst1_u16(out.as_mut_ptr(), v) };
             assert_eq!(out[0] as u32, p / 255, "div255 {p}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_conv_565_matches_the_scalar_expansion_for_every_pixel() {
+        // Exhaustive over all 2^16 inputs, including the <8-wide tail.
+        let mut src = Vec::with_capacity(65536 * 2);
+        for v in 0..65536u32 {
+            src.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+        let mut dst = vec![0u8; 65536 * 4];
+        unsafe { neon::conv_565(&src, &mut dst) };
+        for v in 0..65536u32 {
+            let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
+            let o = &dst[v as usize * 4..][..4];
+            assert_eq!(
+                o,
+                &[
+                    (r << 3 | r >> 2) as u8,
+                    (g << 2 | g >> 4) as u8,
+                    (b << 3 | b >> 2) as u8,
+                    255
+                ],
+                "conv {v:#06x}"
+            );
         }
     }
 

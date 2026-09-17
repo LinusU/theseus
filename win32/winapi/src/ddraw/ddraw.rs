@@ -485,7 +485,20 @@ impl Surface {
                 } else {
                     ([[0u8; 256]; 4], [0; 4])
                 };
+                // The common RGB565/no-alpha framebuffer takes a NEON
+                // path (~8 px/iter); LUT covers other masked layouts.
+                #[cfg(target_arch = "aarch64")]
+                let is565 = masked
+                    && pf.dwRBitMask == 0xF800
+                    && pf.dwGBitMask == 0x07E0
+                    && pf.dwBBitMask == 0x001F
+                    && pf.dwRGBAlphaBitMask == 0;
                 let conv = |src: &[u8], dst: &mut [u8]| {
+                    #[cfg(target_arch = "aarch64")]
+                    if is565 {
+                        unsafe { super::d3d7::neon::conv_565(src, dst) };
+                        return;
+                    }
                     if lut_ok {
                         for (pixel, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
                             let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
@@ -515,10 +528,10 @@ impl Surface {
                         }
                     }
                 };
-                // Big surfaces (the 640x480 back buffer every flip) are a
-                // uniform pixel map — split rows across the band-worker
-                // count. Small texture uploads stay serial.
-                let k = if pixels.len() >= 128 * 1024 {
+                // The conv is ~2ns/px NEON; the pool's wake+join latency
+                // (~ms) only pays off when the serial pass would take far
+                // longer, so only genuinely huge surfaces band.
+                let k = if pixels.len() >= 4 * 1024 * 1024 {
                     crate::ddraw::d3d7::ENV_KNOBS
                         .par_threads
                         .clamp(1, crate::ddraw::d3d7::MAX_BANDS)

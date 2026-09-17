@@ -1088,3 +1088,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: `blit_copy` remainder (~14%: surface_src_color_key probes +
   `blt_fast` overhead) and the per-flip `flush_raster` wake broadcast
   (~4.6%).
+- 2026-09-17 serial small jobs + NEON conv + shared band claiming:
+  What: a fresh profile showed `to_rgba`'s `run_bands` join wait ~20-36%
+  of the main thread — but per-band conversion work was only ~50-800µs,
+  so the cost was pool wake+join latency, not pixel math. Three changes:
+  (1) `JobShared` moves from fixed worker-band assignment to a shared
+  `next`/`inflight` counter — the publisher and workers claim bands
+  cooperatively, so a worker that wakes late no longer stalls the join
+  on its fixed band; claims are epoch-guarded so a late worker can't
+  run a stale job's `ctx` (that race segfaulted before the guard).
+  (2) `to_rgba`'s RGB565 case gets a NEON `conv_565` (8 px/iter via
+  `vst4_u8`, lane-identical to the scalar expansion — verified
+  exhaustively over all 2^16 inputs). (3) Both bulk paths only band
+  when genuinely large — `to_rgba` at >=4MB src (640x480 NEON conv is
+  ~205µs serial, cheaper than the ~ms join) and `Clear`'s whole-surface
+  fill at >=16MB (a 614KB memset is ~40µs serial vs the ~1-2ms wake).
+  Workers also spin-poll ~400µs before parking so a job landing right
+  after a drain is caught without a sleep/wake round trip. Repro:
+  London roam (`0x28@15000,0x0d@17500` + cruise clicks) -> in-race
+  71.6 -> 86.2 flips/s. In-race frame verified (London street, cab,
+  HUD minimap all correct). Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `win32/winapi/src/ddraw/ddraw.rs` + `neon_conv_565` exhaustive test.
+  Check: `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: guest `call32_x86` (~74% of main) dominates;
+  remaining host costs are `blt_fast`/`blit_copy` and the Clear fill
+  raster pass at flush.
