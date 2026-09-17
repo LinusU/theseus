@@ -923,3 +923,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1
   files, clippy+test winapi, build mm2, whitespace)`. Next: scalar
   trims or guest-side profile if the rasterizer share has dropped.
+- 2026-09-17 masked SIMD tail + division-free row solve: What: the
+  FastSpan chunk loop now runs `px <= px_hi` with the excess lanes of
+  the last chunk masked off, so fast spans never drop into the scalar
+  tail; and the per-row inside-interval solve is now `slope*py + intc`
+  bound lines precomputed per triangle (3 reciprocals per tri instead
+  of ~6 divides per row — the old edge-scan crossings and the weight
+  solve were the same lines computed twice). Repro: same London roam;
+  in-race ~40-54 flips/s vs ~40-50 before — within noise, but the work
+  removed is real (~6 divides + edge scan per row). Bound rounding vs
+  the old per-row division is the same ~1ulp boundary-ambiguity class.
+  In-race frame dump at flip 36000 verified clean (cab, headlight
+  additive pass, minimap). Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: profile shows workers ~47% parked at flush joins
+  and ~45% of main in guest `call32_x86` — remaining raster share is
+  per-tri setup and the join structure itself.

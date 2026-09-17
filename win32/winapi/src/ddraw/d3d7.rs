@@ -3684,10 +3684,11 @@ mod neon {
 
     impl FastSpan<'_> {
         /// Rasterize the inside interval `[px_lo, px_hi]` of scanline `py`
-        /// four pixels at a time and return the first unprocessed pixel
-        /// (the scalar loop finishes the tail). `w0b`/`w1b` and the `_b`
-        /// bases are the interpolated values at `px_lo`, exactly as the
-        /// scalar loop computes them.
+        /// four lanes at a time — the last chunk masks its excess lanes,
+        /// so the returned pixel is always past `px_hi` (the scalar loop
+        /// sees an empty range). `w0b`/`w1b` and the `_b` bases are the
+        /// interpolated values at `px_lo`, exactly as the scalar loop
+        /// computes them.
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "neon")]
         pub(super) unsafe fn run(
@@ -3746,7 +3747,11 @@ mod neon {
             let zwrite_on = t.zwrite != 0;
 
             let mut px = px_lo;
-            while px + 3 <= px_hi {
+            // The last partial chunk runs with the excess lanes masked —
+            // cheaper than paying the full scalar pixel path for 1-3
+            // tail pixels.
+            while px <= px_hi {
+                let lane_ok = vcleq_s32(vaddq_s32(vdupq_n_s32(px), iota_i), vdupq_n_s32(px_hi));
                 let dxf = vaddq_f32(vdupq_n_f32((px - px_lo) as f32), iota);
                 let w0v = vaddq_f32(vdupq_n_f32(w0b), vmulq_f32(dxf, dw0dx_v));
                 let w1v = vaddq_f32(vdupq_n_f32(w1b), vmulq_f32(dxf, dw1dx_v));
@@ -3769,14 +3774,14 @@ mod neon {
                 // z the whole block collapses to an all-pass mask.
                 let pxv = vaddq_s32(vdupq_n_s32(px), iota_i);
                 let zin = if zrow_ok {
-                    vcltq_u32(vreinterpretq_u32_s32(pxv), zw)
+                    vandq_u32(vcltq_u32(vreinterpretq_u32_s32(pxv), zw), lane_ok)
                 } else {
                     vdupq_n_u32(0)
                 };
                 let mut zf = vdupq_n_u32(0);
                 let mut zcur_v = vdupq_n_u32(0);
                 let mut zin_a = [0u32; 4];
-                let mut pass = vdupq_n_u32(u32::MAX);
+                let mut pass = lane_ok;
                 if zrow_ok {
                     let znum = vaddq_f32(
                         vaddq_f32(vmulq_f32(alpha, az), vmulq_f32(beta, bz)),
@@ -3812,7 +3817,7 @@ mod neon {
                         _ => vdupq_n_u32(u32::MAX),
                     };
                     // Proceed where !z_in or the test passed.
-                    pass = vorrq_u32(vmvnq_u32(zin), zpass);
+                    pass = vandq_u32(vorrq_u32(vmvnq_u32(zin), zpass), lane_ok);
                 }
 
                 // Perspective or affine texture coordinates per lane.
@@ -5440,6 +5445,43 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         // reciprocal per triangle replaces a divide per weight.
         let inv_area = 1.0 / area;
 
+        // The span on each scanline is bounded by the weights' zero
+        // crossings, which are affine in the row: weight w_i crosses at
+        // px_i(py) = -(w_i_const + 0.5*dw_i_dx + dw_i_dy*py_f)/dw_i_dx.
+        // Reciprocals are per-triangle, so the per-row solve is one fma
+        // per bound. A dw_i_dx == 0 constraint is x-independent — it
+        // voids the row when sgn*w_i < 0 (flat). `sgn` normalizes the
+        // inside direction for counter-clockwise (negative-area) tris.
+        let sgn = if area >= 0.0 { 1.0f32 } else { -1.0 };
+        let dw2dx = -(dw0dx + dw1dx);
+        let dw2dy = -(dw0dy + dw1dy);
+        let w2_const = area - w0_const - w1_const;
+        // (w_const + 0.5*dw_dx, dw_dy, 1/dw_dx) per bound direction.
+        let mut blo = [(0.0f32, 0.0f32, 0.0f32); 3];
+        let mut bhi = [(0.0f32, 0.0f32, 0.0f32); 3];
+        // x-independent constraints: (sgn*w_const, sgn*dw_dy).
+        let mut flat = [(0.0f32, 0.0f32); 3];
+        let (mut nlo, mut nhi, mut nfl) = (0usize, 0usize, 0usize);
+        for &(wc, ddx, ddy) in &[
+            (w0_const, dw0dx, dw0dy),
+            (w1_const, dw1dx, dw1dy),
+            (w2_const, dw2dx, dw2dy),
+        ] {
+            if ddx == 0.0 {
+                flat[nfl] = (sgn * wc, sgn * ddy);
+                nfl += 1;
+            } else {
+                let b = (wc + 0.5 * ddx, ddy, 1.0 / ddx);
+                if sgn * ddx > 0.0 {
+                    blo[nlo] = b;
+                    nlo += 1;
+                } else {
+                    bhi[nhi] = b;
+                    nhi += 1;
+                }
+            }
+        }
+
         // Texel-space uv derivatives for the mip/filter choice. The
         // barycentric weights are affine in x/y, so attribute gradients
         // are constant across the triangle: d(attr)/dx =
@@ -5597,62 +5639,38 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
             let zrow = zbuf_addr.wrapping_add(py as u32 * zstride);
             let rtrow = t.rt_addr.wrapping_add(py as u32 * stride);
 
-            // Scanline bounds from the triangle/edge crossings.
-            let mut span_lo = f32::INFINITY;
-            let mut span_hi = f32::NEG_INFINITY;
-            for [x1, y1, x2, y2] in [
-                [a.x, a.y, b.x, b.y],
-                [b.x, b.y, c.x, c.y],
-                [c.x, c.y, a.x, a.y],
-            ] {
-                if (y1 <= py_f) == (y2 <= py_f) {
-                    continue;
-                }
-                let xi = x1 + (py_f - y1) * (x2 - x1) / (y2 - y1);
-                span_lo = span_lo.min(xi);
-                span_hi = span_hi.max(xi);
+            // Inside interval from the per-triangle bound lines: one fma
+            // per constraint, then quantize and clip to the target. The
+            // bound estimate carries ~2ulp of rounding vs the true
+            // crossing — the same class of boundary ambiguity the old
+            // per-row division had — and the weight test below stays the
+            // authority on which boundary pixels are covered.
+            let mut lo = f32::NEG_INFINITY;
+            let mut hi = f32::INFINITY;
+            for &(wc, ddy, invx) in blo.iter().take(nlo) {
+                lo = lo.max(-(wc + ddy * py_f) * invx);
             }
-            // A one-pixel margin keeps the inclusive edge test
-            // authoritative at the span boundaries.
-            let xs = ((span_lo - 0.5).floor() as i32 - 1).max(min_x);
-            let xe = ((span_hi - 0.5).ceil() as i32 + 1).min(max_x);
-            if xs >= xe {
+            for &(wc, ddy, invx) in bhi.iter().take(nhi) {
+                hi = hi.min(-(wc + ddy * py_f) * invx);
+            }
+            let mut covered = lo <= hi;
+            for &(wc, ddy) in flat.iter().take(nfl) {
+                covered &= wc + ddy * py_f >= 0.0;
+            }
+            let px_lo = (lo.ceil() as i32).max(min_x);
+            let px_hi = (hi.floor() as i32).min(max_x - 1);
+            if px_lo > px_hi || !covered {
                 continue;
             }
 
-            // Edge functions at the first pixel center, stepped across the
-            // span by their constant x-derivatives.
-            let mut w0 = dw0dx * (xs as f32 + 0.5) + dw0dy * py_f + w0_const;
-            let mut w1 = dw1dx * (xs as f32 + 0.5) + dw1dy * py_f + w1_const;
-            // The inside set of a row is an interval — each weight is
-            // linear in dx = px - xs, so solve the crossings once instead
-            // of testing and stepping through every pixel.
-            let sgn = if area >= 0.0 { 1.0f32 } else { -1.0 };
-            let mut dlo = 0.0f32;
-            let mut dhi = (xe - xs - 1) as f32;
-            for (c, k) in [
-                (w0 * sgn, dw0dx * sgn),
-                (w1 * sgn, dw1dx * sgn),
-                ((area - w0 - w1) * sgn, -(dw0dx + dw1dx) * sgn),
-            ] {
-                if k > 0.0 {
-                    dlo = dlo.max(-c / k);
-                } else if k < 0.0 {
-                    dhi = dhi.min(-c / k);
-                } else if c < 0.0 {
-                    dhi = -1.0;
-                }
-            }
-            let px_lo = xs + (dlo.ceil() as i32).max(0);
-            let px_hi = xs + (dhi.floor() as i32).min(xe - xs - 1);
-            // Attribute values at the first inside pixel. Every
+            // Edge functions at the first inside pixel, evaluated
+            // directly rather than stepped from a scan bound. Every
             // interpolated quantity is affine in x, so the pixel loop
             // evaluates `base + dx * grad` per pixel — the same one-fma
             // cost as stepping an accumulator, but without cross-pixel
             // rounding drift (and it is the form SIMD lanes evaluate).
-            let dxb = (px_lo - xs) as f32;
-            w0 += dxb * dw0dx;
-            w1 += dxb * dw1dx;
+            let w0 = dw0dx * (px_lo as f32 + 0.5) + dw0dy * py_f + w0_const;
+            let w1 = dw1dx * (px_lo as f32 + 0.5) + dw1dy * py_f + w1_const;
             let a0 = w0 * inv_area;
             let b0 = w1 * inv_area;
             let g0 = 1.0 - a0 - b0;
@@ -5678,7 +5696,8 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
             #[cfg(target_arch = "aarch64")]
             if let Some(fs) = &fast {
                 // SAFETY: the kernel writes only this row's pixels within
-                // the solved span, through the same bounded `PixMem`.
+                // the solved span, through the same bounded `PixMem`, and
+                // returns past px_hi so the scalar loop tail stays empty.
                 px = unsafe {
                     fs.run(
                         px_lo,
