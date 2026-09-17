@@ -4192,6 +4192,9 @@ fn rasterize(
         let dw1dy = a.x - c.x;
         let w0_const = b.x * c.y - c.x * b.y;
         let w1_const = c.x * a.y - a.x * c.y;
+        // Every covered pixel normalizes its edge weights by area; one
+        // reciprocal per triangle replaces a divide per weight.
+        let inv_area = 1.0 / area;
 
         for py in min_y..max_y {
             let py_f = py as f32 + 0.5;
@@ -4227,9 +4230,9 @@ fn rasterize(
             for px in xs..xe {
                 // Barycentric weights using sub-triangle areas.
                 let w2 = area - w0 - w1;
-                let alpha = w0 / area;
-                let beta = w1 / area;
-                let gamma = w2 / area;
+                let alpha = w0 * inv_area;
+                let beta = w1 * inv_area;
+                let gamma = w2 * inv_area;
                 let inside = w0 * area >= 0.0 && w1 * area >= 0.0 && w2 * area >= 0.0;
                 w0 += dw0dx;
                 w1 += dw1dx;
@@ -4246,15 +4249,17 @@ fn rasterize(
                 // Perspective-correct texture coordinate interpolation.
                 let w_sum = alpha * a.w + beta * b.w + gamma * c.w;
                 let persp = t.tex_addr != 0 && w_sum != 0.0;
-                let u = if persp {
-                    (alpha * a.u_w + beta * b.u_w + gamma * c.u_w) / w_sum
+                let (u, v) = if persp {
+                    let inv_w = 1.0 / w_sum;
+                    (
+                        (alpha * a.u_w + beta * b.u_w + gamma * c.u_w) * inv_w,
+                        (alpha * a.v_w + beta * b.v_w + gamma * c.v_w) * inv_w,
+                    )
                 } else {
-                    alpha * a.u + beta * b.u + gamma * c.u
-                };
-                let v = if persp {
-                    (alpha * a.v_w + beta * b.v_w + gamma * c.v_w) / w_sum
-                } else {
-                    alpha * a.v + beta * b.v + gamma * c.v
+                    (
+                        alpha * a.u + beta * b.u + gamma * c.u,
+                        alpha * a.v + beta * b.v + gamma * c.v,
+                    )
                 };
 
                 // Source color and alpha through the stage-0 texture-stage
@@ -4297,17 +4302,18 @@ fn rasterize(
                         // d(uv)/dx and d(uv)/dy: re-evaluate the barycentrics
                         // one pixel right and one down (w0/w1 were already
                         // stepped in x, so step them back for the y probe).
-                        let alpha2 = w0 / area;
-                        let beta2 = w1 / area;
-                        let alpha3 = (w0 - dw0dx + dw0dy) / area;
-                        let beta3 = (w1 - dw1dx + dw1dy) / area;
+                        let alpha2 = w0 * inv_area;
+                        let beta2 = w1 * inv_area;
+                        let alpha3 = (w0 - dw0dx + dw0dy) * inv_area;
+                        let beta3 = (w1 - dw1dx + dw1dy) * inv_area;
                         let uv_at = |al: f32, be: f32| {
                             let ga = 1.0 - al - be;
                             if persp {
                                 let w = al * a.w + be * b.w + ga * c.w;
+                                let iw = 1.0 / w;
                                 (
-                                    (al * a.u_w + be * b.u_w + ga * c.u_w) / w,
-                                    (al * a.v_w + be * b.v_w + ga * c.v_w) / w,
+                                    (al * a.u_w + be * b.u_w + ga * c.u_w) * iw,
+                                    (al * a.v_w + be * b.v_w + ga * c.v_w) * iw,
                                 )
                             } else {
                                 (
@@ -4578,11 +4584,12 @@ fn rasterize(
         // One sample per pixel along the longer axis; the cap keeps a
         // degenerate coordinate from turning into an unbounded loop.
         let steps = (span.ceil() as i64).clamp(0, 1 << 16);
+        let inv_steps = if steps == 0 { 0.0 } else { 1.0 / steps as f32 };
         for i in 0..=steps {
             let ti = if steps == 0 {
                 t0
             } else {
-                t0 + (t1 - t0) * (i as f32 / steps as f32)
+                t0 + (t1 - t0) * (i as f32 * inv_steps)
             };
             let px = (a.x + dx * ti).round() as i32;
             let py = (a.y + dy * ti).round() as i32;

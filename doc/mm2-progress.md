@@ -505,3 +505,14 @@ Suspects worth a look when the backlog is otherwise blocked:
   1 files, clippy+test winapi, build mm2, whitespace)`. Next:
   interpolate barycentric weights incrementally per pixel (drop the
   per-pixel divides), or windowed pacing recheck.
+- 2026-09-17 per-pixel divides -> per-triangle/per-pixel reciprocals:
+  What: each covered pixel divided three edge weights by `area` (plus
+  4 more in the mip `rho` probe) and two texcoords by `w_sum`. Now one
+  `inv_area` per triangle, one `inv_w` per pixel, and `inv_steps` per
+  segment. `x*(1/d)` is IEEE-equivalent to `x/d` up to 1ulp, including
+  the inf/nan behavior at d==0. Repro: headless blitz -> in-race
+  ~170-200/s -> ~185-205/s; menus ~630-710/s. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: re-profile —
+  guest execution should now dominate; the remaining host costs are
+  Flip's 565->RGBA convert+upload and `Clear`.
