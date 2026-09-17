@@ -152,6 +152,16 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 solve the inside interval instead of per-pixel tests: What:
+  each weight is linear in dx = px - xs, so the row's inside set is a
+  single interval; solve the three zero-crossings once per row, rebase
+  the nine accumulators with one multiply each, and drop the per-pixel
+  inside check, the entered/break scan, and stepping through rejected
+  pixels. Repro: London roam frame dump identical (edge crossings
+  preserved); within ~30% run noise on flips/s but strictly less work
+  per span. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: SIMD span shading remains the large raster lever.
 - 2026-09-17 multiply-mix maps + narrower depth-read liveness: What: (a)
   the per-draw state maps (`Device::render_states`,
   `texture_stage_states`, `textures`, `transforms`, `lights*`,

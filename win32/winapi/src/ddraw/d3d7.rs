@@ -5010,8 +5010,32 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
             // span by their constant x-derivatives.
             let mut w0 = dw0dx * (xs as f32 + 0.5) + dw0dy * py_f + w0_const;
             let mut w1 = dw1dx * (xs as f32 + 0.5) + dw1dy * py_f + w1_const;
-            // Interpolated attributes at the first pixel, then stepped by
-            // their gradients alongside the edge functions.
+            // The inside set of a row is an interval — each weight is
+            // linear in dx = px - xs, so solve the crossings once instead
+            // of testing and stepping through every pixel.
+            let sgn = if area >= 0.0 { 1.0f32 } else { -1.0 };
+            let mut dlo = 0.0f32;
+            let mut dhi = (xe - xs - 1) as f32;
+            for (c, k) in [
+                (w0 * sgn, dw0dx * sgn),
+                (w1 * sgn, dw1dx * sgn),
+                ((area - w0 - w1) * sgn, -(dw0dx + dw1dx) * sgn),
+            ] {
+                if k > 0.0 {
+                    dlo = dlo.max(-c / k);
+                } else if k < 0.0 {
+                    dhi = dhi.min(-c / k);
+                } else if c < 0.0 {
+                    dhi = -1.0;
+                }
+            }
+            let px_lo = xs + (dlo.ceil() as i32).max(0);
+            let px_hi = xs + (dhi.floor() as i32).min(xe - xs - 1);
+            // Interpolated attributes at the first inside pixel, rebased by
+            // one multiply per accumulator, then stepped by their gradients.
+            let dxb = (px_lo - xs) as f32;
+            w0 += dxb * dw0dx;
+            w1 += dxb * dw1dx;
             let a0 = w0 * inv_area;
             let b0 = w1 * inv_area;
             let g0 = 1.0 - a0 - b0;
@@ -5024,14 +5048,12 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
             let mut dfg = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
             let mut dfb = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
             let mut dfa = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
-            let mut entered = false;
-            for px in xs..xe {
+            for px in px_lo..=px_hi {
                 // Barycentric weights using sub-triangle areas.
                 let w2 = area - w0 - w1;
                 let alpha = w0 * inv_area;
                 let beta = w1 * inv_area;
                 let gamma = w2 * inv_area;
-                let inside = w0 * area >= 0.0 && w1 * area >= 0.0 && w2 * area >= 0.0;
                 w0 += dw0dx;
                 w1 += dw1dx;
                 wsum += g_wsum;
@@ -5043,15 +5065,6 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
                 dfg += g_diff.1;
                 dfb += g_diff.2;
                 dfa += g_diff.3;
-                if !inside {
-                    // Coverage on a scanline is contiguous; nothing further
-                    // right can re-enter the triangle.
-                    if entered {
-                        break;
-                    }
-                    continue;
-                }
-                entered = true;
 
                 // Depth is interpolated and tested up front so a z-fail
                 // skips the texture fetch and shading below. The z-write
