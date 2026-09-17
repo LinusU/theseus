@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 parallel-scanline rasterizer attempt (reverted): What:
+  rebuilt the pixel loops on a shared `&[AtomicU8]` view (Relaxed = plain
+  ld/st on arm64) plus a persistent condvar pool that fans one triangle's
+  rows across workers, gated by THESEUS_PAR_RASTER. Repro: same London
+  roam -> serial ~11.7/s; refactored-serial ~10.4; pool 6w ~8.6, 2w
+  ~10.1; scope-spawn ~10.5. Net: every variant at or below serial — the
+  per-triangle work (~50-150us) is too fine-grained for dispatch+wake
+  latency, and framebuffer/texture traffic is shared-memory bound anyway.
+  Reverted to e485a726; kept on disk as reference only in this note.
+  Check: n/a (no commit of the experiment). Next: VB-path vertex fetch
+  (~19% of thread samples under DrawIndexedPrimitiveVB) — batch the
+  per-field Memory::read calls into one slice read.
+
 - 2026-09-17 texel-decode LUT + windowed pacing recheck: What:
   `decode_texel` became a per-tap `TEXEL_DECODE[fmt][word]` lookup
   (heap-built 1MB LazyLock<Vec>; the inlined per-format matcher had been
