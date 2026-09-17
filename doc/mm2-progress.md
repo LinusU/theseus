@@ -152,6 +152,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 persistent band pool + adaptive row partition: What: the
+  per-flush `thread::scope` spawn (~5 pthreads per drain) is now a
+  condvar-parked worker pool, and the static `y % k` stripe became a
+  128-slot row-owner map rebalanced each flush from measured per-band
+  times — a band scheduled onto an efficiency core is dealt fewer slots
+  next flush, ending the ~10 ms join-straggler park the static split
+  paid. `THESEUS_FLUSH_PROF=1` logs band0/join/per-band µs every 300
+  drains. Output is partition-invariant (a row's commands still run in
+  order on its single owner), so the map can never change a pixel.
+  Repro: London roam headless -> in-race slope ~24-30/s -> ~37/s; frame
+  dump clean. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: the flush is now work-bound (~85 ms serial raster
+  per frame over ~5.7 effective cores) — further wins need less
+  per-pixel work (SIMD, early-z span culling) or guest/raster overlap.
 - 2026-09-17 per-pixel debug atomics -> per-band accumulation: What: the
   triangle/segment span loops ran `pixels_written.fetch_add`,
   `last_color.store`, and two probe-flag loads per covered pixel — a

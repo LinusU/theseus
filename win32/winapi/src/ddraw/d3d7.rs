@@ -10,8 +10,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 
 use runtime::*;
 
@@ -4388,7 +4388,7 @@ fn rasterize(
         }
     }
     if ENV_KNOBS.par_threads <= 1 {
-        render_band(&cmd, PixMem::new(ctx.memory.bytes), 0, 1);
+        render_band(&cmd, PixMem::new(ctx.memory.bytes), 0, &[0u8; PLAN_MOD]);
         finish_draw(&cmd);
         return;
     }
@@ -4461,16 +4461,146 @@ fn finish_draw(cmd: &DrawCmd) {
     }
 }
 
+/// Row-space granularity for band assignment: row `r` belongs to
+/// `owner[r & (PLAN_MOD - 1)]`, so the pattern repeats every PLAN_MOD
+/// scanlines and stays interleaved (a contiguous-band split left
+/// sky-heavy and street-heavy bands imbalanced).
+const PLAN_MOD: usize = 128;
+const MAX_BANDS: usize = 16;
+
+/// A persistent raster band pool. The first parallel flush spawns k-1
+/// workers that park on `go` between drains instead of paying a pthread
+/// spawn per flush. Single-producer: only the emulation thread calls
+/// `flush_raster`, and the published slices stay valid until `pending`
+/// hits zero because the drain waits for it.
+struct RasterPool {
+    sh: Mutex<PoolShared>,
+    go: Condvar,
+    done: Condvar,
+    /// Per-band wall time of the previous drain, written by each worker
+    /// (index = band); input to the next rebalance.
+    band_ns: [AtomicU64; MAX_BANDS],
+}
+
+struct PoolShared {
+    epoch: u64,
+    cmds: usize,
+    ncmds: usize,
+    bytes: usize,
+    nbytes: usize,
+    pending: usize,
+    /// `owner[r & (PLAN_MOD-1)]` = the band that renders row r of every
+    /// command this flush. Any partition renders identically (rows are
+    /// disjoint and a row's commands still run in order on its owner), so
+    /// rebalancing only changes which worker does what — never a pixel.
+    owner: [u8; PLAN_MOD],
+}
+
+fn raster_pool() -> &'static RasterPool {
+    static POOL: LazyLock<&'static RasterPool> = LazyLock::new(|| {
+        let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS);
+        let mut owner = [0u8; PLAN_MOD];
+        for (i, o) in owner.iter_mut().enumerate() {
+            *o = (i % k) as u8;
+        }
+        let pool: &'static RasterPool = Box::leak(Box::new(RasterPool {
+            sh: Mutex::new(PoolShared {
+                epoch: 0,
+                cmds: 0,
+                ncmds: 0,
+                bytes: 0,
+                nbytes: 0,
+                pending: 0,
+                owner,
+            }),
+            go: Condvar::new(),
+            done: Condvar::new(),
+            band_ns: Default::default(),
+        }));
+        for band in 1..k {
+            std::thread::spawn(move || band_worker(pool, band as i32));
+        }
+        pool
+    });
+    *POOL
+}
+
+/// One pool worker: waits for an epoch bump, renders the rows its owner
+/// map assigns it for every queued command, records its elapsed time,
+/// then reports done.
+fn band_worker(pool: &'static RasterPool, band: i32) {
+    let mut seen = 0u64;
+    loop {
+        let (cmd_ptr, ncmds, byte_ptr, nbytes, owner) = {
+            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            while sh.epoch == seen {
+                sh = pool.go.wait(sh).unwrap_or_else(|e| e.into_inner());
+            }
+            seen = sh.epoch;
+            (sh.cmds, sh.ncmds, sh.bytes, sh.nbytes, sh.owner)
+        };
+        // SAFETY: the flush that published these stays in `flush_raster`
+        // until `pending` reaches zero, so the slices outlive this pass.
+        let cmds = unsafe { std::slice::from_raw_parts(cmd_ptr as *const DrawCmd, ncmds) };
+        let bytes = unsafe { std::slice::from_raw_parts(byte_ptr as *const AtomicU8, nbytes) };
+        let m = PixMem { b: bytes };
+        let t0 = std::time::Instant::now();
+        for cmd in cmds {
+            render_band(cmd, m, band, &owner);
+        }
+        pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        sh.pending -= 1;
+        if sh.pending == 0 {
+            pool.done.notify_one();
+        }
+    }
+}
+
+/// Rebuild the row-owner map so each band's share tracks its measured
+/// speed: a band that landed on a slow core took longer last flush, so
+/// it is dealt fewer of the PLAN_MOD slots. Smooth weighted round-robin
+/// keeps the slots interleaved; every band keeps at least one.
+fn rebalance(sh: &mut PoolShared, band_ns: &[AtomicU64; MAX_BANDS], k: usize) {
+    let mut slots = [0u32; MAX_BANDS];
+    for &o in sh.owner.iter() {
+        slots[o as usize] += 1;
+    }
+    let mut speed = [0.0f32; MAX_BANDS];
+    let mut sum = 0.0f32;
+    for b in 0..k {
+        let t = band_ns[b].load(Ordering::Relaxed);
+        // A band with no sample yet (or a degenerate zero) keeps its
+        // current share rather than dividing by zero.
+        speed[b] = if t > 0 && slots[b] > 0 {
+            slots[b] as f32 / t as f32
+        } else {
+            1.0 / k as f32
+        };
+        sum += speed[b];
+    }
+    let mut deficit = [0.0f32; MAX_BANDS];
+    for o in sh.owner.iter_mut() {
+        let mut best = 0usize;
+        for b in 0..k {
+            deficit[b] += speed[b] / sum;
+            if deficit[b] > deficit[best] {
+                best = b;
+            }
+        }
+        *o = best as u8;
+        deficit[best] -= 1.0;
+    }
+}
+
 /// Drain the deferred raster queue, splitting each command's scanlines
-/// into stripes across worker threads (worker `b` owns rows `y % k == b`
-/// — interleaved rows keep cheap sky and expensive street-level work
-/// balanced, which contiguous bands did not). Every covered pixel
-/// belongs to exactly one worker, so the parallel result is identical to
-/// the serial draw order — the only shared writes stay within a worker's
-/// own rows. Runs before any host-side surface read or write and at
-/// every flip, the points where the guest could observe or mutate the
-/// render targets. A persistent barrier-parked pool was tried but its
-/// benchmark was contaminated, so the simple scoped spawn stays.
+/// across band workers by the row-owner map (rebalanced between flushes
+/// so slow cores take fewer rows). Every covered pixel belongs to
+/// exactly one worker, so the parallel result is identical to the serial
+/// draw order — the only shared writes stay within a worker's own rows.
+/// Runs before any host-side surface read or write and at every flip,
+/// the points where the guest could observe or mutate the render
+/// targets.
 pub(crate) fn flush_raster(mem: &mut Memory) {
     let mut cmds = Vec::new();
     std::mem::swap(&mut cmds, &mut d3d_state().raster_queue.borrow_mut());
@@ -4480,32 +4610,79 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         return;
     }
     let m = PixMem::new(mem.bytes);
-    let k = ENV_KNOBS.par_threads.max(1) as i32;
-    let cmds = &cmds;
-    std::thread::scope(|s| {
-        for b in 1..k {
-            s.spawn(move || {
-                for cmd in cmds {
-                    render_band(cmd, m, b, k);
+    let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS) as i32;
+    if k <= 1 {
+        let owner = [0u8; PLAN_MOD];
+        for cmd in &cmds {
+            render_band(cmd, m, 0, &owner);
+        }
+    } else {
+        let pool = raster_pool();
+        {
+            let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+            sh.cmds = cmds.as_ptr() as usize;
+            sh.ncmds = cmds.len();
+            sh.bytes = m.b.as_ptr() as usize;
+            sh.nbytes = m.b.len();
+            sh.pending = (k - 1) as usize;
+            sh.epoch += 1;
+        }
+        pool.go.notify_all();
+        let t0 = std::time::Instant::now();
+        let owner = pool.sh.lock().unwrap_or_else(|e| e.into_inner()).owner;
+        for cmd in &cmds {
+            render_band(cmd, m, 0, &owner);
+        }
+        let t_band = t0.elapsed();
+        pool.band_ns[0].store(t_band.as_nanos() as u64, Ordering::Relaxed);
+        let mut sh = pool.sh.lock().unwrap_or_else(|e| e.into_inner());
+        while sh.pending != 0 {
+            sh = pool.done.wait(sh).unwrap_or_else(|e| e.into_inner());
+        }
+        // THESEUS_FLUSH_PROF reports where drain time goes: band-0 render
+        // on the caller vs the join wait for the other bands.
+        if std::env::var("THESEUS_FLUSH_PROF").is_ok() {
+            static N: AtomicU32 = AtomicU32::new(0);
+            static BAND_NS: AtomicU32 = AtomicU32::new(0);
+            static JOIN_NS: AtomicU32 = AtomicU32::new(0);
+            let band = BAND_NS.fetch_add(t_band.as_nanos() as u32, Ordering::Relaxed)
+                + t_band.as_nanos() as u32;
+            let join = JOIN_NS.fetch_add(t0.elapsed().as_nanos() as u32, Ordering::Relaxed)
+                + t0.elapsed().as_nanos() as u32;
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_multiple_of(300) {
+                let times: Vec<u64> = pool.band_ns[..k as usize]
+                    .iter()
+                    .map(|a| a.load(Ordering::Relaxed) / 1000)
+                    .collect();
+                let mut shares = [0u32; MAX_BANDS];
+                for &o in sh.owner.iter() {
+                    shares[o as usize] += 1;
                 }
-            });
+                log::warn!(
+                    "flushprof n={n} band0={:.0}us join={:.0}us/flush bands={times:?}us shares={:?}",
+                    band as f32 / 300.0 / 1000.0,
+                    join as f32 / 300.0 / 1000.0,
+                    &shares[..k as usize],
+                );
+                BAND_NS.store(0, Ordering::Relaxed);
+                JOIN_NS.store(0, Ordering::Relaxed);
+            }
         }
-        for cmd in cmds {
-            render_band(cmd, m, 0, k);
-        }
-    });
-    for cmd in cmds {
+        rebalance(&mut sh, &pool.band_ns, k as usize);
+    }
+    for cmd in &cmds {
         finish_draw(cmd);
     }
 }
 
-/// Rasterize one queued command's scanline stripe into the shared
-/// guest-memory view: this worker owns the rows `y % k == band`. Rows
-/// interleave rather than forming contiguous bands so cheap (sky) and
-/// expensive (street-level) scanlines spread across workers evenly;
-/// identical inputs per worker keep each stripe's output equal to the
-/// serial render.
-fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
+/// Rasterize one queued command's owned scanlines into the shared
+/// guest-memory view: this worker renders the rows `owner` assigns to
+/// `band`. Rows interleave rather than forming contiguous bands so cheap
+/// (sky) and expensive (street-level) scanlines spread across workers
+/// evenly; identical inputs per worker keep each row's output equal to
+/// the serial render.
+fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, owner: &[u8; PLAN_MOD]) {
     let t = &*cmd.t;
     let (zbuf_addr, zbuf_mask, zstride, stride) =
         (cmd.zbuf_addr, cmd.zbuf_mask, cmd.zstride, cmd.stride);
@@ -4614,8 +4791,11 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
             grad(dva.3, dvb.3, dvc.3),
         );
 
-        let first_row = min_y + (band - min_y).rem_euclid(k);
-        for py in (first_row..max_y).step_by(k as usize) {
+        let band8 = band as u8;
+        for py in min_y..max_y {
+            if owner[(py as usize) & (PLAN_MOD - 1)] != band8 {
+                continue;
+            }
             let py_f = py as f32 + 0.5;
 
             // Scanline bounds from the triangle/edge crossings.
@@ -5019,7 +5199,7 @@ fn render_band(cmd: &DrawCmd, m: PixMem, band: i32, k: i32) {
             let py = (a.y + dy * ti).round() as i32;
             if !(0..t.rt_width as i32).contains(&px)
                 || !(0..t.rt_height as i32).contains(&py)
-                || py.rem_euclid(k) != band
+                || owner[(py as usize) & (PLAN_MOD - 1)] != band as u8
             {
                 continue;
             }
