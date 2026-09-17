@@ -458,9 +458,17 @@ pub struct Surface {
 impl Surface {
     /// pixels are RGBA in memory
     pub fn set_pixels(&mut self, pixels: &[u8], stride: u32) {
-        self.last.clear();
-        self.last.extend_from_slice(pixels);
-        self.last_stride = stride;
+        // `last` exists only so `dump` can write the presented frame; keep
+        // the copy only when a dump is configured instead of memcpy'ing
+        // every upload.
+        static DUMP_WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DUMP_WANTED
+            .get_or_init(|| std::env::var("THESEUS_FRAME_DUMP").is_ok_and(|s| !s.is_empty()))
+        {
+            self.last.clear();
+            self.last.extend_from_slice(pixels);
+            self.last_stride = stride;
+        }
         if self.texture.is_null() {
             return;
         }

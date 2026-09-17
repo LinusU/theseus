@@ -478,3 +478,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: re-profile in-race — rasterize is now the
   dominant cost; recheck windowed pacing for real-time play.
+- 2026-09-17 trim per-frame fill/upload costs: What: re-profile after
+  the blit fix showed `Clear` 18%, `Flip` 15%, `DrawPrimitive` 20% of
+  in-race samples. `Clear`'s per-pixel fill loops (color + full-mask
+  zbuf) now use a `fill_pattern` helper that writes 16-byte repeated
+  patterns; `to_rgba`'s 2bpp path writes RGBA via `extend_from_slice`
+  instead of four `push`es; `set_pixels` keeps the `last` frame copy
+  only when `THESEUS_FRAME_DUMP` is configured (it exists for dumps).
+  Repro: same headless blitz -> menus ~460/s -> ~690/s; in-race
+  ~157/s -> ~170-220/s (scene-dependent). Frame dumps still render
+  correctly (vehicle select, HUD verified). Change: `host/src/sdl.rs`,
+  `win32/winapi/src/ddraw/ddraw.rs`,
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 3 files,
+  clippy+test host winapi, build mm2, whitespace)`. Next: rasterize's
+  per-pixel `memory.read/write` bounds checks — hoist row slices.

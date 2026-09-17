@@ -440,22 +440,27 @@ impl Surface {
                 // alpha-bearing 1555/4444 textures survive the RGBA round
                 // trip; a plain 565 surface lands on the same values.
                 let pf = &self.pixel_format;
+                let masked = pf.dwFlags & 0x40 != 0;
                 let mut buf = Vec::with_capacity(pixels.len() * 2);
                 for pixel in pixels.chunks_exact(2) {
                     let v = u16::from_le_bytes([pixel[0], pixel[1]]) as u32;
-                    if pf.dwFlags & 0x40 != 0 {
-                        buf.push(mask_to_u8(v, pf.dwRBitMask, 0));
-                        buf.push(mask_to_u8(v, pf.dwGBitMask, 0));
-                        buf.push(mask_to_u8(v, pf.dwBBitMask, 0));
-                        buf.push(mask_to_u8(v, pf.dwRGBAlphaBitMask, 255));
+                    if masked {
+                        buf.extend_from_slice(&[
+                            mask_to_u8(v, pf.dwRBitMask, 0),
+                            mask_to_u8(v, pf.dwGBitMask, 0),
+                            mask_to_u8(v, pf.dwBBitMask, 0),
+                            mask_to_u8(v, pf.dwRGBAlphaBitMask, 255),
+                        ]);
                     } else {
                         let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
                         // Replicate the high bits into the low ones so
                         // full-scale values stay full-scale.
-                        buf.push((r << 3 | r >> 2) as u8);
-                        buf.push((g << 2 | g >> 4) as u8);
-                        buf.push((b << 3 | b >> 2) as u8);
-                        buf.push(0);
+                        buf.extend_from_slice(&[
+                            (r << 3 | r >> 2) as u8,
+                            (g << 2 | g >> 4) as u8,
+                            (b << 3 | b >> 2) as u8,
+                            0,
+                        ]);
                     }
                 }
                 buf.into()

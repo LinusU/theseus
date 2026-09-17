@@ -1263,20 +1263,28 @@ pub mod IDirect3DDevice7 {
                         u32::MAX >> ((4 - bpp.min(4)) * 8)
                     };
                     let z = depth_to_field(f32::from_bits(dvZ), mask);
-                    fill(ctx, &zbuf, &|buf| {
-                        // Write only the depth field; a stencil or other
-                        // trailing field keeps its current value.
-                        for px in buf.chunks_exact_mut(bpp as usize) {
-                            let mut cur = 0u32;
-                            for (i, b) in px.iter().enumerate() {
-                                cur |= (*b as u32) << (i * 8);
+                    if mask == u32::MAX >> ((4 - bpp.min(4)) * 8) {
+                        // The depth field spans the whole element, so the
+                        // clear is a plain repeated-byte fill.
+                        fill(ctx, &zbuf, &|buf| {
+                            fill_pattern(buf, &z.to_le_bytes()[..bpp as usize])
+                        });
+                    } else {
+                        fill(ctx, &zbuf, &|buf| {
+                            // Write only the depth field; a stencil or other
+                            // trailing field keeps its current value.
+                            for px in buf.chunks_exact_mut(bpp as usize) {
+                                let mut cur = 0u32;
+                                for (i, b) in px.iter().enumerate() {
+                                    cur |= (*b as u32) << (i * 8);
+                                }
+                                let v = (cur & !mask) | z;
+                                for (i, b) in px.iter_mut().enumerate() {
+                                    *b = (v >> (i * 8)) as u8;
+                                }
                             }
-                            let v = (cur & !mask) | z;
-                            for (i, b) in px.iter_mut().enumerate() {
-                                *b = (v >> (i * 8)) as u8;
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
             } else {
                 log::debug!("Clear zbuf: no z-buffer attached to {surface_addr:#x}");
@@ -1292,10 +1300,7 @@ pub mod IDirect3DDevice7 {
         match bpp {
             4 => {
                 fill(ctx, &surf, &|buf| {
-                    let bytes = dwColor.to_le_bytes();
-                    for chunk in buf.chunks_exact_mut(4) {
-                        chunk.copy_from_slice(&bytes);
-                    }
+                    fill_pattern(buf, &dwColor.to_le_bytes());
                 });
             }
             2 => {
@@ -1303,11 +1308,8 @@ pub mod IDirect3DDevice7 {
                 let g = ((dwColor >> 8) & 0xFF) as u16;
                 let b = (dwColor & 0xFF) as u16;
                 let pixel: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-                let bytes = pixel.to_le_bytes();
                 fill(ctx, &surf, &|buf| {
-                    for chunk in buf.chunks_exact_mut(2) {
-                        chunk.copy_from_slice(&bytes);
-                    }
+                    fill_pattern(buf, &pixel.to_le_bytes());
                 });
             }
             _ => {
@@ -2970,6 +2972,31 @@ fn depth_to_field(z: f32, mask: u32) -> u32 {
     let shift = mask.trailing_zeros();
     let max = (mask >> shift) as f64;
     ((((z.clamp(0.0, 1.0) as f64) * max) as u64) << shift) as u32
+}
+
+/// Fill `buf` with `pixel` repeated, widening the copy unit to ~16 bytes so
+/// large surface clears don't run one element at a time.
+fn fill_pattern(buf: &mut [u8], pixel: &[u8]) {
+    let n = pixel.len();
+    if n > 16 {
+        for c in buf.chunks_exact_mut(n) {
+            c.copy_from_slice(pixel);
+        }
+        return;
+    }
+    // Largest multiple of the element size that fits in 16 bytes.
+    let w = n * (16 / n);
+    let mut pattern = [0u8; 16];
+    for i in (0..w).step_by(n) {
+        pattern[i..i + n].copy_from_slice(pixel);
+    }
+    let mut chunks = buf.chunks_exact_mut(w);
+    for c in &mut chunks {
+        c.copy_from_slice(&pattern);
+    }
+    for c in chunks.into_remainder().chunks_exact_mut(n) {
+        c.copy_from_slice(pixel);
+    }
 }
 
 /// Read a depth element of `bpp` bytes (1..=4) as a little-endian u32.
