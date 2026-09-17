@@ -1702,3 +1702,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   headless on /tmp/mm2g -> `EXITED code=0`. Change:
   `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: fresh blocker hunts or external items remain.
+- 2026-09-17 help `?` button degrades gracefully on the stubbed
+  CreateProcess: What: clicking the menu `?` (553,20) makes the game try
+  to spawn its HelpWatcher process; `kernel32::CreateProcessA` fails by
+  design (no child processes exist under Theseus), the game logs its own
+  `HelpWatcher: CreateProcess failed.` diagnostic, and the menu keeps
+  running with no crash or hang — authentic graceful degradation of an
+  external-help feature. The adjacent `—` widget click produced no
+  ShowWindow call headless (no window to iconify). Repro:
+  `THESEUS_TRACE=shell32,user32/misc,user32/window,kernel32/process` +
+  `THESEUS_INJECT_CLICK="553,20@25000;575,20@40000"` on /tmp/mm2g ->
+  `HelpWatcher: CreateProcess failed.`, menu frames unchanged after.
+  Change: `doc/mm2-progress.md`. Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: fresh blocker hunts or external items remain.
