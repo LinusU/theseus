@@ -152,6 +152,20 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 texel-decode LUT + windowed pacing recheck: What:
+  `decode_texel` became a per-tap `TEXEL_DECODE[fmt][word]` lookup
+  (heap-built 1MB LazyLock<Vec>; the inlined per-format matcher had been
+  speculatively computing all three expansions + csel per tap), and
+  `sample_texel_linear` hoists the two row offsets out of the taps.
+  Repro: same London roam -> in-race ~11.0/s -> ~11.7/s. Windowed
+  recheck (real display): same recipe without THESEUS_HEADLESS -> car
+  drove (pos moved ~60m), ~120 flips / 5.7s ~= 21 flips/s in-race, no
+  SDL/missing-addr errors. Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: the sampler is now mostly real fetch+lerp work;
+  remaining lever is scanline-incremental attribute stepping or
+  parallel-scanline rasterization (bigger surgery).
+
 - 2026-09-17 rasterizer inlining + blend/addr fast paths: What:
   `sample_texel*`/`shade*`/`decode_texel` marked `#[inline(always)]` (the
   9-arg sampler was a per-pixel out-of-line call), `addr_index`'s remap

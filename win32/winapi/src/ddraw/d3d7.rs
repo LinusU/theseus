@@ -3095,9 +3095,31 @@ const TEXFMT_A4R4G4B4: u8 = 2;
 /// reported once so a misclassified texture is diagnosable.
 const TEXFMT_OTHER: u8 = 3;
 
+/// Decoded 8-bit RGBA for every 16bpp texel word per TEXFMT_*, packed
+/// 0xAABBGGRR. A per-tap lookup replaces the per-format channel
+/// expansion the inlined matcher otherwise speculates through;
+/// TEXFMT_OTHER shares the opaque-565 table. Heap-built so first use
+/// does not transiently place a megabyte on the caller's stack.
+static TEXEL_DECODE: LazyLock<Vec<u32>> = LazyLock::new(|| {
+    let mut t = Vec::with_capacity(4 * 0x10000);
+    for f in 0..4u8 {
+        let fmt = if f == TEXFMT_OTHER { TEXFMT_RGB565 } else { f };
+        for p in 0..0x10000u32 {
+            let (r, g, b, a) = decode_texel_scalar(p as u16, fmt);
+            t.push((a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32);
+        }
+    }
+    t
+});
+
 /// Decode one raw texture word to 8-bit (r, g, b, a).
-#[inline]
+#[inline(always)]
 fn decode_texel(p: u16, fmt: u8) -> (u8, u8, u8, u8) {
+    let v = TEXEL_DECODE[((fmt as usize) & 3) << 16 | p as usize];
+    (v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8)
+}
+
+fn decode_texel_scalar(p: u16, fmt: u8) -> (u8, u8, u8, u8) {
     match fmt {
         // A1R5G5B5: 1-bit alpha, 5/5/5 color.
         TEXFMT_A1R5G5B5 => (
@@ -3244,18 +3266,22 @@ fn sample_texel_linear(
     let y0 = fy.floor() as i32;
     let dx = fx - x0 as f32;
     let dy = fy - y0 as f32;
-    // Each axis remaps once; the four taps share the two remapped indices.
+    // Each axis remaps once; the four taps share the two remapped indices
+    // and the two row offsets.
     let (xa, xb) = (addr_index(x0, width, au), addr_index(x0 + 1, width, au));
-    let (ya, yb) = (addr_index(y0, height, av), addr_index(y0 + 1, height, av));
-    let tap = |x: u32, y: u32| {
-        let at = (addr + (y * width + x) * 2) as usize;
+    let (ra, rb) = (
+        addr + addr_index(y0, height, av) * width * 2,
+        addr + addr_index(y0 + 1, height, av) * width * 2,
+    );
+    let tap = |x: u32, row: u32| {
+        let at = (row + x * 2) as usize;
         let p = bytes
             .get(at..at + 2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .unwrap_or(0);
         decode_texel(p, fmt)
     };
-    let (c00, c10, c01, c11) = (tap(xa, ya), tap(xb, ya), tap(xa, yb), tap(xb, yb));
+    let (c00, c10, c01, c11) = (tap(xa, ra), tap(xb, ra), tap(xa, rb), tap(xb, rb));
     // Lerp each channel: top row c00->c10, bottom c01->c11, then across.
     let lerp = |a: u8, b: u8, c: u8, d: u8| {
         let top = a as f32 + (b as f32 - a as f32) * dx;
