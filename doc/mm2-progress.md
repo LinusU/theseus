@@ -152,6 +152,24 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-17 deferred band-parallel rasterizer: What: draws now snapshot
+  verts+state into a `DrawCmd` queue in D3DState; `flush_raster` drains it
+  by splitting each command's scanlines into contiguous bands across
+  THESEUS_PAR_RASTER workers (default = cores capped at 6, 0/1 = inline
+  serial, unchanged). Band writes are disjoint so no per-pixel sync is
+  needed; shared guest memory goes through `PixMem` (&[AtomicU8] view,
+  relaxed = plain ld/st). Flush sites: every host-side surface read/write
+  COM entry (Lock, Blt, BltFast, Flip, GetDC, ReleaseDC, Unlock, d3d
+  Clear/EndScene/Load), plus a render-to-texture span-overlap check at
+  enqueue. Repro: same London roam -> serial ~11.8/s, parallel 15.7-17.8
+  flips/s in-race (~+40%), car drives, menu+race frame dumps clean. The
+  earlier per-triangle pool failed because dispatch cost exceeded
+  ~50-150us jobs; per-frame banding pays one thread::scope per flush.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `win32/winapi/src/ddraw/ddraw7.rs`. Check: `check.sh: OK (fmt 2 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: recheck windowed
+  pacing on a display; remaining single-thread levers are thin.
+
 - 2026-09-17 scanline-incremental attribute stepping: What: the triangle
   pixel loop now steps w_sum, the persp U/V numerators, affine u/v, and
   the four diffuse channels by per-triangle x-gradients instead of

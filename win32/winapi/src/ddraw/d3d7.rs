@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use runtime::*;
@@ -31,6 +32,9 @@ struct EnvKnobs {
     probe: Option<(i32, i32, i32, i32)>,
     no_ztest: bool,
     line_debug: bool,
+    /// Scanline-band workers for the deferred raster queue; <= 1 renders
+    /// every draw inline exactly as before.
+    par_threads: usize,
 }
 
 static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
@@ -48,6 +52,15 @@ static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     }),
     no_ztest: std::env::var("THESEUS_NO_ZTEST").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
+    par_threads: std::env::var("THESEUS_PAR_RASTER")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(6)
+        }),
 });
 
 fn log_vertex_start(ctx: &mut Context, v: u32, vcount: u32, fvf: u32) {
@@ -462,6 +475,10 @@ pub struct D3DState {
     seen_stages: RefCell<std::collections::HashSet<u32>>,
     state_blocks: RefCell<std::collections::HashSet<u32>>,
     next_state_block: std::cell::Cell<u32>,
+    /// Draw calls deferred for band-parallel rasterization. Emptied by
+    /// `flush_raster` before any host-side surface read or write, and at
+    /// every flip; only ever touched on the guest thread.
+    raster_queue: RefCell<Vec<DrawCmd>>,
 }
 
 impl D3DState {
@@ -1040,8 +1057,11 @@ pub mod IDirect3DDevice7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn EndScene(_ctx: &mut Context, this: u32) -> DD {
+    pub fn EndScene(ctx: &mut Context, this: u32) -> DD {
         log::debug!("EndScene dev={this:#x}");
+        // The scene's draws are complete from the game's perspective;
+        // drain the deferred queue at the boundary.
+        flush_raster(&mut ctx.memory);
         if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
             device.in_scene = false;
         }
@@ -1136,6 +1156,10 @@ pub mod IDirect3DDevice7 {
         if dwFlags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) == 0 {
             return DD::OK;
         }
+        // A clear rewrites the target — queued draws must land first (this
+        // also publishes their drew_since_clear flags before the check
+        // below reads them).
+        flush_raster(&mut ctx.memory);
         let (surface_addr, skip_target) = {
             let devices = d3d_state().devices.borrow();
             let Some(device) = devices.get(&this) else {
@@ -2013,6 +2037,8 @@ pub mod IDirect3DDevice7 {
         if lpDestTex == lpSrcTex {
             return DD::OK;
         }
+        // The destination texture's pixels are rewritten below.
+        flush_raster(&mut ctx.memory);
         let (dst_rc, src_rc) = {
             let surfaces = state().surf.borrow();
             (
@@ -2999,27 +3025,66 @@ fn fill_pattern(buf: &mut [u8], pixel: &[u8]) {
     }
 }
 
+/// A shared byte-addressed view of guest memory for the rasterizer.
+///
+/// `AtomicU8` is layout-identical to `u8`, and `Ordering::Relaxed`
+/// accesses compile to ordinary loads/stores, so this is a cheap way to
+/// let several band workers and the guest thread share the same buffer.
+/// The band partition keeps every write inside the worker's own
+/// scanlines, so concurrent accesses never touch the same byte; the
+/// unsafe cast is sound because the view never outlives a flush.
+#[derive(Clone, Copy)]
+struct PixMem<'a> {
+    b: &'a [AtomicU8],
+}
+
+impl<'a> PixMem<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        // SAFETY: AtomicU8 has the same size and alignment as u8, and the
+        // deferred rasterizer's band split guarantees disjoint writes.
+        let b = unsafe { &*(bytes as *const [u8] as *const [AtomicU8]) };
+        Self { b }
+    }
+
+    #[inline]
+    fn rd16(&self, at: u32) -> Option<u16> {
+        let s = self.b.get(at as usize..at as usize + 2)?;
+        Some(s[0].load(Ordering::Relaxed) as u16 | (s[1].load(Ordering::Relaxed) as u16) << 8)
+    }
+
+    /// Read `n` bytes (1..=4) little-endian; out-of-range reads return
+    /// zero, matching the rasterizer's clamped spans.
+    #[inline]
+    fn rd(&self, at: u32, n: u32) -> Option<u32> {
+        let s = self.b.get(at as usize..at as usize + n as usize)?;
+        let mut v = 0u32;
+        for (i, b) in s.iter().enumerate() {
+            v |= (b.load(Ordering::Relaxed) as u32) << (i * 8);
+        }
+        Some(v)
+    }
+
+    /// Write the low `n` bytes (1..=4) of `v` little-endian.
+    #[inline]
+    fn wr(&self, at: u32, n: u32, v: u32) {
+        let Some(s) = self.b.get(at as usize..at as usize + n as usize) else {
+            return;
+        };
+        for (i, b) in s.iter().enumerate() {
+            b.store((v >> (i * 8)) as u8, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Read a depth element of `bpp` bytes (1..=4) as a little-endian u32.
 /// Out-of-range reads return zero, matching the rasterizer's clamped spans.
-fn depth_read(bytes: &[u8], addr: u32, bpp: u32) -> u32 {
-    let Some(px) = bytes.get(addr as usize..addr as usize + bpp as usize) else {
-        return 0;
-    };
-    let mut v = 0u32;
-    for (i, &b) in px.iter().enumerate() {
-        v |= (b as u32) << (i * 8);
-    }
-    v
+fn depth_read(m: PixMem, addr: u32, bpp: u32) -> u32 {
+    m.rd(addr, bpp).unwrap_or(0)
 }
 
 /// Write the low `bpp` bytes (1..=4) of a depth element little-endian.
-fn depth_write(bytes: &mut [u8], addr: u32, bpp: u32, v: u32) {
-    let Some(px) = bytes.get_mut(addr as usize..addr as usize + bpp as usize) else {
-        return;
-    };
-    for (i, b) in px.iter_mut().enumerate() {
-        *b = (v >> (i * 8)) as u8;
-    }
+fn depth_write(m: PixMem, addr: u32, bpp: u32, v: u32) {
+    m.wr(addr, bpp, v);
 }
 
 fn z_passes(zfunc: u32, new: u32, cur: u32) -> bool {
@@ -3216,7 +3281,7 @@ fn addr_index_remapped(t: i32, n: u32, mode: u32) -> u32 {
 /// Sample one texel (nearest), returning the decoded (r, g, b, a) channels.
 #[inline(always)]
 fn sample_texel(
-    bytes: &[u8],
+    m: PixMem,
     addr: u32,
     width: u32,
     height: u32,
@@ -3234,11 +3299,7 @@ fn sample_texel(
     // the address mode.
     let x = addr_index((u * width as f32).floor() as i32, width, au);
     let y = addr_index((v * height as f32).floor() as i32, height, av);
-    let at = (addr + (y * width + x) * 2) as usize;
-    let p = bytes
-        .get(at..at + 2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .unwrap_or(0);
+    let p = m.rd16(addr + (y * width + x) * 2).unwrap_or(0);
     Some(decode_texel(p, fmt))
 }
 
@@ -3247,7 +3308,7 @@ fn sample_texel(
 /// offset by 0.5; each tap is remapped by the address mode.
 #[inline(always)]
 fn sample_texel_linear(
-    bytes: &[u8],
+    m: PixMem,
     addr: u32,
     width: u32,
     height: u32,
@@ -3273,14 +3334,7 @@ fn sample_texel_linear(
         addr + addr_index(y0, height, av) * width * 2,
         addr + addr_index(y0 + 1, height, av) * width * 2,
     );
-    let tap = |x: u32, row: u32| {
-        let at = (row + x * 2) as usize;
-        let p = bytes
-            .get(at..at + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .unwrap_or(0);
-        decode_texel(p, fmt)
-    };
+    let tap = |x: u32, row: u32| decode_texel(m.rd16(row + x * 2).unwrap_or(0), fmt);
     let (c00, c10, c01, c11) = (tap(xa, ra), tap(xb, ra), tap(xa, rb), tap(xb, rb));
     // Lerp each channel: top row c00->c10, bottom c01->c11, then across.
     let lerp = |a: u8, b: u8, c: u8, d: u8| {
@@ -3603,6 +3657,83 @@ fn draw_strided(
     DD::OK
 }
 
+/// The resolved draw-call inputs the pixel loops need: render target and
+/// z-buffer addresses, bound texture, filter and blend state, transform
+/// and lighting. One snapshot lives in each queued `DrawCmd`.
+struct RastTargets {
+    rt_surface: u32,
+    rt_addr: u32,
+    rt_width: u32,
+    rt_height: u32,
+    rt_bpp: u32,
+    tex_addr: u32,
+    tex_width: u32,
+    tex_height: u32,
+    tex_bpp: u32,
+    tex_fmt: u8,
+    mag_filter: u32,
+    min_filter: u32,
+    // (pixels, width, height) for each filled sub-level past the base.
+    tex_mips: Vec<(u32, u32, u32)>,
+    zbuf_addr: u32,
+    zbuf_width: u32,
+    zbuf_height: u32,
+    zbuf_bpp: u32,
+    zbuf_mask: u32,
+    cull: u32,
+    zenable: u32,
+    zwrite: u32,
+    zfunc: u32,
+    alpha_blend: u32,
+    src_blend: u32,
+    dst_blend: u32,
+    alpha_test: u32,
+    alpha_func: u32,
+    alpha_ref: u32,
+    flat_shade: bool,
+    fog_rgb: (u8, u8, u8),
+    fog_start: f32,
+    fog_end: f32,
+    fog_linear: bool,
+    color_op: u32,
+    color_arg1: u32,
+    color_arg2: u32,
+    alpha_op: u32,
+    alpha_arg1: u32,
+    alpha_arg2: u32,
+    tex_mod_diff: bool,
+    uses_specular: bool,
+    tfactor: u32,
+    dither: bool,
+    tex_matrix: Option<[f32; 16]>,
+    addr_u: u32,
+    addr_v: u32,
+    mvp: [f32; 16],
+    vp: (f32, f32, f32, f32, f32, f32, bool),
+    lighting: Option<Lighting>,
+}
+
+/// One materialized draw call in the deferred raster queue. Vertices and
+/// render state are snapshotted at enqueue because the guest can reuse its
+/// buffers and reprogram the device before the queue drains.
+struct DrawCmd {
+    this: u32,
+    prim: u32,
+    fvf: u32,
+    vcount: u32,
+    t: Box<RastTargets>,
+    zbuf_addr: u32,
+    zbuf_mask: u32,
+    zstride: u32,
+    stride: u32,
+    tri_verts: Vec<[RhwVertex; 3]>,
+    seg_verts: Vec<[RhwVertex; 2]>,
+    pixels_written: AtomicU32,
+    last_color: AtomicU32,
+    probe_hit: AtomicBool,
+    probe_miss: AtomicBool,
+}
+
 fn rasterize(
     ctx: &mut Context,
     this: u32,
@@ -3638,60 +3769,6 @@ fn rasterize(
             );
         }
         return;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    struct Targets {
-        rt_surface: u32,
-        rt_addr: u32,
-        rt_width: u32,
-        rt_height: u32,
-        rt_bpp: u32,
-        tex_addr: u32,
-        tex_width: u32,
-        tex_height: u32,
-        tex_bpp: u32,
-        tex_fmt: u8,
-        mag_filter: u32,
-        min_filter: u32,
-        // (pixels, width, height) for each filled sub-level past the base.
-        tex_mips: Vec<(u32, u32, u32)>,
-        zbuf_addr: u32,
-        zbuf_width: u32,
-        zbuf_height: u32,
-        zbuf_bpp: u32,
-        zbuf_mask: u32,
-        cull: u32,
-        zenable: u32,
-        zwrite: u32,
-        zfunc: u32,
-        alpha_blend: u32,
-        src_blend: u32,
-        dst_blend: u32,
-        alpha_test: u32,
-        alpha_func: u32,
-        alpha_ref: u32,
-        flat_shade: bool,
-        fog_rgb: (u8, u8, u8),
-        fog_start: f32,
-        fog_end: f32,
-        fog_linear: bool,
-        color_op: u32,
-        color_arg1: u32,
-        color_arg2: u32,
-        alpha_op: u32,
-        alpha_arg1: u32,
-        alpha_arg2: u32,
-        tex_mod_diff: bool,
-        uses_specular: bool,
-        tfactor: u32,
-        dither: bool,
-        tex_matrix: Option<[f32; 16]>,
-        addr_u: u32,
-        addr_v: u32,
-        mvp: [f32; 16],
-        vp: (f32, f32, f32, f32, f32, f32, bool),
-        lighting: Option<Lighting>,
     }
 
     let t = 'targets: {
@@ -3996,7 +4073,7 @@ fn rasterize(
             })
             .unwrap_or((0, 0, 0, 0, 0));
 
-        break 'targets Targets {
+        break 'targets RastTargets {
             rt_surface: rt_surface_key,
             rt_addr,
             rt_width: rt_w,
@@ -4077,12 +4154,6 @@ fn rasterize(
 
     let vsize = vertex_size(dwVertexTypeDesc);
     let stride = t.rt_width * t.rt_bpp;
-    // THESEUS_PROBE=x,y logs every draw that writes that render-target
-    // pixel; THESEUS_PROBE=x,y,w,h widens it to a rectangle for artifacts
-    // that move between runs.
-    let probe = ENV_KNOBS.probe;
-    let mut probe_hit = false;
-    let mut probe_miss = false;
     // Z-testing is only meaningful when a z-buffer is actually attached and
     // its element width is one the depth path can address.
     let zbuf_addr = if t.zenable != 0 && (1..=4).contains(&t.zbuf_bpp) && !ENV_KNOBS.no_ztest {
@@ -4161,8 +4232,6 @@ fn rasterize(
     let count = verts.iter().max().map_or(0, |m| *m + 1);
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     let mut segments: Vec<[u32; 2]> = Vec::new();
-    let mut pixels_written = 0u32;
-    let mut last_color = 0u16;
     match dptPrimitiveType {
         // D3DPT_LINELIST: consecutive vertex pairs are independent segments.
         2 => {
@@ -4259,18 +4328,147 @@ fn rasterize(
         }
     }
 
-    let tri_count = tri_verts.len();
-    let seg_count = seg_verts.len();
-    // The pixel loops below do every surface access through this one borrow
-    // of the guest bytes — the typed Memory read/write helpers would repeat
-    // their bounds and bookkeeping checks for every pixel.
-    let bytes = &mut *ctx.memory.bytes;
-    for [mut a, mut b, mut c] in tri_verts {
-        if let Some(m) = &t.tex_matrix {
-            transform_texcoords(&mut a, m);
-            transform_texcoords(&mut b, m);
-            transform_texcoords(&mut c, m);
+    let mut cmd = DrawCmd {
+        this,
+        prim: dptPrimitiveType,
+        fvf: dwVertexTypeDesc,
+        vcount: dwVertexCount,
+        t: Box::new(t),
+        zbuf_addr,
+        zbuf_mask,
+        zstride,
+        stride,
+        tri_verts,
+        seg_verts,
+        pixels_written: AtomicU32::new(0),
+        last_color: AtomicU32::new(0),
+        probe_hit: AtomicBool::new(false),
+        probe_miss: AtomicBool::new(false),
+    };
+    // Texture-coordinate transforms ride along with the queued vertex
+    // copies — each materialized vertex is transformed exactly once.
+    if let Some(m) = &cmd.t.tex_matrix {
+        for v in cmd
+            .tri_verts
+            .iter_mut()
+            .flatten()
+            .chain(cmd.seg_verts.iter_mut().flatten())
+        {
+            transform_texcoords(v, m);
         }
+    }
+    if ENV_KNOBS.par_threads <= 1 {
+        render_band(
+            &cmd,
+            PixMem::new(ctx.memory.bytes),
+            0,
+            cmd.t.rt_height as i32,
+        );
+        finish_draw(&cmd);
+        return;
+    }
+    // A draw can only join the queue when its texture doesn't overlap a
+    // queued render target and its render target doesn't overlap a queued
+    // texture — either direction would race a read against a write across
+    // band workers, and render-to-texture ordering must be preserved.
+    let span = |addr: u32, w: u32, h: u32, bpp: u32| addr..addr.saturating_add(w * h * bpp);
+    let tex_spans = |t: &RastTargets| {
+        std::iter::once(span(t.tex_addr, t.tex_width, t.tex_height, t.tex_bpp))
+            .chain(t.tex_mips.iter().map(|&(p, w, h)| span(p, w, h, 2)))
+            .filter(|s| s.start != 0)
+            .collect::<Vec<_>>()
+    };
+    let new_rt = span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
+    let new_tex = tex_spans(&cmd.t);
+    let hazard = d3d_state().raster_queue.borrow().iter().any(|q| {
+        let q_rt = span(q.t.rt_addr, q.t.rt_width, q.t.rt_height, q.t.rt_bpp);
+        new_tex
+            .iter()
+            .any(|s| s.start < q_rt.end && q_rt.start < s.end)
+            || tex_spans(&q.t)
+                .iter()
+                .any(|s| s.start < new_rt.end && new_rt.start < s.end)
+    });
+    if hazard {
+        flush_raster(&mut ctx.memory);
+    }
+    d3d_state().raster_queue.borrow_mut().push(cmd);
+}
+
+/// Emit the per-draw diagnostics and mark the device as having drawn.
+fn finish_draw(cmd: &DrawCmd) {
+    let px = cmd.pixels_written.load(Ordering::Relaxed);
+    log::debug!(
+        "rasterize: prim={} verts={} tris={} segs={} wrote {} px rt_surf={:#x} rt={:#x} {}x{} tex={:#x} color={:#06x}",
+        cmd.prim,
+        cmd.vcount,
+        cmd.tri_verts.len(),
+        cmd.seg_verts.len(),
+        px,
+        cmd.t.rt_surface,
+        cmd.t.rt_addr,
+        cmd.t.rt_width,
+        cmd.t.rt_height,
+        cmd.t.tex_addr,
+        cmd.last_color.load(Ordering::Relaxed)
+    );
+    if px != 0
+        && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&cmd.this)
+    {
+        device.drew_since_clear = true;
+    }
+}
+
+/// Drain the deferred raster queue, splitting each command's scanlines
+/// into contiguous bands across worker threads. Every covered pixel
+/// belongs to exactly one band, so the parallel result is identical to
+/// the serial draw order — the only shared writes stay within a worker's
+/// own rows. Runs before any host-side surface read or write and at
+/// every flip, the points where the guest could observe or mutate the
+/// render targets.
+pub(crate) fn flush_raster(mem: &mut Memory) {
+    let mut cmds = Vec::new();
+    std::mem::swap(&mut cmds, &mut d3d_state().raster_queue.borrow_mut());
+    if cmds.is_empty() {
+        return;
+    }
+    let m = PixMem::new(mem.bytes);
+    let k = ENV_KNOBS.par_threads.max(1);
+    let band = |b: usize, h: u32| {
+        let h = h as usize;
+        ((b * h / k) as i32, ((b + 1) * h / k) as i32)
+    };
+    let cmds = &cmds;
+    std::thread::scope(|s| {
+        for b in 1..k {
+            s.spawn(move || {
+                for cmd in cmds {
+                    let (lo, hi) = band(b, cmd.t.rt_height);
+                    render_band(cmd, m, lo, hi);
+                }
+            });
+        }
+        for cmd in cmds {
+            let (_, hi) = band(0, cmd.t.rt_height);
+            render_band(cmd, m, 0, hi);
+        }
+    });
+    for cmd in cmds {
+        finish_draw(cmd);
+    }
+}
+
+/// Rasterize one queued command's scanline band into the shared
+/// guest-memory view. `band_lo..band_hi` bounds the rows this worker owns;
+/// identical inputs per worker keep each band's output equal to the
+/// serial render.
+fn render_band(cmd: &DrawCmd, m: PixMem, band_lo: i32, band_hi: i32) {
+    let t = &*cmd.t;
+    let (zbuf_addr, zbuf_mask, zstride, stride) =
+        (cmd.zbuf_addr, cmd.zbuf_mask, cmd.zstride, cmd.stride);
+    let probe = ENV_KNOBS.probe;
+    for [a, b, c] in &cmd.tri_verts {
+        let (a, b, c) = (*a, *b, *c);
 
         // Triangle area in screen space; in the y-down convention a positive
         // signed area is the clockwise (front) face.
@@ -4369,7 +4567,7 @@ fn rasterize(
             grad(dva.3, dvb.3, dvc.3),
         );
 
-        for py in min_y..max_y {
+        for py in min_y.max(band_lo)..max_y.min(band_hi) {
             let py_f = py as f32 + 0.5;
 
             // Scanline bounds from the triangle/edge crossings.
@@ -4523,11 +4721,9 @@ fn rasterize(
                         t.mag_filter == 2
                     };
                     if linear {
-                        sample_texel_linear(
-                            bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v,
-                        )
+                        sample_texel_linear(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                     } else {
-                        sample_texel(bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
+                        sample_texel(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                     }
                     .unwrap_or((0xff, 0, 0, 0xff))
                 } else {
@@ -4578,13 +4774,13 @@ fn rasterize(
 
                 // An alpha-tested-out fragment leaves color and depth alone.
                 if t.alpha_test != 0 && !z_passes(t.alpha_func, sa as u32, t.alpha_ref) {
-                    if !probe_hit
-                        && !probe_miss
+                    if !cmd.probe_hit.load(Ordering::Relaxed)
+                        && !cmd.probe_miss.load(Ordering::Relaxed)
                         && probe.is_some_and(|(x, y, w, h)| {
                             (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
                         })
                     {
-                        probe_miss = true;
+                        cmd.probe_miss.store(true, Ordering::Relaxed);
                         log::warn!(
                             "rasterize probe miss: alpha-test tex={:#x} px=({},{}) sa={} aref={} afunc={} d=({:#x},{:#x},{:#x})",
                             t.tex_addr,
@@ -4608,15 +4804,15 @@ fn rasterize(
                 if zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height {
                     let z = depth_to_field(alpha * a.z + beta * b.z + gamma * c.z, zbuf_mask);
                     let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
-                    let cur = depth_read(bytes, zaddr, t.zbuf_bpp);
+                    let cur = depth_read(m, zaddr, t.zbuf_bpp);
                     if !z_passes(t.zfunc, z, cur & zbuf_mask) {
-                        if !probe_hit
-                            && !probe_miss
+                        if !cmd.probe_hit.load(Ordering::Relaxed)
+                            && !cmd.probe_miss.load(Ordering::Relaxed)
                             && probe.is_some_and(|(x, y, w, h)| {
                                 (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
                             })
                         {
-                            probe_miss = true;
+                            cmd.probe_miss.store(true, Ordering::Relaxed);
                             log::warn!(
                                 "rasterize probe miss: z-test tex={:#x} px=({},{}) new={:#x} cur={:#x} zfunc={} d=({:#x},{:#x},{:#x})",
                                 t.tex_addr,
@@ -4633,28 +4829,30 @@ fn rasterize(
                         continue;
                     }
                     if t.zwrite != 0 {
-                        depth_write(bytes, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
+                        depth_write(m, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
                     }
                 }
 
                 let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
                 let color = if t.alpha_blend != 0 {
-                    let dst = depth_read(bytes, pixel_addr, 2) as u16;
+                    let dst = depth_read(m, pixel_addr, 2) as u16;
                     blend_565(dst, color, sa, t.src_blend, t.dst_blend)
                 } else {
                     color
                 };
-                depth_write(bytes, pixel_addr, 2, color as u32);
-                pixels_written += 1;
-                last_color = color;
-                if !probe_hit
+                depth_write(m, pixel_addr, 2, color as u32);
+                cmd.pixels_written.fetch_add(1, Ordering::Relaxed);
+                cmd.last_color.store(color as u32, Ordering::Relaxed);
+                if !cmd.probe_hit.load(Ordering::Relaxed)
                     && probe.is_some_and(|(x, y, w, h)| {
                         (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
                     })
                 {
-                    probe_hit = true;
+                    cmd.probe_hit.store(true, Ordering::Relaxed);
                     log::warn!(
-                        "rasterize probe: prim={dptPrimitiveType} fvf={dwVertexTypeDesc:#x} rt={:#x} tex={:#x} fmt={} {}x{} mips={} color={color:#06x} sa={} zen={} zw={} zf={} atest={} afunc={} aref={} blend={} sb={} db={} a=({},{},z={} d={:#x} uv={},{}) b=({},{},z={} d={:#x} uv={},{}) c=({},{},z={} d={:#x} uv={},{})",
+                        "rasterize probe: prim={} fvf={:#x} rt={:#x} tex={:#x} fmt={} {}x{} mips={} color={color:#06x} sa={} zen={} zw={} zf={} atest={} afunc={} aref={} blend={} sb={} db={} a=({},{},z={} d={:#x} uv={},{}) b=({},{},z={} d={:#x} uv={},{}) c=({},{},z={} d={:#x} uv={},{})",
+                        cmd.prim,
+                        cmd.fvf,
                         t.rt_addr,
                         t.tex_addr,
                         t.tex_fmt,
@@ -4703,11 +4901,7 @@ fn rasterize(
                             let (ta, tw, th) = base_level;
                             let mut out = format!("P6\n{tw} {th}\n255\n").into_bytes();
                             for i in 0..(tw * th) {
-                                let p = bytes
-                                    .get((ta + i * 2) as usize..(ta + (i + 1) * 2) as usize)
-                                    .and_then(|b| <[u8; 2]>::try_from(b).ok())
-                                    .map(u16::from_le_bytes)
-                                    .unwrap_or(0);
+                                let p = m.rd16(ta + i * 2).unwrap_or(0);
                                 let (r, g, b, _a) = decode_texel(p, t.tex_fmt);
                                 out.push(r);
                                 out.push(g);
@@ -4726,11 +4920,7 @@ fn rasterize(
     // with the same shading pipeline the triangle path applies.
     let xmax = t.rt_width.saturating_sub(1) as f32;
     let ymax = t.rt_height.saturating_sub(1) as f32;
-    for [mut a, mut b] in seg_verts {
-        if let Some(m) = &t.tex_matrix {
-            transform_texcoords(&mut a, m);
-            transform_texcoords(&mut b, m);
-        }
+    for &[a, b] in &cmd.seg_verts {
         let clipped = clip_segment_t(a.x, a.y, b.x, b.y, xmax, ymax);
         if ENV_KNOBS.line_debug {
             log::debug!(
@@ -4779,7 +4969,7 @@ fn rasterize(
             };
             let px = (a.x + dx * ti).round() as i32;
             let py = (a.y + dy * ti).round() as i32;
-            if !(0..t.rt_width as i32).contains(&px) || !(0..t.rt_height as i32).contains(&py) {
+            if !(0..t.rt_width as i32).contains(&px) || !(band_lo..band_hi).contains(&py) {
                 continue;
             }
             let one = 1.0 - ti;
@@ -4809,9 +4999,9 @@ fn rasterize(
                 // magnification filter picks nearest vs linear.
                 let (taddr, tw, th) = (t.tex_addr, t.tex_width, t.tex_height);
                 if t.mag_filter == 2 {
-                    sample_texel_linear(bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
+                    sample_texel_linear(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                 } else {
-                    sample_texel(bytes, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
+                    sample_texel(m, taddr, tw, th, u, v, t.tex_fmt, t.addr_u, t.addr_v)
                 }
                 .unwrap_or((0xff, 0, 0, 0xff))
             } else {
@@ -4862,46 +5052,26 @@ fn rasterize(
             if zbuf_addr != 0 && (px as u32) < t.zbuf_width && (py as u32) < t.zbuf_height {
                 let z = depth_to_field(one * a.z + ti * b.z, zbuf_mask);
                 let zaddr = zbuf_addr + py as u32 * zstride + px as u32 * t.zbuf_bpp;
-                let cur = depth_read(bytes, zaddr, t.zbuf_bpp);
+                let cur = depth_read(m, zaddr, t.zbuf_bpp);
                 if !z_passes(t.zfunc, z, cur & zbuf_mask) {
                     continue;
                 }
                 if t.zwrite != 0 {
-                    depth_write(bytes, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
+                    depth_write(m, zaddr, t.zbuf_bpp, (cur & !zbuf_mask) | z);
                 }
             }
 
             let pixel_addr = t.rt_addr + py as u32 * stride + px as u32 * 2;
             let color = if t.alpha_blend != 0 {
-                let dst = depth_read(bytes, pixel_addr, 2) as u16;
+                let dst = depth_read(m, pixel_addr, 2) as u16;
                 blend_565(dst, color, sa, t.src_blend, t.dst_blend)
             } else {
                 color
             };
-            depth_write(bytes, pixel_addr, 2, color as u32);
-            pixels_written += 1;
-            last_color = color;
+            depth_write(m, pixel_addr, 2, color as u32);
+            cmd.pixels_written.fetch_add(1, Ordering::Relaxed);
+            cmd.last_color.store(color as u32, Ordering::Relaxed);
         }
-    }
-
-    log::debug!(
-        "rasterize: prim={} verts={} tris={} segs={} wrote {} px rt_surf={:#x} rt={:#x} {}x{} tex={:#x} color={:#06x}",
-        dptPrimitiveType,
-        dwVertexCount,
-        tri_count,
-        seg_count,
-        pixels_written,
-        t.rt_surface,
-        t.rt_addr,
-        t.rt_width,
-        t.rt_height,
-        t.tex_addr,
-        last_color
-    );
-    if pixels_written != 0
-        && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this)
-    {
-        device.drew_since_clear = true;
     }
 }
 
@@ -4965,13 +5135,14 @@ mod tests {
     #[test]
     fn depth_elements_read_and_write_their_own_width() {
         let memory = Memory::leak_new(0x1000);
-        depth_write(&mut memory.bytes[..], 0x100, 2, 0xABCD);
-        assert_eq!(depth_read(&memory.bytes[..], 0x100, 2), 0xABCD);
+        let m = PixMem::new(&memory.bytes[..]);
+        depth_write(m, 0x100, 2, 0xABCD);
+        assert_eq!(depth_read(m, 0x100, 2), 0xABCD);
         assert_eq!(memory.read::<u8>(0x102), 0); // byte past the element untouched
-        depth_write(&mut memory.bytes[..], 0x104, 4, 0xDEAD_BEEF);
-        assert_eq!(depth_read(&memory.bytes[..], 0x104, 4), 0xDEAD_BEEF);
-        depth_write(&mut memory.bytes[..], 0x108, 3, 0x12_3456);
-        assert_eq!(depth_read(&memory.bytes[..], 0x108, 3), 0x12_3456);
+        depth_write(m, 0x104, 4, 0xDEAD_BEEF);
+        assert_eq!(depth_read(m, 0x104, 4), 0xDEAD_BEEF);
+        depth_write(m, 0x108, 3, 0x12_3456);
+        assert_eq!(depth_read(m, 0x108, 3), 0x12_3456);
         assert_eq!(memory.read::<u8>(0x10B), 0);
     }
 
@@ -4982,7 +5153,18 @@ mod tests {
         memory.write::<u16>(0x100, pack_565(255, 0, 0));
         memory.write::<u16>(0x102, pack_565(0, 0, 255));
         let sample = |u: f32| {
-            sample_texel(&memory.bytes[..], 0x100, 2, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap()
+            sample_texel(
+                PixMem::new(&memory.bytes[..]),
+                0x100,
+                2,
+                1,
+                u,
+                0.0,
+                TEXFMT_RGB565,
+                1,
+                1,
+            )
+            .unwrap()
         };
         assert_eq!(sample(0.25).0, 255);
         assert_eq!(sample(0.5).2, 255);
@@ -4993,8 +5175,18 @@ mod tests {
             memory.write::<u16>(0x100 + i * 2, pack_565((i * 60) as u8, 0, 0));
         }
         let sample4 = |u: f32| {
-            let (r, g, b, _a) =
-                sample_texel(&memory.bytes[..], 0x100, 4, 1, u, 0.0, TEXFMT_RGB565, 1, 1).unwrap();
+            let (r, g, b, _a) = sample_texel(
+                PixMem::new(&memory.bytes[..]),
+                0x100,
+                4,
+                1,
+                u,
+                0.0,
+                TEXFMT_RGB565,
+                1,
+                1,
+            )
+            .unwrap();
             pack_565(r, g, b)
         };
         assert_eq!(sample4(0.9), pack_565(180, 0, 0));

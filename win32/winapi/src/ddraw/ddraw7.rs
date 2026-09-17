@@ -1096,6 +1096,9 @@ pub mod IDirectDrawSurface7 {
         dwFlags: u32,
         lpDDBltFx: u32,
     ) -> DD {
+        // A blit reads and writes surface pixels, so any draws still in the
+        // deferred raster queue must land first.
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         crate::ddraw::ddraw::blt(
             ctx,
             this,
@@ -1130,6 +1133,7 @@ pub mod IDirectDrawSurface7 {
         lpSrcRect: Ptr<RECT>,
         dwTrans: u32,
     ) -> DD {
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         let result = crate::ddraw::ddraw::blt_fast(
             ctx,
             this,
@@ -1258,6 +1262,9 @@ pub mod IDirectDrawSurface7 {
         _lpDDSurfaceTargetOverride: u32,
         _dwFlags: u32,
     ) -> DD {
+        // The flip uploads the back buffer — drain the deferred raster
+        // queue so the frame's draws are complete first.
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         let result = {
             let surfaces = state().surf.borrow_mut();
             let Some(surface) = surfaces.get(&this) else {
@@ -1355,6 +1362,9 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn GetDC(ctx: &mut Context, this: u32, lphDC: u32) -> DD {
+        // The returned DC draws straight into the surface's pixels — any
+        // queued raster work on it must land first.
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         let surfaces = state().surf.borrow_mut();
         let Some(surface) = surfaces.get(&this) else {
             return DD::ERR_INVALIDPARAMS;
@@ -1564,6 +1574,10 @@ pub mod IDirectDrawSurface7 {
         _dwFlags: u32,
         _hEvent: u32,
     ) -> DD {
+        // Lock hands the guest a raw pointer into the surface — drain the
+        // deferred raster queue so prior draws are visible (and finish
+        // before the guest's writes).
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         if !crate::ddraw::guest_range(
             ctx,
             lpDDSurfaceDesc2,
@@ -1620,6 +1634,8 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn ReleaseDC(ctx: &mut Context, this: u32, hDC: HDC) -> DD {
+        // The DC's scratch writeback touches the surface's pixels.
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         let scratch = state().surface_dcs.borrow_mut().remove(&hDC.to_raw());
         let surfaces = state().surf.borrow_mut();
         let Some(surface) = surfaces.get(&this) else {
@@ -1683,6 +1699,10 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn Unlock(ctx: &mut Context, this: u32, _lpSurfaceData: u32) -> DD {
+        // The guest may have drawn through the locked pointer; draws queued
+        // after the lock landed already, but the unlock's texture upload
+        // must not race a still-queued draw to the same surface.
+        crate::ddraw::d3d7::flush_raster(&mut ctx.memory);
         let surfaces = state().surf.borrow_mut();
         let Some(surface) = surfaces.get(&this) else {
             return DD::ERR_INVALIDPARAMS;
