@@ -1394,6 +1394,8 @@ pub mod IDirect3DDevice7 {
                     stride: 0,
                     tris: Vec::new(),
                     seg_verts: Vec::new(),
+                    cls_tris: Vec::new(),
+                    cls_off: [0; 33],
                     fill: Some(jobs),
                     min_y: 0,
                     max_y: max_rows as i32,
@@ -4932,6 +4934,37 @@ enum FillMode {
     Masked { val: u32, mask: u32, bpp: u32 },
 }
 
+/// Group tri indices by residue class: `cls_tris[cls_off[s]..cls_off[s+1]]`
+/// lists the tris whose `class_mask` covers class s, in submission order.
+/// A claimed class then walks only its bucket instead of scanning the
+/// whole list to reject ~31/32 of it.
+fn bucket_tris(tris: &[TriSetup]) -> (Vec<u32>, [u32; 33]) {
+    let mut cnt = [0u32; 33];
+    for t in tris {
+        let mut m = t.class_mask;
+        while m != 0 {
+            cnt[m.trailing_zeros() as usize] += 1;
+            m &= m - 1;
+        }
+    }
+    let mut cls_off = [0u32; 33];
+    for s in 0..32 {
+        cls_off[s + 1] = cls_off[s] + cnt[s];
+    }
+    let mut cls_tris = vec![0u32; cls_off[32] as usize];
+    let mut cur = cls_off;
+    for (i, t) in tris.iter().enumerate() {
+        let mut m = t.class_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            cls_tris[cur[s] as usize] = i as u32;
+            cur[s] += 1;
+            m &= m - 1;
+        }
+    }
+    (cls_tris, cls_off)
+}
+
 /// One materialized draw call in the deferred raster queue. Vertices and
 /// render state are snapshotted at enqueue because the guest can reuse its
 /// buffers and reprogram the device before the queue drains.
@@ -4947,6 +4980,9 @@ struct DrawCmd {
     stride: u32,
     tris: Vec<TriSetup>,
     seg_verts: Vec<[RhwVertex; 2]>,
+    /// Tri indices grouped by residue class — see `bucket_tris`.
+    cls_tris: Vec<u32>,
+    cls_off: [u32; 33],
     /// Present instead of geometry for a deferred Clear.
     fill: Option<Vec<FillJob>>,
     /// Screen-space row range over every vertex, clamped the same way the
@@ -5930,6 +5966,7 @@ fn rasterize(
         );
     }
     let (cmd_min_y, cmd_max_y) = row_range(&tris, &seg_verts, t.rt_height);
+    let (cls_tris, cls_off) = bucket_tris(&tris);
     // The transient buffers are done — return them for the next draw.
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
 
@@ -5945,6 +5982,8 @@ fn rasterize(
         stride,
         tris,
         seg_verts,
+        cls_tris,
+        cls_off,
         fill: None,
         min_y: cmd_min_y,
         max_y: cmd_max_y,
@@ -6711,21 +6750,29 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     let mut written = 0u32;
     let mut last = 0u32;
     let base_level = (t.tex_addr, t.tex_width, t.tex_height);
-    for tri in &cmd.tris {
-        // Row-range test first: every claimed residue class walks the
-        // whole tri list, and ~31/32 of visits miss this tri's rows —
-        // the precomputed integer range keeps that path a couple of ops.
+    // A claimed class visits only the tris bucketed for its rows —
+    // submission order inside the bucket — instead of scanning the whole
+    // list and missing ~31/32 of the visits. The serial pass walks the
+    // list directly with step-1 rows.
+    let nt = if slot < 0 {
+        cmd.tris.len()
+    } else {
+        let s = slot as usize;
+        (cmd.cls_off[s + 1] - cmd.cls_off[s]) as usize
+    };
+    for k in 0..nt {
+        let tri = if slot < 0 {
+            &cmd.tris[k]
+        } else {
+            &cmd.tris[cmd.cls_tris[cmd.cls_off[slot as usize] as usize + k] as usize]
+        };
         let (min_y, max_y) = (tri.min_y, tri.max_y);
         // First row >= min_y in this residue class: `(slot-min_y) mod
-        // PLAN_MOD` is a mask because PLAN_MOD is a power of two. The
-        // per-tri class_mask answers the same "does this class own a
-        // row" question with one bit test.
+        // PLAN_MOD` is a mask because PLAN_MOD is a power of two. Bucket
+        // membership already guarantees a class row inside the range.
         let first = if slot < 0 {
             min_y
         } else {
-            if tri.class_mask & (1 << slot) == 0 {
-                continue;
-            }
             min_y + ((slot - min_y) & (PLAN_MOD as i32 - 1))
         };
         if first >= max_y {
@@ -8170,6 +8217,7 @@ mod tests {
             .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
             .collect();
         let (min_y, max_y) = row_range(&tris, &[], t.rt_height);
+        let (cls_tris, cls_off) = bucket_tris(&tris);
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -8182,6 +8230,8 @@ mod tests {
             stride: 32,
             tris,
             seg_verts: Vec::new(),
+            cls_tris,
+            cls_off,
             fill: None,
             min_y,
             max_y,
@@ -8279,6 +8329,7 @@ mod tests {
             .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
             .collect();
         let (min_y, max_y) = row_range(&tris, &[], RH);
+        let (cls_tris, cls_off) = bucket_tris(&tris);
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -8291,6 +8342,8 @@ mod tests {
             stride: RW * 2,
             tris,
             seg_verts: Vec::new(),
+            cls_tris,
+            cls_off,
             fill: None,
             min_y,
             max_y,
@@ -8433,6 +8486,7 @@ mod tests {
                 .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
                 .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
+            let (cls_tris, cls_off) = bucket_tris(&tris);
             let cmd = DrawCmd {
                 this: 0,
                 prim: 4,
@@ -8445,6 +8499,8 @@ mod tests {
                 stride: RW * 2,
                 tris,
                 seg_verts: Vec::new(),
+                cls_tris,
+                cls_off,
                 fill: None,
                 min_y,
                 max_y,
@@ -8625,6 +8681,8 @@ mod tests {
                     stride: 0,
                     tris: Vec::new(),
                     seg_verts: Vec::new(),
+                    cls_tris: Vec::new(),
+                    cls_off: [0; 33],
                     fill: Some(vec![
                         FillJob {
                             addr: RT,
@@ -8715,6 +8773,7 @@ mod tests {
                 .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
                 .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
+            let (cls_tris, cls_off) = bucket_tris(&tris);
             cmds.push(DrawCmd {
                 this: 0,
                 prim: 4,
@@ -8727,6 +8786,8 @@ mod tests {
                 stride: RW * 2,
                 tris,
                 seg_verts: Vec::new(),
+                cls_tris,
+                cls_off,
                 fill: None,
                 min_y,
                 max_y,

@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 per-cmd tri buckets by residue class: What: `DrawCmd`
+  gains `cls_tris`/`cls_off` from `bucket_tris` (built at enqueue from
+  each tri's exact `class_mask`); a claimed class walks only its bucket
+  in submission order instead of scanning every tri to reject ~31/32.
+  The serial path is untouched. Repro: London roam 80 s idle machine
+  -> in-race ~127-134 flips/s; flip drains ~670 cmds at ~2.8 ms
+  (~1.79e9 ns/5s, was ~2.0e9 — ~10% off the drain; the earlier "47/s"
+  reading was an orphaned mm2 process at 253% CPU, not the bucket).
+  `raster_pool_drains_queued_draws_bit_for_bit` still proves pooled ==
+  serial output. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: drain ~35-40%, submit ~17%, guest ~43% of
+  main-thread; remaining drain cost is FastSpan pixel work itself.
 - 2026-09-18 NEON interior-chunk fast path: What: when all four lanes
   of a chunk are inside the span (`px+3 <= px_hi`) and inside the
   z-buffer row, `lane_ok`/`zin`/`pass` skip the vector masking entirely
