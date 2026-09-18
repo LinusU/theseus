@@ -7395,6 +7395,23 @@ fn drain_queued(mem: &mut Memory) {
                 break g;
             }
         }
+        // A class can become claimable mid-drain without any `done`
+        // notify — the producer pushing after a class owner released,
+        // or an owner releasing early. Spin briefly on the next fold so
+        // this claimant picks that work up instead of sleeping to the
+        // drain's end.
+        let d0 = pool.items_done.load(Ordering::Acquire);
+        let mut spins = 0u32;
+        while pool.items_done.load(Ordering::Acquire) == d0
+            && pool.qlen.load(Ordering::Acquire) * PLAN_MOD > d0
+            && spins < 8192
+        {
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        if spins < 8192 {
+            continue;
+        }
         // The check-and-wait runs under `dmu`, and the last folder
         // notifies under `dmu`, so the completion signal can't be lost.
         let g = pool.dmu.lock().unwrap_or_else(|e| e.into_inner());

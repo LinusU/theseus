@@ -602,3 +602,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`; 275 tests pass. Next: join wait now ~10%-ish; main is
   ~half Flip drain — remaining levers are drain-tail work stealing or
   guest dispatch (`call32_x86` ~40%).
+- 2026-09-18 drain spin before condvar sleep: What: under the
+  drain-overlap loop a class can become claimable mid-drain with no
+  `done` notify (producer pushes after a class owner released, or an
+  early release) — the main claimant used to sleep until the final
+  fold, missing it. Now it spins on `items_done` for ~8k iterations and
+  re-scans claims when a fold lands, falling to the condvar wait only
+  when the queue truly stalls. Repro: London roam 95s -> `RPL[46080]`
+  (slow menu phase) and `RPL[64200]` (quiet machine), in-race
+  ~5640/5880 vs ~5040/5760 — neutral-to-slightly-positive; kept for
+  the correctness-of-opportunity fix it covers. Also measured and
+  REVERTED this pass: `PENDING_CAP` 1024->4096 (neutral — bursts stay
+  under 1024 anyway). Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`; 275 tests pass. Next: plateau ~52k total / ~5.5k
+  in-race; remaining non-work main time is a structural join tail —
+  next levers would be PLAN_MOD=64 (halve per-class tail, widens
+  class_mask to u64) or deferred present (large ring-reclaim redesign).
