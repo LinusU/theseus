@@ -4186,34 +4186,24 @@ pub(crate) mod neon {
             (ch(0), ch(8), ch(16), ch(24))
         }
 
-        /// Rasterize the inside interval `[px_lo, px_hi]` of scanline `py`
-        /// four lanes at a time — the last chunk masks its excess lanes,
-        /// so the returned pixel is always past `px_hi` (the scalar loop
-        /// sees an empty range). `w0b`/`w1b` and the `_b` bases are the
-        /// interpolated values at `px_lo`, exactly as the scalar loop
-        /// computes them.
-        #[allow(clippy::too_many_arguments)]
+        /// Rasterize every covered scanline in `[first, max_y)` stepping
+        /// `row_step` rows at a time, four lanes per chunk — the last
+        /// chunk masks its excess lanes. The bound solve and row bases
+        /// come from `super::row_setup`, exactly as the scalar loop
+        /// computes them; folding the row loop in here keeps the splats
+        /// and draw constants in registers across rows.
         #[target_feature(enable = "neon")]
-        pub(super) unsafe fn run(
+        pub(super) unsafe fn run_rows(
             &self,
             tri: &super::TriSetup,
-            px_lo: i32,
-            px_hi: i32,
-            py: i32,
-            rtrow: u32,
-            zrow: u32,
-            w0b: f32,
-            w1b: f32,
-            wsum_b: f32,
-            unum_b: f32,
-            vnum_b: f32,
-            uaff_b: f32,
-            vaff_b: f32,
-            diff_b: (f32, f32, f32, f32),
-            fog_f: Option<f32>,
+            first: i32,
+            max_y: i32,
+            row_step: usize,
+            stride: u32,
+            zstride: u32,
             written: &mut u32,
             last: &mut u32,
-        ) -> i32 {
+        ) {
             let t = self.t;
             let m = self.m;
             // SAFETY (all vld1/vst1 in this fn): unaligned-tolerant NEON
@@ -4242,169 +4232,187 @@ pub(crate) mod neon {
             let zsh = vdupq_n_s64(self.zshift as i64);
             let zmask32 = vdupq_n_u32(self.zbuf_mask);
             let zw = vdupq_n_u32(t.zbuf_width);
-            // Row-level z eligibility: buffer bound, row inside it, and
-            // the func/write combination live — the same terms the scalar
-            // loop folds into `z_in`.
-            let zrow_ok = self.zbuf_addr != 0
-                && (py as u32) < t.zbuf_height
-                && (t.zwrite != 0 || t.zfunc < 8);
             let zwrite_on = t.zwrite != 0;
-            // Whole-window memory checks at row scope: the widest chunk
-            // access is an 8-byte vector at px*2, so `px_hi*2 + 8` covers
-            // every lane the loop can reach. When they hold, the per-chunk
-            // rd16x4/wr16x4 bounds checks collapse to raw ld1/st1.
+            // Whole-window memory bound: the widest chunk access is an
+            // 8-byte vector at px*2, so `row + px_hi*2 + 8` covers every
+            // lane the loop can reach. Rows passing it collapse the
+            // per-chunk rd16x4/wr16x4 bounds checks into raw ld1/st1.
             let lim = self.m.b.len() as u64;
             let bp = self.m.b.as_ptr() as *const u8;
-            let zraw = zrow_ok && zrow as u64 + px_hi as u64 * 2 + 8 <= lim;
-            let rtraw = rtrow as u64 + px_hi as u64 * 2 + 8 <= lim;
-
-            let mut px = px_lo;
-            // The last partial chunk runs with the excess lanes masked —
-            // cheaper than paying the full scalar pixel path for 1-3
-            // tail pixels.
-            while px <= px_hi {
-                // Interior chunks (all four lanes inside the span) skip
-                // the lane-mask vector setup; edge chunks compute it.
-                let interior = px + 3 <= px_hi;
-                let lane_ok = if interior {
-                    vdupq_n_u32(u32::MAX)
-                } else {
-                    vcleq_s32(vaddq_s32(vdupq_n_s32(px), iota_i), vdupq_n_s32(px_hi))
-                };
-                let dxf = vaddq_f32(vdupq_n_f32((px - px_lo) as f32), iota);
-                let w0v = vaddq_f32(vdupq_n_f32(w0b), vmulq_f32(dxf, dw0dx_v));
-                let w1v = vaddq_f32(vdupq_n_f32(w1b), vmulq_f32(dxf, dw1dx_v));
-                let w2v = vsubq_f32(vsubq_f32(area_v, w0v), w1v);
-                let alpha = vmulq_f32(w0v, inv_area_v);
-                let beta = vmulq_f32(w1v, inv_area_v);
-                let gamma = vmulq_f32(w2v, inv_area_v);
-                // Depth field for all lanes, then a per-lane eligibility
-                // and pass mask matching `z_in`/`z_passes`. With no live
-                // z the whole block collapses to an all-pass mask. An
-                // interior chunk fully inside the z-buffer row has every
-                // lane eligible — no mask math at all.
-                let all_zin = zrow_ok && interior && (px as u32 + 3) < t.zbuf_width;
-                let zin = if zrow_ok {
-                    if all_zin {
-                        lane_ok
-                    } else {
-                        let pxv = vaddq_s32(vdupq_n_s32(px), iota_i);
-                        vandq_u32(vcltq_u32(vreinterpretq_u32_s32(pxv), zw), lane_ok)
-                    }
-                } else {
-                    vdupq_n_u32(0)
-                };
-                let mut zf = vdupq_n_u32(0);
-                let mut zcur_v = vdupq_n_u32(0);
-                let mut zin_a = [0u32; 4];
-                let mut pass = lane_ok;
-                if zrow_ok {
-                    let znum = vaddq_f32(
-                        vaddq_f32(vmulq_f32(alpha, az), vmulq_f32(beta, bz)),
-                        vmulq_f32(gamma, cz),
-                    );
-                    let zc = vminnmq_f32(vmaxnmq_f32(znum, zero4), one4);
-                    let zlo = vcvtq_u64_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(zc)), zmax));
-                    let zhi = vcvtq_u64_f64(vmulq_f64(vcvt_high_f64_f32(zc), zmax));
-                    zf = vcombine_u32(
-                        vmovn_u64(vshlq_u64(zlo, zsh)),
-                        vmovn_u64(vshlq_u64(zhi, zsh)),
-                    );
-
-                    if self.need_zcur {
-                        // The four lanes are consecutive u16s: one 8-byte
-                        // load replaces four bounds-checked reads. Lanes
-                        // with `zin == 0` read dead bytes that `pass`
-                        // masks out below (they never compare or write).
-                        if zraw {
-                            // SAFETY: `zraw` proved px_hi*2+8 inside memory.
-                            zcur_v = unsafe {
-                                vmovl_u16(vld1_u16(
-                                    bp.add(zrow as usize + px as usize * 2) as *const u16
-                                ))
-                            };
-                        } else if let Some(w) = m.rd16x4(zrow + px as u32 * 2) {
-                            zcur_v = unsafe { vmovl_u16(vld1_u16(w.as_ptr())) };
-                        } else {
-                            unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
-                            let mut zcur = [0u32; 4];
-                            for (i, zc) in zcur.iter_mut().enumerate() {
-                                if zin_a[i] != 0 {
-                                    *zc = depth_read(m, zrow + (px + i as i32) as u32 * 2, 2);
-                                }
-                            }
-                            zcur_v = unsafe { vld1q_u32(zcur.as_ptr()) };
-                        }
-                    }
-                    let zcurm = vandq_u32(zcur_v, zmask32);
-                    let zpass = match t.zfunc {
-                        1 => vdupq_n_u32(0),
-                        2 => vcltq_u32(zf, zcurm),
-                        3 => vceqq_u32(zf, zcurm),
-                        4 => vcleq_u32(zf, zcurm),
-                        5 => vcgtq_u32(zf, zcurm),
-                        6 => vmvnq_u32(vceqq_u32(zf, zcurm)),
-                        7 => vcgeq_u32(zf, zcurm),
-                        _ => vdupq_n_u32(u32::MAX),
-                    };
-                    // Proceed where !z_in or the test passed; a fully
-                    // eligible interior chunk reduces the mask to zpass.
-                    pass = if all_zin {
-                        zpass
-                    } else {
-                        vandq_u32(vorrq_u32(vmvnq_u32(zin), zpass), lane_ok)
-                    };
-                }
-
-                // Whole-chunk exit: every lane failed the depth test (or
-                // fell off the span) — alpha-test below can only remove
-                // lanes, so nothing after this can write. Overdrawn
-                // frames spend most chunks here.
-                if vmaxvq_u32(pass) == 0 {
-                    px += 4;
+            for py in (first..max_y).step_by(row_step) {
+                let Some(r) = super::row_setup(tri, py, t) else {
                     continue;
-                }
+                };
+                let (px_lo, px_hi) = (r.px_lo, r.px_hi);
+                let (w0b, w1b) = (r.w0, r.w1);
+                let (wsum_b, unum_b, vnum_b, uaff_b, vaff_b) =
+                    (r.wsum_b, r.unum_b, r.vnum_b, r.uaff_b, r.vaff_b);
+                let diff_b = r.diff_b;
+                let fog_f = r.fog_f;
+                let zrow = self.zbuf_addr.wrapping_add(py as u32 * zstride);
+                let rtrow = t.rt_addr.wrapping_add(py as u32 * stride);
+                // Row-level z eligibility: buffer bound, row inside it,
+                // and the func/write combination live — the same terms
+                // the scalar loop folds into `z_in`.
+                let zrow_ok = self.zbuf_addr != 0
+                    && (py as u32) < t.zbuf_height
+                    && (zwrite_on || t.zfunc < 8);
+                let zraw = zrow_ok && zrow as u64 + px_hi as u64 * 2 + 8 <= lim;
+                let rtraw = rtrow as u64 + px_hi as u64 * 2 + 8 <= lim;
 
-                let wsum = vaddq_f32(vdupq_n_f32(wsum_b), vmulq_f32(dxf, gwsum));
-                let unum = vaddq_f32(vdupq_n_f32(unum_b), vmulq_f32(dxf, guw));
-                let vnum = vaddq_f32(vdupq_n_f32(vnum_b), vmulq_f32(dxf, gvw));
-                let uaff = vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu));
-                let vaff = vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv));
-                let dfr = vaddq_f32(vdupq_n_f32(diff_b.0), vmulq_f32(dxf, gdr));
-                let dfg = vaddq_f32(vdupq_n_f32(diff_b.1), vmulq_f32(dxf, gdg));
-                let dfb = vaddq_f32(vdupq_n_f32(diff_b.2), vmulq_f32(dxf, gdb));
-                let dfa = vaddq_f32(vdupq_n_f32(diff_b.3), vmulq_f32(dxf, gda));
-
-                // Perspective or affine texture coordinates per lane.
-                let wnz = vmvnq_u32(vceqq_f32(wsum, zero4));
-                let mut pass_a = [0u32; 4];
-                unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
-                let (tr, tg, tb, tal) = if !self.textured {
-                    // Failed lanes keep 0 like the scalar path's
-                    // untouched arrays; passing lanes sample white.
-                    let pm = vmovn_u32(pass);
-                    let w = vand_u16(vdup_n_u16(0xff), pm);
-                    (w, w, w, w)
-                } else {
-                    let (iw, persp_m) = if tri.const_w != 0.0 {
-                        (vdupq_n_f32(tri.const_w), vdupq_n_u32(u32::MAX))
+                let mut px = px_lo;
+                // The last partial chunk runs with the excess lanes
+                // masked — cheaper than paying the full scalar pixel
+                // path for 1-3 tail pixels.
+                while px <= px_hi {
+                    // Interior chunks (all four lanes inside the span) skip
+                    // the lane-mask vector setup; edge chunks compute it.
+                    let interior = px + 3 <= px_hi;
+                    let lane_ok = if interior {
+                        vdupq_n_u32(u32::MAX)
                     } else {
-                        (vdivq_f32(one4, wsum), wnz)
+                        vcleq_s32(vaddq_s32(vdupq_n_s32(px), iota_i), vdupq_n_s32(px_hi))
                     };
-                    let uu = vbslq_f32(persp_m, vmulq_f32(unum, iw), uaff);
-                    let vv = vbslq_f32(persp_m, vmulq_f32(vnum, iw), vaff);
-                    // The mip/filter pick is per-pixel only when vertex w
-                    // varies; `tri_tex` already holds the uniform pick.
-                    // A per-lane pick that still lands on one level for
-                    // all four lanes takes the vector gather too.
-                    let sel: [(u32, u32, u32, bool); 4] = match tri.tri_tex {
-                        Some(s) => [s; 4],
-                        None => {
-                            let rho = match tri.uv_grad {
-                                Some(((_, _), (_, _), (duw0, duw1), (dvw0, dvw1), (dw0, dw1))) => {
-                                    let twv = vdupq_n_f32(t.tex_width as f32);
-                                    let thv = vdupq_n_f32(t.tex_height as f32);
-                                    let t1 =
+                    let dxf = vaddq_f32(vdupq_n_f32((px - px_lo) as f32), iota);
+                    let w0v = vaddq_f32(vdupq_n_f32(w0b), vmulq_f32(dxf, dw0dx_v));
+                    let w1v = vaddq_f32(vdupq_n_f32(w1b), vmulq_f32(dxf, dw1dx_v));
+                    let w2v = vsubq_f32(vsubq_f32(area_v, w0v), w1v);
+                    let alpha = vmulq_f32(w0v, inv_area_v);
+                    let beta = vmulq_f32(w1v, inv_area_v);
+                    let gamma = vmulq_f32(w2v, inv_area_v);
+                    // Depth field for all lanes, then a per-lane eligibility
+                    // and pass mask matching `z_in`/`z_passes`. With no live
+                    // z the whole block collapses to an all-pass mask. An
+                    // interior chunk fully inside the z-buffer row has every
+                    // lane eligible — no mask math at all.
+                    let all_zin = zrow_ok && interior && (px as u32 + 3) < t.zbuf_width;
+                    let zin = if zrow_ok {
+                        if all_zin {
+                            lane_ok
+                        } else {
+                            let pxv = vaddq_s32(vdupq_n_s32(px), iota_i);
+                            vandq_u32(vcltq_u32(vreinterpretq_u32_s32(pxv), zw), lane_ok)
+                        }
+                    } else {
+                        vdupq_n_u32(0)
+                    };
+                    let mut zf = vdupq_n_u32(0);
+                    let mut zcur_v = vdupq_n_u32(0);
+                    let mut zin_a = [0u32; 4];
+                    let mut pass = lane_ok;
+                    if zrow_ok {
+                        let znum = vaddq_f32(
+                            vaddq_f32(vmulq_f32(alpha, az), vmulq_f32(beta, bz)),
+                            vmulq_f32(gamma, cz),
+                        );
+                        let zc = vminnmq_f32(vmaxnmq_f32(znum, zero4), one4);
+                        let zlo = vcvtq_u64_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(zc)), zmax));
+                        let zhi = vcvtq_u64_f64(vmulq_f64(vcvt_high_f64_f32(zc), zmax));
+                        zf = vcombine_u32(
+                            vmovn_u64(vshlq_u64(zlo, zsh)),
+                            vmovn_u64(vshlq_u64(zhi, zsh)),
+                        );
+
+                        if self.need_zcur {
+                            // The four lanes are consecutive u16s: one 8-byte
+                            // load replaces four bounds-checked reads. Lanes
+                            // with `zin == 0` read dead bytes that `pass`
+                            // masks out below (they never compare or write).
+                            if zraw {
+                                // SAFETY: `zraw` proved px_hi*2+8 inside memory.
+                                zcur_v = unsafe {
+                                    vmovl_u16(vld1_u16(
+                                        bp.add(zrow as usize + px as usize * 2) as *const u16
+                                    ))
+                                };
+                            } else if let Some(w) = m.rd16x4(zrow + px as u32 * 2) {
+                                zcur_v = unsafe { vmovl_u16(vld1_u16(w.as_ptr())) };
+                            } else {
+                                unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
+                                let mut zcur = [0u32; 4];
+                                for (i, zc) in zcur.iter_mut().enumerate() {
+                                    if zin_a[i] != 0 {
+                                        *zc = depth_read(m, zrow + (px + i as i32) as u32 * 2, 2);
+                                    }
+                                }
+                                zcur_v = unsafe { vld1q_u32(zcur.as_ptr()) };
+                            }
+                        }
+                        let zcurm = vandq_u32(zcur_v, zmask32);
+                        let zpass = match t.zfunc {
+                            1 => vdupq_n_u32(0),
+                            2 => vcltq_u32(zf, zcurm),
+                            3 => vceqq_u32(zf, zcurm),
+                            4 => vcleq_u32(zf, zcurm),
+                            5 => vcgtq_u32(zf, zcurm),
+                            6 => vmvnq_u32(vceqq_u32(zf, zcurm)),
+                            7 => vcgeq_u32(zf, zcurm),
+                            _ => vdupq_n_u32(u32::MAX),
+                        };
+                        // Proceed where !z_in or the test passed; a fully
+                        // eligible interior chunk reduces the mask to zpass.
+                        pass = if all_zin {
+                            zpass
+                        } else {
+                            vandq_u32(vorrq_u32(vmvnq_u32(zin), zpass), lane_ok)
+                        };
+                    }
+
+                    // Whole-chunk exit: every lane failed the depth test (or
+                    // fell off the span) — alpha-test below can only remove
+                    // lanes, so nothing after this can write. Overdrawn
+                    // frames spend most chunks here.
+                    if vmaxvq_u32(pass) == 0 {
+                        px += 4;
+                        continue;
+                    }
+
+                    let wsum = vaddq_f32(vdupq_n_f32(wsum_b), vmulq_f32(dxf, gwsum));
+                    let unum = vaddq_f32(vdupq_n_f32(unum_b), vmulq_f32(dxf, guw));
+                    let vnum = vaddq_f32(vdupq_n_f32(vnum_b), vmulq_f32(dxf, gvw));
+                    let uaff = vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu));
+                    let vaff = vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv));
+                    let dfr = vaddq_f32(vdupq_n_f32(diff_b.0), vmulq_f32(dxf, gdr));
+                    let dfg = vaddq_f32(vdupq_n_f32(diff_b.1), vmulq_f32(dxf, gdg));
+                    let dfb = vaddq_f32(vdupq_n_f32(diff_b.2), vmulq_f32(dxf, gdb));
+                    let dfa = vaddq_f32(vdupq_n_f32(diff_b.3), vmulq_f32(dxf, gda));
+
+                    // Perspective or affine texture coordinates per lane.
+                    let wnz = vmvnq_u32(vceqq_f32(wsum, zero4));
+                    let mut pass_a = [0u32; 4];
+                    unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
+                    let (tr, tg, tb, tal) = if !self.textured {
+                        // Failed lanes keep 0 like the scalar path's
+                        // untouched arrays; passing lanes sample white.
+                        let pm = vmovn_u32(pass);
+                        let w = vand_u16(vdup_n_u16(0xff), pm);
+                        (w, w, w, w)
+                    } else {
+                        let (iw, persp_m) = if tri.const_w != 0.0 {
+                            (vdupq_n_f32(tri.const_w), vdupq_n_u32(u32::MAX))
+                        } else {
+                            (vdivq_f32(one4, wsum), wnz)
+                        };
+                        let uu = vbslq_f32(persp_m, vmulq_f32(unum, iw), uaff);
+                        let vv = vbslq_f32(persp_m, vmulq_f32(vnum, iw), vaff);
+                        // The mip/filter pick is per-pixel only when vertex w
+                        // varies; `tri_tex` already holds the uniform pick.
+                        // A per-lane pick that still lands on one level for
+                        // all four lanes takes the vector gather too.
+                        let sel: [(u32, u32, u32, bool); 4] = match tri.tri_tex {
+                            Some(s) => [s; 4],
+                            None => {
+                                let rho = match tri.uv_grad {
+                                    Some((
+                                        (_, _),
+                                        (_, _),
+                                        (duw0, duw1),
+                                        (dvw0, dvw1),
+                                        (dw0, dw1),
+                                    )) => {
+                                        let twv = vdupq_n_f32(t.tex_width as f32);
+                                        let thv = vdupq_n_f32(t.tex_height as f32);
+                                        let t1 =
                                         |duw: f32, dw: f32, wn: float32x4_t, sc: float32x4_t| {
                                             // |duw - wn*dw| * iw * texdim
                                             vabsq_f32(vmulq_f32(
@@ -4418,322 +4426,328 @@ pub(crate) mod neon {
                                                 sc,
                                             ))
                                         };
-                                    let rp = vmaxnmq_f32(
-                                        vmaxnmq_f32(
+                                        let rp = vmaxnmq_f32(
                                             vmaxnmq_f32(
-                                                t1(duw0, dw0, uu, twv),
-                                                t1(dvw0, dw0, vv, thv),
+                                                vmaxnmq_f32(
+                                                    t1(duw0, dw0, uu, twv),
+                                                    t1(dvw0, dw0, vv, thv),
+                                                ),
+                                                t1(duw1, dw1, uu, twv),
                                             ),
-                                            t1(duw1, dw1, uu, twv),
-                                        ),
-                                        t1(dvw1, dw1, vv, thv),
-                                    );
-                                    vbslq_f32(persp_m, rp, vdupq_n_f32(tri.rho_aff))
+                                            t1(dvw1, dw1, vv, thv),
+                                        );
+                                        vbslq_f32(persp_m, rp, vdupq_n_f32(tri.rho_aff))
+                                    }
+                                    None => zero4,
+                                };
+                                let mut ra = [0f32; 4];
+                                unsafe { vst1q_f32(ra.as_mut_ptr(), rho) };
+                                ra.map(|r| mip_pick(t, self.base_level, r))
+                            }
+                        };
+                        if sel[0] == sel[1] && sel[1] == sel[2] && sel[2] == sel[3] {
+                            let (ta, tw, th, lin) = sel[0];
+                            if tw == 0 || th == 0 {
+                                // `sample_texel*` returns None for a
+                                // zero-sized level -> magenta on pass lanes.
+                                let pm = vmovn_u32(pass);
+                                (
+                                    vand_u16(vdup_n_u16(0xff), pm),
+                                    vdup_n_u16(0),
+                                    vdup_n_u16(0),
+                                    vand_u16(vdup_n_u16(0xff), pm),
+                                )
+                            } else if lin {
+                                unsafe { self.gather_linear(uu, vv, ta, tw, th, &pass_a) }
+                            } else {
+                                unsafe { self.gather_point(uu, vv, ta, tw, th, &pass_a) }
+                            }
+                        } else {
+                            // The four lanes picked different mip levels or
+                            // filters — rare; keep the scalar per-lane path.
+                            let mut ua = [0f32; 4];
+                            let mut va = [0f32; 4];
+                            unsafe { vst1q_f32(ua.as_mut_ptr(), uu) };
+                            unsafe { vst1q_f32(va.as_mut_ptr(), vv) };
+                            let mut tr = [0u16; 4];
+                            let mut tg = [0u16; 4];
+                            let mut tb = [0u16; 4];
+                            let mut tal = [0u16; 4];
+                            for i in 0..4 {
+                                if pass_a[i] == 0 {
+                                    continue;
                                 }
-                                None => zero4,
-                            };
-                            let mut ra = [0f32; 4];
-                            unsafe { vst1q_f32(ra.as_mut_ptr(), rho) };
-                            ra.map(|r| mip_pick(t, self.base_level, r))
+                                let (ta, tw, th, lin) = sel[i];
+                                let (r, g, b, al) = if lin {
+                                    sample_texel_linear(
+                                        m, ta, tw, th, ua[i], va[i], t.tex_fmt, t.addr_u, t.addr_v,
+                                    )
+                                } else {
+                                    sample_texel(
+                                        m, ta, tw, th, ua[i], va[i], t.tex_fmt, t.addr_u, t.addr_v,
+                                    )
+                                }
+                                .unwrap_or((0xff, 0, 0, 0xff));
+                                tr[i] = r as u16;
+                                tg[i] = g as u16;
+                                tb[i] = b as u16;
+                                tal[i] = al as u16;
+                            }
+                            (
+                                unsafe { vld1_u16(tr.as_ptr()) },
+                                unsafe { vld1_u16(tg.as_ptr()) },
+                                unsafe { vld1_u16(tb.as_ptr()) },
+                                unsafe { vld1_u16(tal.as_ptr()) },
+                            )
                         }
                     };
-                    if sel[0] == sel[1] && sel[1] == sel[2] && sel[2] == sel[3] {
-                        let (ta, tw, th, lin) = sel[0];
-                        if tw == 0 || th == 0 {
-                            // `sample_texel*` returns None for a
-                            // zero-sized level -> magenta on pass lanes.
-                            let pm = vmovn_u32(pass);
-                            (
-                                vand_u16(vdup_n_u16(0xff), pm),
-                                vdup_n_u16(0),
-                                vdup_n_u16(0),
-                                vand_u16(vdup_n_u16(0xff), pm),
-                            )
-                        } else if lin {
-                            unsafe { self.gather_linear(uu, vv, ta, tw, th, &pass_a) }
-                        } else {
-                            unsafe { self.gather_point(uu, vv, ta, tw, th, &pass_a) }
-                        }
+
+                    // Interpolated diffuse channels clamped to u8, matching
+                    // `(x as u32).min(255)`.
+                    let c255 =
+                        |v: float32x4_t| vmovn_u32(vminq_u32(vcvtq_u32_f32(v), vdupq_n_u32(255)));
+                    let (dr, dg, db, da) = if self.flat {
+                        (
+                            vdup_n_u16(((tri.a.diffuse >> 16) & 0xff) as u16),
+                            vdup_n_u16(((tri.a.diffuse >> 8) & 0xff) as u16),
+                            vdup_n_u16((tri.a.diffuse & 0xff) as u16),
+                            vdup_n_u16((tri.a.diffuse >> 24) as u16),
+                        )
                     } else {
-                        // The four lanes picked different mip levels or
-                        // filters — rare; keep the scalar per-lane path.
-                        let mut ua = [0f32; 4];
-                        let mut va = [0f32; 4];
-                        unsafe { vst1q_f32(ua.as_mut_ptr(), uu) };
-                        unsafe { vst1q_f32(va.as_mut_ptr(), vv) };
-                        let mut tr = [0u16; 4];
-                        let mut tg = [0u16; 4];
-                        let mut tb = [0u16; 4];
-                        let mut tal = [0u16; 4];
+                        (c255(dfr), c255(dfg), c255(dfb), c255(dfa))
+                    };
+                    let mut ro = unsafe { div255(vmul_u16(tr, dr)) };
+                    let mut go = unsafe { div255(vmul_u16(tg, dg)) };
+                    let mut bo = unsafe { div255(vmul_u16(tb, db)) };
+                    let sa = unsafe { div255(vmul_u16(tal, da)) };
+
+                    // Linear fog: rgb -> rgb*f + fc*(1-f), same op order as
+                    // the scalar; lanes with w_sum == 0 keep the unfogged
+                    // color and a NaN factor yields 0 like `NaN as u8`.
+                    if t.fog_linear {
+                        let fv = match fog_f {
+                            Some(f) => vdupq_n_f32(f),
+                            None => {
+                                let fraw = vdivq_f32(
+                                    vsubq_f32(vdupq_n_f32(t.fog_end), vdivq_f32(one4, wsum)),
+                                    vdupq_n_f32(t.fog_end - t.fog_start),
+                                );
+                                let fcl = vminnmq_f32(vmaxnmq_f32(fraw, zero4), one4);
+                                vbslq_f32(vceqq_f32(fraw, fraw), fcl, fraw)
+                            }
+                        };
+                        let invf = vsubq_f32(one4, fv);
+                        let wnz16 = vmovn_u32(wnz);
+                        let mix = |c: uint16x4_t, fc: u8| {
+                            vmovn_u32(vcvtq_u32_f32(vaddq_f32(
+                                vmulq_f32(vcvtq_f32_u32(vmovl_u16(c)), fv),
+                                vmulq_f32(vdupq_n_f32(fc as f32), invf),
+                            )))
+                        };
+                        ro = vbsl_u16(wnz16, mix(ro, t.fog_rgb.0), ro);
+                        go = vbsl_u16(wnz16, mix(go, t.fog_rgb.1), go);
+                        bo = vbsl_u16(wnz16, mix(bo, t.fog_rgb.2), bo);
+                    }
+
+                    // Alpha test gates both writes, as in the scalar.
+                    if t.alpha_test != 0 {
+                        let sa32 = vmovl_u16(sa);
+                        let aref = vdupq_n_u32(t.alpha_ref);
+                        let am = match t.alpha_func {
+                            1 => vdupq_n_u32(0),
+                            2 => vcltq_u32(sa32, aref),
+                            3 => vceqq_u32(sa32, aref),
+                            4 => vcleq_u32(sa32, aref),
+                            5 => vcgtq_u32(sa32, aref),
+                            6 => vmvnq_u32(vceqq_u32(sa32, aref)),
+                            7 => vcgeq_u32(sa32, aref),
+                            _ => vdupq_n_u32(u32::MAX),
+                        };
+                        pass = vandq_u32(pass, am);
+                    }
+
+                    let mut col = vorr_u16(
+                        vorr_u16(
+                            vshl_n_u16(vshr_n_u16(ro, 3), 11),
+                            vshl_n_u16(vshr_n_u16(go, 2), 5),
+                        ),
+                        vshr_n_u16(bo, 3),
+                    );
+
+                    // Ordered Bayer dither: the per-lane threshold is the
+                    // row's 4-entry pattern rotated by px&3.
+                    if t.dither {
+                        const BAYER: [[u16; 4]; 4] =
+                            [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+                        let brow = &BAYER[(py & 3) as usize];
+                        let thr = [
+                            brow[(px & 3) as usize],
+                            brow[((px + 1) & 3) as usize],
+                            brow[((px + 2) & 3) as usize],
+                            brow[((px + 3) & 3) as usize],
+                        ];
+                        let t4 = unsafe { vld1_u16(thr.as_ptr()) };
+                        let r5 = vmin_u16(
+                            vshr_n_u16(vadd_u16(ro, vshr_n_u16(t4, 1)), 3),
+                            vdup_n_u16(31),
+                        );
+                        let g6 = vmin_u16(
+                            vshr_n_u16(vadd_u16(go, vshr_n_u16(t4, 2)), 2),
+                            vdup_n_u16(63),
+                        );
+                        let b5 = vmin_u16(
+                            vshr_n_u16(vadd_u16(bo, vshr_n_u16(t4, 1)), 3),
+                            vdup_n_u16(31),
+                        );
+                        col = vorr_u16(vorr_u16(vshl_n_u16(r5, 11), vshl_n_u16(g6, 5)), b5);
+                    }
+
+                    // SRCALPHA/INVSRCALPHA and ONE/ONE — the pairs MM2
+                    // programs. The dst read is a scalar gather like zcur;
+                    // failing lanes' zeroed dst blends to garbage that
+                    // `pass` discards. ONE/ONE is the same s*fa + d*fb
+                    // shape with both factors 1.
+                    if t.alpha_blend != 0 {
+                        // Four consecutive u16s, same as the zcur gather:
+                        // failed lanes read dead bytes that `pass` discards.
+                        let dch = if rtraw {
+                            // SAFETY: `rtraw` proved px_hi*2+8 inside memory.
+                            unsafe {
+                                vld1_u16(bp.add(rtrow as usize + px as usize * 2) as *const u16)
+                            }
+                        } else {
+                            match m.rd16x4(rtrow + px as u32 * 2) {
+                                Some(w) => unsafe { vld1_u16(w.as_ptr()) },
+                                None => {
+                                    let mut da = [0u16; 4];
+                                    for (i, d) in da.iter_mut().enumerate() {
+                                        if pass_a[i] != 0 {
+                                            *d = depth_read(
+                                                m,
+                                                rtrow + (px + i as i32) as u32 * 2,
+                                                2,
+                                            )
+                                                as u16;
+                                        }
+                                    }
+                                    unsafe { vld1_u16(da.as_ptr()) }
+                                }
+                            }
+                        };
+                        let (sa_n, inv) = if t.src_blend == 5 {
+                            let sa_n = vdivq_f32(vcvtq_f32_u32(vmovl_u16(sa)), vdupq_n_f32(255.0));
+                            (sa_n, vsubq_f32(one4, sa_n))
+                        } else {
+                            (one4, one4)
+                        };
+                        let m31 = vdupq_n_f32(31.0);
+                        let m63 = vdupq_n_f32(63.0);
+                        let b31 = vdup_n_u16(0x1f);
+                        let b63 = vdup_n_u16(0x3f);
+                        let un5 = |v: uint16x4_t| vcvtq_f32_u32(vmovl_u16(vand_u16(v, b31)));
+                        let un6 = |v: uint16x4_t| vcvtq_f32_u32(vmovl_u16(vand_u16(v, b63)));
+                        let q = |s: float32x4_t, d: float32x4_t, mx: float32x4_t| {
+                            vmovn_u32(vcvtq_u32_f32(vmulq_f32(
+                                vminnmq_f32(
+                                    vmaxnmq_f32(
+                                        vaddq_f32(vmulq_f32(s, sa_n), vmulq_f32(d, inv)),
+                                        zero4,
+                                    ),
+                                    one4,
+                                ),
+                                mx,
+                            )))
+                        };
+                        let or_ = q(
+                            vdivq_f32(vcvtq_f32_u32(vmovl_u16(vshr_n_u16(col, 11))), m31),
+                            vdivq_f32(vcvtq_f32_u32(vmovl_u16(vshr_n_u16(dch, 11))), m31),
+                            m31,
+                        );
+                        let og = q(
+                            vdivq_f32(un6(vshr_n_u16(col, 5)), m63),
+                            vdivq_f32(un6(vshr_n_u16(dch, 5)), m63),
+                            m63,
+                        );
+                        let ob = q(vdivq_f32(un5(col), m31), vdivq_f32(un5(dch), m31), m31);
+                        col = vorr_u16(vorr_u16(vshl_n_u16(or_, 11), vshl_n_u16(og, 5)), ob);
+                    }
+
+                    // (zcur & !mask) | zfield for the write; scalar per lane.
+                    let zfin = vorrq_u32(vandq_u32(zcur_v, vmvnq_u32(zmask32)), zf);
+                    let mut nw = 0u32;
+                    let mut lc = *last;
+                    // Interior chunks are all-pass: one 8-byte store per
+                    // buffer replaces four bounds-checked writes. Windows
+                    // that fall off the buffer end take the per-lane loop,
+                    // which drops each out-of-range lane like `wr`. The lane
+                    // arrays materialize only inside those rare tails.
+                    let full = vminvq_u32(pass) == u32::MAX;
+                    if zwrite_on {
+                        if full && vminvq_u32(zin) == u32::MAX {
+                            if zraw {
+                                // SAFETY: `zraw` proved px_hi*2+8 inside memory.
+                                unsafe {
+                                    vst1_u16(
+                                        bp.add(zrow as usize + px as usize * 2) as *mut u16,
+                                        vmovn_u32(zfin),
+                                    )
+                                };
+                            } else {
+                                let mut za = [0u16; 4];
+                                unsafe { vst1_u16(za.as_mut_ptr(), vmovn_u32(zfin)) };
+                                if !m.wr16x4(zrow + px as u32 * 2, za) {
+                                    let mut zf_a = [0u32; 4];
+                                    unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
+                                    for (i, &zf) in zf_a.iter().enumerate() {
+                                        depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf);
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut zf_a = [0u32; 4];
+                            unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
+                            unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
+                            unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
+                            for i in 0..4 {
+                                if pass_a[i] != 0 && zin_a[i] != 0 {
+                                    depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf_a[i]);
+                                }
+                            }
+                        }
+                    }
+                    let wide = full
+                        && if rtraw {
+                            // SAFETY: `rtraw` proved px_hi*2+8 inside memory.
+                            unsafe {
+                                vst1_u16(bp.add(rtrow as usize + px as usize * 2) as *mut u16, col)
+                            };
+                            true
+                        } else {
+                            let mut col_a = [0u16; 4];
+                            unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
+                            m.wr16x4(rtrow + px as u32 * 2, col_a)
+                        };
+                    if wide {
+                        nw = 4;
+                        lc = vget_lane_u16(col, 3) as u32;
+                    } else {
+                        let mut col_a = [0u16; 4];
+                        unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
+                        unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                         for i in 0..4 {
                             if pass_a[i] == 0 {
                                 continue;
                             }
-                            let (ta, tw, th, lin) = sel[i];
-                            let (r, g, b, al) = if lin {
-                                sample_texel_linear(
-                                    m, ta, tw, th, ua[i], va[i], t.tex_fmt, t.addr_u, t.addr_v,
-                                )
-                            } else {
-                                sample_texel(
-                                    m, ta, tw, th, ua[i], va[i], t.tex_fmt, t.addr_u, t.addr_v,
-                                )
-                            }
-                            .unwrap_or((0xff, 0, 0, 0xff));
-                            tr[i] = r as u16;
-                            tg[i] = g as u16;
-                            tb[i] = b as u16;
-                            tal[i] = al as u16;
-                        }
-                        (
-                            unsafe { vld1_u16(tr.as_ptr()) },
-                            unsafe { vld1_u16(tg.as_ptr()) },
-                            unsafe { vld1_u16(tb.as_ptr()) },
-                            unsafe { vld1_u16(tal.as_ptr()) },
-                        )
-                    }
-                };
-
-                // Interpolated diffuse channels clamped to u8, matching
-                // `(x as u32).min(255)`.
-                let c255 =
-                    |v: float32x4_t| vmovn_u32(vminq_u32(vcvtq_u32_f32(v), vdupq_n_u32(255)));
-                let (dr, dg, db, da) = if self.flat {
-                    (
-                        vdup_n_u16(((tri.a.diffuse >> 16) & 0xff) as u16),
-                        vdup_n_u16(((tri.a.diffuse >> 8) & 0xff) as u16),
-                        vdup_n_u16((tri.a.diffuse & 0xff) as u16),
-                        vdup_n_u16((tri.a.diffuse >> 24) as u16),
-                    )
-                } else {
-                    (c255(dfr), c255(dfg), c255(dfb), c255(dfa))
-                };
-                let mut ro = unsafe { div255(vmul_u16(tr, dr)) };
-                let mut go = unsafe { div255(vmul_u16(tg, dg)) };
-                let mut bo = unsafe { div255(vmul_u16(tb, db)) };
-                let sa = unsafe { div255(vmul_u16(tal, da)) };
-
-                // Linear fog: rgb -> rgb*f + fc*(1-f), same op order as
-                // the scalar; lanes with w_sum == 0 keep the unfogged
-                // color and a NaN factor yields 0 like `NaN as u8`.
-                if t.fog_linear {
-                    let fv = match fog_f {
-                        Some(f) => vdupq_n_f32(f),
-                        None => {
-                            let fraw = vdivq_f32(
-                                vsubq_f32(vdupq_n_f32(t.fog_end), vdivq_f32(one4, wsum)),
-                                vdupq_n_f32(t.fog_end - t.fog_start),
-                            );
-                            let fcl = vminnmq_f32(vmaxnmq_f32(fraw, zero4), one4);
-                            vbslq_f32(vceqq_f32(fraw, fraw), fcl, fraw)
-                        }
-                    };
-                    let invf = vsubq_f32(one4, fv);
-                    let wnz16 = vmovn_u32(wnz);
-                    let mix = |c: uint16x4_t, fc: u8| {
-                        vmovn_u32(vcvtq_u32_f32(vaddq_f32(
-                            vmulq_f32(vcvtq_f32_u32(vmovl_u16(c)), fv),
-                            vmulq_f32(vdupq_n_f32(fc as f32), invf),
-                        )))
-                    };
-                    ro = vbsl_u16(wnz16, mix(ro, t.fog_rgb.0), ro);
-                    go = vbsl_u16(wnz16, mix(go, t.fog_rgb.1), go);
-                    bo = vbsl_u16(wnz16, mix(bo, t.fog_rgb.2), bo);
-                }
-
-                // Alpha test gates both writes, as in the scalar.
-                if t.alpha_test != 0 {
-                    let sa32 = vmovl_u16(sa);
-                    let aref = vdupq_n_u32(t.alpha_ref);
-                    let am = match t.alpha_func {
-                        1 => vdupq_n_u32(0),
-                        2 => vcltq_u32(sa32, aref),
-                        3 => vceqq_u32(sa32, aref),
-                        4 => vcleq_u32(sa32, aref),
-                        5 => vcgtq_u32(sa32, aref),
-                        6 => vmvnq_u32(vceqq_u32(sa32, aref)),
-                        7 => vcgeq_u32(sa32, aref),
-                        _ => vdupq_n_u32(u32::MAX),
-                    };
-                    pass = vandq_u32(pass, am);
-                }
-
-                let mut col = vorr_u16(
-                    vorr_u16(
-                        vshl_n_u16(vshr_n_u16(ro, 3), 11),
-                        vshl_n_u16(vshr_n_u16(go, 2), 5),
-                    ),
-                    vshr_n_u16(bo, 3),
-                );
-
-                // Ordered Bayer dither: the per-lane threshold is the
-                // row's 4-entry pattern rotated by px&3.
-                if t.dither {
-                    const BAYER: [[u16; 4]; 4] =
-                        [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-                    let brow = &BAYER[(py & 3) as usize];
-                    let thr = [
-                        brow[(px & 3) as usize],
-                        brow[((px + 1) & 3) as usize],
-                        brow[((px + 2) & 3) as usize],
-                        brow[((px + 3) & 3) as usize],
-                    ];
-                    let t4 = unsafe { vld1_u16(thr.as_ptr()) };
-                    let r5 = vmin_u16(
-                        vshr_n_u16(vadd_u16(ro, vshr_n_u16(t4, 1)), 3),
-                        vdup_n_u16(31),
-                    );
-                    let g6 = vmin_u16(
-                        vshr_n_u16(vadd_u16(go, vshr_n_u16(t4, 2)), 2),
-                        vdup_n_u16(63),
-                    );
-                    let b5 = vmin_u16(
-                        vshr_n_u16(vadd_u16(bo, vshr_n_u16(t4, 1)), 3),
-                        vdup_n_u16(31),
-                    );
-                    col = vorr_u16(vorr_u16(vshl_n_u16(r5, 11), vshl_n_u16(g6, 5)), b5);
-                }
-
-                // SRCALPHA/INVSRCALPHA and ONE/ONE — the pairs MM2
-                // programs. The dst read is a scalar gather like zcur;
-                // failing lanes' zeroed dst blends to garbage that
-                // `pass` discards. ONE/ONE is the same s*fa + d*fb
-                // shape with both factors 1.
-                if t.alpha_blend != 0 {
-                    // Four consecutive u16s, same as the zcur gather:
-                    // failed lanes read dead bytes that `pass` discards.
-                    let dch = if rtraw {
-                        // SAFETY: `rtraw` proved px_hi*2+8 inside memory.
-                        unsafe { vld1_u16(bp.add(rtrow as usize + px as usize * 2) as *const u16) }
-                    } else {
-                        match m.rd16x4(rtrow + px as u32 * 2) {
-                            Some(w) => unsafe { vld1_u16(w.as_ptr()) },
-                            None => {
-                                let mut da = [0u16; 4];
-                                for (i, d) in da.iter_mut().enumerate() {
-                                    if pass_a[i] != 0 {
-                                        *d = depth_read(m, rtrow + (px + i as i32) as u32 * 2, 2)
-                                            as u16;
-                                    }
-                                }
-                                unsafe { vld1_u16(da.as_ptr()) }
-                            }
-                        }
-                    };
-                    let (sa_n, inv) = if t.src_blend == 5 {
-                        let sa_n = vdivq_f32(vcvtq_f32_u32(vmovl_u16(sa)), vdupq_n_f32(255.0));
-                        (sa_n, vsubq_f32(one4, sa_n))
-                    } else {
-                        (one4, one4)
-                    };
-                    let m31 = vdupq_n_f32(31.0);
-                    let m63 = vdupq_n_f32(63.0);
-                    let b31 = vdup_n_u16(0x1f);
-                    let b63 = vdup_n_u16(0x3f);
-                    let un5 = |v: uint16x4_t| vcvtq_f32_u32(vmovl_u16(vand_u16(v, b31)));
-                    let un6 = |v: uint16x4_t| vcvtq_f32_u32(vmovl_u16(vand_u16(v, b63)));
-                    let q = |s: float32x4_t, d: float32x4_t, mx: float32x4_t| {
-                        vmovn_u32(vcvtq_u32_f32(vmulq_f32(
-                            vminnmq_f32(
-                                vmaxnmq_f32(
-                                    vaddq_f32(vmulq_f32(s, sa_n), vmulq_f32(d, inv)),
-                                    zero4,
-                                ),
-                                one4,
-                            ),
-                            mx,
-                        )))
-                    };
-                    let or_ = q(
-                        vdivq_f32(vcvtq_f32_u32(vmovl_u16(vshr_n_u16(col, 11))), m31),
-                        vdivq_f32(vcvtq_f32_u32(vmovl_u16(vshr_n_u16(dch, 11))), m31),
-                        m31,
-                    );
-                    let og = q(
-                        vdivq_f32(un6(vshr_n_u16(col, 5)), m63),
-                        vdivq_f32(un6(vshr_n_u16(dch, 5)), m63),
-                        m63,
-                    );
-                    let ob = q(vdivq_f32(un5(col), m31), vdivq_f32(un5(dch), m31), m31);
-                    col = vorr_u16(vorr_u16(vshl_n_u16(or_, 11), vshl_n_u16(og, 5)), ob);
-                }
-
-                // (zcur & !mask) | zfield for the write; scalar per lane.
-                let zfin = vorrq_u32(vandq_u32(zcur_v, vmvnq_u32(zmask32)), zf);
-                let mut nw = 0u32;
-                let mut lc = *last;
-                // Interior chunks are all-pass: one 8-byte store per
-                // buffer replaces four bounds-checked writes. Windows
-                // that fall off the buffer end take the per-lane loop,
-                // which drops each out-of-range lane like `wr`. The lane
-                // arrays materialize only inside those rare tails.
-                let full = vminvq_u32(pass) == u32::MAX;
-                if zwrite_on {
-                    if full && vminvq_u32(zin) == u32::MAX {
-                        if zraw {
-                            // SAFETY: `zraw` proved px_hi*2+8 inside memory.
-                            unsafe {
-                                vst1_u16(
-                                    bp.add(zrow as usize + px as usize * 2) as *mut u16,
-                                    vmovn_u32(zfin),
-                                )
-                            };
-                        } else {
-                            let mut za = [0u16; 4];
-                            unsafe { vst1_u16(za.as_mut_ptr(), vmovn_u32(zfin)) };
-                            if !m.wr16x4(zrow + px as u32 * 2, za) {
-                                let mut zf_a = [0u32; 4];
-                                unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
-                                for (i, &zf) in zf_a.iter().enumerate() {
-                                    depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf);
-                                }
-                            }
-                        }
-                    } else {
-                        let mut zf_a = [0u32; 4];
-                        unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
-                        unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
-                        unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
-                        for i in 0..4 {
-                            if pass_a[i] != 0 && zin_a[i] != 0 {
-                                depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf_a[i]);
-                            }
+                            depth_write(m, rtrow + (px + i as i32) as u32 * 2, 2, col_a[i] as u32);
+                            nw += 1;
+                            lc = col_a[i] as u32;
                         }
                     }
+                    *written += nw;
+                    *last = lc;
+                    px += 4;
                 }
-                let wide = full
-                    && if rtraw {
-                        // SAFETY: `rtraw` proved px_hi*2+8 inside memory.
-                        unsafe {
-                            vst1_u16(bp.add(rtrow as usize + px as usize * 2) as *mut u16, col)
-                        };
-                        true
-                    } else {
-                        let mut col_a = [0u16; 4];
-                        unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
-                        m.wr16x4(rtrow + px as u32 * 2, col_a)
-                    };
-                if wide {
-                    nw = 4;
-                    lc = vget_lane_u16(col, 3) as u32;
-                } else {
-                    let mut col_a = [0u16; 4];
-                    unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
-                    unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
-                    for i in 0..4 {
-                        if pass_a[i] == 0 {
-                            continue;
-                        }
-                        depth_write(m, rtrow + (px + i as i32) as u32 * 2, 2, col_a[i] as u32);
-                        nw += 1;
-                        lc = col_a[i] as u32;
-                    }
-                }
-                *written += nw;
-                *last = lc;
-                px += 4;
             }
-            px
         }
     }
 }
@@ -6968,6 +6982,91 @@ fn render_fill(jobs: &[FillJob], m: PixMem, slot: i32) {
     }
 }
 
+/// Per-row span solve + interpolation bases, shared by the scalar and
+/// NEON paths so both walk identical pixels. The `_b` fields are the
+/// interpolated values at `px_lo`.
+struct RowCtx {
+    px_lo: i32,
+    px_hi: i32,
+    w0: f32,
+    w1: f32,
+    wsum_b: f32,
+    unum_b: f32,
+    vnum_b: f32,
+    uaff_b: f32,
+    vaff_b: f32,
+    diff_b: (f32, f32, f32, f32),
+    fog_f: Option<f32>,
+}
+
+#[inline]
+fn row_setup(tri: &TriSetup, py: i32, t: &RastTargets) -> Option<RowCtx> {
+    let py_f = py as f32 + 0.5;
+    // Inside interval from the per-triangle bound lines: one fma per
+    // constraint, then quantize and clip to the target. The bound
+    // estimate carries ~2ulp of rounding vs the true crossing — the
+    // same class of boundary ambiguity the old per-row division had —
+    // and the weight test in the pixel loop stays the authority on
+    // which boundary pixels are covered.
+    let mut lo = f32::NEG_INFINITY;
+    let mut hi = f32::INFINITY;
+    for &(wc, ddy, invx) in tri.blo.iter().take(tri.nlo) {
+        lo = lo.max(-(wc + ddy * py_f) * invx);
+    }
+    for &(wc, ddy, invx) in tri.bhi.iter().take(tri.nhi) {
+        hi = hi.min(-(wc + ddy * py_f) * invx);
+    }
+    let mut covered = lo <= hi;
+    for &(wc, ddy) in tri.flat.iter().take(tri.nfl) {
+        covered &= wc + ddy * py_f >= 0.0;
+    }
+    let px_lo = (lo.ceil() as i32).max(tri.min_x);
+    let px_hi = (hi.floor() as i32).min(tri.max_x - 1);
+    if px_lo > px_hi || !covered {
+        return None;
+    }
+    // Edge functions at the first inside pixel, evaluated directly
+    // rather than stepped from a scan bound. Every interpolated
+    // quantity is affine in x, so the pixel loop evaluates
+    // `base + dx * grad` per pixel — the same one-fma cost as stepping
+    // an accumulator, but without cross-pixel rounding drift (and it
+    // is the form SIMD lanes evaluate).
+    let w0 = tri.dw0dx * (px_lo as f32 + 0.5) + tri.dw0dy * py_f + tri.w0_const;
+    let w1 = tri.dw1dx * (px_lo as f32 + 0.5) + tri.dw1dy * py_f + tri.w1_const;
+    let a0 = w0 * tri.inv_area;
+    let b0 = w1 * tri.inv_area;
+    let g0 = 1.0 - a0 - b0;
+    let (a, b, c) = (tri.a, tri.b, tri.c);
+    let (dva, dvb, dvc) = (tri.dva, tri.dvb, tri.dvc);
+    let wsum_b = a0 * a.w + b0 * b.w + g0 * c.w;
+    // Under a uniform vertex w the row's w_sum never moves, so the
+    // linear-fog factor is a row constant; other w keeps the per-pixel
+    // evaluation.
+    let fog_f = if t.fog_linear && tri.uniform_w && wsum_b != 0.0 {
+        Some(((t.fog_end - 1.0 / wsum_b) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    Some(RowCtx {
+        px_lo,
+        px_hi,
+        w0,
+        w1,
+        wsum_b,
+        unum_b: a0 * a.u_w + b0 * b.u_w + g0 * c.u_w,
+        vnum_b: a0 * a.v_w + b0 * b.v_w + g0 * c.v_w,
+        uaff_b: a0 * a.u + b0 * b.u + g0 * c.u,
+        vaff_b: a0 * a.v + b0 * b.v + g0 * c.v,
+        diff_b: (
+            a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0,
+            a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1,
+            a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2,
+            a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3,
+        ),
+        fog_f,
+    })
+}
+
 fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = simd;
@@ -7062,108 +7161,53 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
 
         // Everything below was derived once at enqueue — see tri_setup.
         let (a, b, c) = (tri.a, tri.b, tri.c);
-        let (min_x, max_x) = (tri.min_x, tri.max_x);
         let (area, inv_area) = (tri.area, tri.inv_area);
-        let (dw0dx, dw0dy, dw1dx, dw1dy) = (tri.dw0dx, tri.dw0dy, tri.dw1dx, tri.dw1dy);
-        let (w0_const, w1_const) = (tri.w0_const, tri.w1_const);
-        let (blo, nlo) = (tri.blo, tri.nlo);
-        let (bhi, nhi) = (tri.bhi, tri.nhi);
-        let (flat, nfl) = (tri.flat, tri.nfl);
+        let (dw0dx, dw1dx) = (tri.dw0dx, tri.dw1dx);
         let uv_grad = tri.uv_grad;
         let const_w = tri.const_w;
-        let uniform_w = tri.uniform_w;
         let tri_tex = tri.tri_tex;
         let (g_wsum, g_uw, g_vw, g_u, g_v) = (tri.g_wsum, tri.g_uw, tri.g_vw, tri.g_u, tri.g_v);
-        let (dva, dvb, dvc, g_diff) = (tri.dva, tri.dvb, tri.dvc, tri.g_diff);
+        let g_diff = tri.g_diff;
+
+        #[cfg(target_arch = "aarch64")]
+        if let Some(fs) = &fast {
+            // SAFETY: the kernel writes only this tri's covered rows
+            // within the solved spans, through the same bounded `PixMem`
+            // — identical span math to the scalar loop via `row_setup`.
+            unsafe {
+                fs.run_rows(
+                    tri,
+                    first,
+                    max_y,
+                    row_step,
+                    stride,
+                    zstride,
+                    &mut written,
+                    &mut last,
+                )
+            };
+            continue;
+        }
 
         for py in (first..max_y).step_by(row_step) {
-            let py_f = py as f32 + 0.5;
             // Row bases hoisted out of the pixel loop.
             let zrow = zbuf_addr.wrapping_add(py as u32 * zstride);
             let rtrow = t.rt_addr.wrapping_add(py as u32 * stride);
-
-            // Inside interval from the per-triangle bound lines: one fma
-            // per constraint, then quantize and clip to the target. The
-            // bound estimate carries ~2ulp of rounding vs the true
-            // crossing — the same class of boundary ambiguity the old
-            // per-row division had — and the weight test below stays the
-            // authority on which boundary pixels are covered.
-            let mut lo = f32::NEG_INFINITY;
-            let mut hi = f32::INFINITY;
-            for &(wc, ddy, invx) in blo.iter().take(nlo) {
-                lo = lo.max(-(wc + ddy * py_f) * invx);
-            }
-            for &(wc, ddy, invx) in bhi.iter().take(nhi) {
-                hi = hi.min(-(wc + ddy * py_f) * invx);
-            }
-            let mut covered = lo <= hi;
-            for &(wc, ddy) in flat.iter().take(nfl) {
-                covered &= wc + ddy * py_f >= 0.0;
-            }
-            let px_lo = (lo.ceil() as i32).max(min_x);
-            let px_hi = (hi.floor() as i32).min(max_x - 1);
-            if px_lo > px_hi || !covered {
+            let Some(r) = row_setup(tri, py, t) else {
                 continue;
-            }
-
-            // Edge functions at the first inside pixel, evaluated
-            // directly rather than stepped from a scan bound. Every
-            // interpolated quantity is affine in x, so the pixel loop
-            // evaluates `base + dx * grad` per pixel — the same one-fma
-            // cost as stepping an accumulator, but without cross-pixel
-            // rounding drift (and it is the form SIMD lanes evaluate).
-            let w0 = dw0dx * (px_lo as f32 + 0.5) + dw0dy * py_f + w0_const;
-            let w1 = dw1dx * (px_lo as f32 + 0.5) + dw1dy * py_f + w1_const;
-            let a0 = w0 * inv_area;
-            let b0 = w1 * inv_area;
-            let g0 = 1.0 - a0 - b0;
-            let wsum_b = a0 * a.w + b0 * b.w + g0 * c.w;
-            let unum_b = a0 * a.u_w + b0 * b.u_w + g0 * c.u_w;
-            let vnum_b = a0 * a.v_w + b0 * b.v_w + g0 * c.v_w;
-            let uaff_b = a0 * a.u + b0 * b.u + g0 * c.u;
-            let vaff_b = a0 * a.v + b0 * b.v + g0 * c.v;
-            let dfr_b = a0 * dva.0 + b0 * dvb.0 + g0 * dvc.0;
-            let dfg_b = a0 * dva.1 + b0 * dvb.1 + g0 * dvc.1;
-            let dfb_b = a0 * dva.2 + b0 * dvb.2 + g0 * dvc.2;
-            let dfa_b = a0 * dva.3 + b0 * dvb.3 + g0 * dvc.3;
-            // Under a uniform vertex w the row's w_sum never moves, so the
-            // linear-fog factor is a row constant; other w keeps the
-            // per-pixel evaluation.
-            let fog_f = if t.fog_linear && uniform_w && wsum_b != 0.0 {
-                Some(((t.fog_end - 1.0 / wsum_b) / (t.fog_end - t.fog_start)).clamp(0.0, 1.0))
-            } else {
-                None
             };
-            #[allow(unused_mut)]
-            let mut px = px_lo;
-            #[cfg(target_arch = "aarch64")]
-            if let Some(fs) = &fast {
-                // SAFETY: the kernel writes only this row's pixels within
-                // the solved span, through the same bounded `PixMem`, and
-                // returns past px_hi so the scalar loop tail stays empty.
-                px = unsafe {
-                    fs.run(
-                        tri,
-                        px_lo,
-                        px_hi,
-                        py,
-                        rtrow,
-                        zrow,
-                        w0,
-                        w1,
-                        wsum_b,
-                        unum_b,
-                        vnum_b,
-                        uaff_b,
-                        vaff_b,
-                        (dfr_b, dfg_b, dfb_b, dfa_b),
-                        fog_f,
-                        &mut written,
-                        &mut last,
-                    )
-                };
-            }
-            for px in px..=px_hi {
+            let (px_lo, px_hi) = (r.px_lo, r.px_hi);
+            let w0 = r.w0;
+            let w1 = r.w1;
+            let wsum_b = r.wsum_b;
+            let unum_b = r.unum_b;
+            let vnum_b = r.vnum_b;
+            let uaff_b = r.uaff_b;
+            let vaff_b = r.vaff_b;
+            let (dfr_b, dfg_b, dfb_b, dfa_b) = r.diff_b;
+            let fog_f = r.fog_f;
+
+            for px in px_lo..=px_hi {
                 // Barycentric weights using sub-triangle areas, evaluated
                 // at this pixel's center via the span gradients.
                 let dxf = (px - px_lo) as f32;

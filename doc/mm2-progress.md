@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 row loop inside the NEON kernel: What: `run` became
+  `run_rows` — the scanline walk, bound solve, and row bases moved
+  inside the `#[target_feature]` function so the ~25 splats and draw
+  constants stay in registers across rows instead of being rebuilt per
+  call. The solve+bases block is shared with the scalar path through a
+  new `row_setup`/`RowCtx` helper (same math, same rounding). Repro:
+  London roam 90 s -> 46560/39600/45360 flips (in band ~40-52k; the
+  per-row savings land inside benchmark noise but the work is strictly
+  less). 59 ddraw tests pass incl. bit-for-bit. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: kernel is now
+  almost pure per-chunk pixel math; next candidates are the bayer
+  threshold table (LUT rotate) and DrawCmd/RastTargets box pooling.
 - 2026-09-18 lazy lane arrays in the NEON store tail: What: the
   `zin_a`/`zf_a`/`col_a`/`pass_a` vector-to-stack spills ran every chunk
   but only the rare per-lane tails read them — they now materialize
