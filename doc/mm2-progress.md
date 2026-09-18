@@ -1751,3 +1751,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   drain is still ~34% of the main thread — the class-owner tail
   imbalance is the remaining structural cost; per-tri
   clip/setup/light_vertex (~1.5%) is the next submit-side target.
+- 2026-09-18 lock-free parked-worker notify: What: `push_cmd` took the
+  `park` mutex + ran `has_claimable` (up to 64 atomic loads) on every
+  enqueue; the parked count now lives in an atomic incremented under
+  `park` before the worker's claimable recheck, so producers gate the
+  notify on a lock-free `parked_n != 0` — `0` provably means nobody is
+  waiting on a stale view (no lost wakeup). Rejected along the way:
+  same-value skips in `set_render_state`/`set_tss` — the observable-
+  value read does a hi-map probe that costs more than the Relaxed
+  epoch store it saves (-11%). Repro: London roam 90 s -> 58320 flips
+  (vs 55440 pre-M2 baseline ~ +5%); the parked-gate removes per-push
+  lock traffic but is within run noise. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
+  the rasterizer is at its cheap-lever limit — kernel is NEON-clean
+  (scalar_px=0), claims are CAS, submit is sliced. What remains is
+  either deep (kernel specialization per (tex_fmt, blend) pairs, or
+  register-locals in generated blocks) or structural (a second
+  producer thread for translate-independent work).

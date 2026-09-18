@@ -6384,10 +6384,11 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
     pool.qlen.store(i + 1, Ordering::Release);
     if !ENV_KNOBS.no_stream {
         // A notify is only needed when a worker is parked AND the push
-        // made a free class claimable — both checks ride under `park`
-        // so they serialize with the workers' park sequence.
-        let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
-        if *p != 0 && pool.has_claimable() {
+        // made a free class claimable. The parked count is a lock-free
+        // read — a 0 means nobody can be sleeping on a stale view, so
+        // the lock + span scan only run when a waiter actually exists.
+        if pool.parked_n.load(Ordering::Acquire) != 0 && pool.has_claimable() {
+            let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
             pool.go.notify_all();
         }
     }
@@ -6488,10 +6489,15 @@ struct RasterPool {
     job: Mutex<JobShared>,
     /// Job epoch mirror so a mid-class worker yields without the lock.
     job_epoch: AtomicU64,
-    /// Worker parking: guards the parked count and pairs `go`, so the
-    /// enqueue's notify is serialized with a worker's check-and-wait —
-    /// a wakeup can't slip between them.
-    park: Mutex<u32>,
+    /// Worker parking: serializes `go` waits with the producer's notify.
+    /// The parked count lives in `parked_n` — an atomic incremented
+    /// under this mutex before the claimable recheck — so producers can
+    /// gate the notify lock-free: `parked_n == 0` proves no worker is
+    /// waiting on a stale view.
+    park: Mutex<()>,
+    /// Count of workers parked on `go`, mirrored lock-free (writes are
+    /// under `park` before the claimable recheck).
+    parked_n: AtomicU32,
     go: Condvar,
     /// Drain barrier: `dmu` pairs `done` for the queue-drain wait; the
     /// last folder takes `dmu` briefly to notify. A condvar binds to
@@ -6577,7 +6583,8 @@ fn raster_pool() -> &'static RasterPool {
                 inflight: 0,
             }),
             job_epoch: AtomicU64::new(0),
-            park: Mutex::new(0),
+            park: Mutex::new(()),
+            parked_n: AtomicU32::new(0),
             go: Condvar::new(),
             dmu: Mutex::new(()),
             done: Condvar::new(),
@@ -6776,14 +6783,18 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
         }
         // Park — serialized with the producer's notify under `park`, so
         // a wakeup can't slip between the work recheck and the wait.
-        let mut p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+        // The parked count goes up BEFORE the recheck: a producer that
+        // then reads `parked_n == 0` knows this worker hasn't checked yet
+        // and must see the new work — no lost wakeup.
+        let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+        pool.parked_n.fetch_add(1, Ordering::Relaxed);
         if pool.job_epoch.load(Ordering::Acquire) > seen || pool.has_claimable() {
+            pool.parked_n.fetch_sub(1, Ordering::Relaxed);
             drop(p);
             continue;
         }
-        *p += 1;
-        p = pool.go.wait(p).unwrap_or_else(|e| e.into_inner());
-        *p -= 1;
+        let _p = pool.go.wait(p).unwrap_or_else(|e| e.into_inner());
+        pool.parked_n.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -6957,8 +6968,8 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     {
         // Wake every parked worker — anything still queued is claimable
         // now. Notified under `park` so a waiter's recheck sees it.
-        let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
-        if *p != 0 {
+        if pool.parked_n.load(Ordering::Acquire) != 0 {
+            let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
             pool.go.notify_all();
         }
     }
@@ -9245,11 +9256,9 @@ mod tests {
             let i = pool.qlen.load(Ordering::Relaxed);
             pool.slots[i].store(Box::into_raw(Box::new(c)) as usize, Ordering::Relaxed);
             pool.qlen.store(i + 1, Ordering::Release);
-            {
-                let p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
-                if *p != 0 && pool.has_claimable() {
-                    pool.go.notify_all();
-                }
+            if pool.parked_n.load(Ordering::Acquire) != 0 && pool.has_claimable() {
+                let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+                pool.go.notify_all();
             }
             std::thread::yield_now();
         }
