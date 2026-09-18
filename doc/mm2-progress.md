@@ -717,3 +717,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   bound; the remaining cost is guest compute (~60% of main): the deep
   redesigns noted earlier (register-locals / shadow stack) are the
   only levers left, or accept the plateau.
+- 2026-09-18 deferral thrash: drop the 8-miss adaptive shutoff: What:
+  `DEFER_MISS_STREAK`/`DEFER_OFF_UNTIL` converted a lagging stage ring
+  into ~64 forced sync drains (~300 flips/5s, ~1.3s/5s of main-thread
+  `run_rows`), and each drain's `defer_mark` staled the in-flight
+  copies so re-engagement missed again — a ~1Hz thrash loop. Misses
+  while copies are in flight are latency, not deadlock; the
+  `stage.busy` fallback already bounds a saturated ring. Shutoff
+  removed; sync flips now equal `defer_busy` (~14-33/5s), drain time
+  ~0.25s/5s. Repro: London roam 95s -> RPL[60600] (in-race 7680) vs
+  same-window baseline RPL[42480] (in-race 6360); machine under
+  desktop load so absolute numbers are depressed for both. Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (shutoff statics gone; FLUSH_STATS
+  gains defer_early/miss/stale), `ddraw.rs` (defer_take signature).
+  Check: `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2,
+  whitespace)`; 275 tests pass. Next: re-sample — expect main thread
+  to be guest-dominated now; copy completion latency (enq_qlen~330)
+  still leaves ~65% of takes missing (presented rate ~60/s).

@@ -964,9 +964,7 @@ impl Surface {
             let row_bytes = w * bpp;
             deferred =
                 crate::ddraw::d3d7::defer_flip_copy(mem, addr, row_bytes, row_bytes, h, flip_n);
-            if deferred
-                && let Some((stage, _)) = crate::ddraw::d3d7::defer_take(row_bytes, h, flip_n)
-            {
+            if deferred && let Some((stage, _)) = crate::ddraw::d3d7::defer_take(row_bytes, h) {
                 let buf = stage.buf.lock().unwrap_or_else(|e| e.into_inner());
                 let src: &[u8] = unsafe {
                     &*(buf.as_slice() as *const [std::sync::atomic::AtomicU8] as *const [u8])

@@ -5288,14 +5288,15 @@ static DEFER_BUSY: AtomicU64 = AtomicU64::new(0);
 static DEFER_QLEN: AtomicU64 = AtomicU64::new(0);
 static DEFER_PEND: AtomicU64 = AtomicU64::new(0);
 
-/// Adaptive shutoff: when staged copies keep finishing too late to
-/// present (the producer channel is saturated), deferral only wastes a
-/// per-frame copy. After this many consecutive `defer_take` misses,
-/// suspend enqueueing for this many flips, then retry.
-static DEFER_MISS_STREAK: AtomicU64 = AtomicU64::new(0);
-static DEFER_OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
-const DEFER_MISS_MAX: u64 = 8;
-const DEFER_OFF_LEN: u64 = 64;
+/// THESEUS_FLUSH_STATS diagnostics: enqueue rejections by reason and
+/// take misses. Backpressure needs no miss-based shutoff: a saturated
+/// pipeline leaves every stage `busy`, and the enqueue-side busy check
+/// already falls back to a synchronous drain. A take that misses while
+/// copies are still in flight is latency, not deadlock — the stages
+/// complete and get taken once the queue drains past them.
+static DEFER_EARLY: AtomicU64 = AtomicU64::new(0);
+static DEFER_MISS: AtomicU64 = AtomicU64::new(0);
+static DEFER_STALE: AtomicU64 = AtomicU64::new(0);
 
 /// Group tri indices by residue class: `cls_tris[cls_off[s]..cls_off[s+1]]`
 /// lists the tris whose `class_mask` covers class s, in submission order.
@@ -7355,10 +7356,13 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
     rows.sort();
     let ok = DEFER_OK.swap(0, Ordering::Relaxed);
     log::warn!(
-        "flushstats {} | defer_ok={} defer_busy={} qlen={} pend={} enq_qlen={:.0} enq_pend={:.0} prod_ms={}",
+        "flushstats {} | defer_ok={} defer_busy={} defer_early={} miss={} stale={} qlen={} pend={} enq_qlen={:.0} enq_pend={:.0} prod_ms={}",
         rows.join(" | "),
         ok,
         DEFER_BUSY.swap(0, Ordering::Relaxed),
+        DEFER_EARLY.swap(0, Ordering::Relaxed),
+        DEFER_MISS.swap(0, Ordering::Relaxed),
+        DEFER_STALE.swap(0, Ordering::Relaxed),
         raster_pool().qlen.load(Ordering::Relaxed),
         PEND_SEQ.load(Ordering::Relaxed) - PEND_DONE.load(Ordering::Relaxed),
         DEFER_QLEN.swap(0, Ordering::Relaxed) as f64 / ok.max(1) as f64,
@@ -7433,9 +7437,9 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
 /// every later-pushed command's. Commands still expanding on the
 /// producer land after the copy and simply aren't in this frame.
 /// Returns false when deferral can't run — no parallel workers, no
-/// streaming queue, the adaptive shutoff, or the target stage still
-/// `busy` (the raster fell ~STAGES frames behind) — and the caller
-/// falls back to the synchronous drain-and-present path.
+/// streaming queue, or the target stage still `busy` (the raster fell
+/// ~STAGES frames behind) — and the caller falls back to the
+/// synchronous drain-and-present path.
 pub(crate) fn defer_flip_copy(
     mem: &mut Memory,
     addr: u32,
@@ -7444,11 +7448,8 @@ pub(crate) fn defer_flip_copy(
     rows: u32,
     frame: u64,
 ) -> bool {
-    if ENV_KNOBS.no_defer
-        || ENV_KNOBS.no_stream
-        || ENV_KNOBS.par_threads <= 1
-        || frame < DEFER_OFF_UNTIL.load(Ordering::Relaxed)
-    {
+    if ENV_KNOBS.no_defer || ENV_KNOBS.no_stream || ENV_KNOBS.par_threads <= 1 {
+        DEFER_EARLY.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let stage = &STAGES[frame as usize % STAGES.len()];
@@ -7517,10 +7518,11 @@ pub(crate) fn defer_flip_copy(
 /// geometry matches the live back buffer. Marks the frame presented on
 /// success — a stage skipped for a size mismatch stays presentable for
 /// a caller whose buffer still matches it. A miss after a successful
-/// `defer_flip_copy` counts toward the adaptive shutoff.
-pub(crate) fn defer_take(row_bytes: u32, rows: u32, frame: u64) -> Option<(&'static Stage, u64)> {
+/// `defer_flip_copy` presents nothing; the next take catches up.
+pub(crate) fn defer_take(row_bytes: u32, rows: u32) -> Option<(&'static Stage, u64)> {
     let presented = DEFER_PRESENTED.load(Ordering::Relaxed);
     let mut best: Option<(&'static Stage, u64)> = None;
+    let mut stale = 0u32;
     for s in STAGES.iter() {
         let r = s.ready.load(Ordering::Acquire);
         if r > presented
@@ -7530,13 +7532,15 @@ pub(crate) fn defer_take(row_bytes: u32, rows: u32, frame: u64) -> Option<(&'sta
         {
             best = Some((s, r));
         }
+        if r != 0 && r <= presented {
+            stale += 1;
+        }
     }
     if let Some((_, r)) = best {
         DEFER_PRESENTED.store(r, Ordering::Relaxed);
-        DEFER_MISS_STREAK.store(0, Ordering::Relaxed);
-    } else if DEFER_MISS_STREAK.fetch_add(1, Ordering::Relaxed) + 1 >= DEFER_MISS_MAX {
-        DEFER_OFF_UNTIL.store(frame + DEFER_OFF_LEN, Ordering::Relaxed);
-        DEFER_MISS_STREAK.store(0, Ordering::Relaxed);
+    } else {
+        DEFER_MISS.fetch_add(1, Ordering::Relaxed);
+        DEFER_STALE.fetch_add(stale as u64, Ordering::Relaxed);
     }
     best
 }
