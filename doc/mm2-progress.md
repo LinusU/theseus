@@ -152,6 +152,34 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 deferred Clear + whole-chunk z-fail skip in the NEON
+  kernel: What: (a) `IDirect3DDevice7::Clear` no longer flushes the
+  raster queue — a rect-free Clear with par_threads>1 materializes
+  `FillJob`s (Pat pattern or masked depth write) into a `DrawCmd` with
+  `fill: Some`, pushed through the same slot/qlen path so each residue
+  class fills its own rows in submission order; hazard spans register in
+  `raster_rt_spans`/`raster_tex_spans` exactly like a draw's targets, so
+  texture-sample ordering is preserved. `drew_since_clear` now latches
+  at enqueue (a Clear can precede the draw's render). Rect-list clears
+  and the serial raster keep the immediate `clear_fill` path. (b)
+  `FastSpan::run` exits a 4-px chunk when every lane failed depth
+  (`vmaxvq_u32(pass)==0` — first attempt used vminvq and the
+  scalar/SIMD equivalence test caught it), deferring the diffuse/uv
+  gradient evals past the z block. Repro: London roam 80 s headless on
+  an uncontended machine — in-race ~110-118 flips/s (vs ~63 at the
+  start of the session under the same conditions; two mid-session runs
+  were measured while an orphaned mm2 process ate 253% CPU — re-check
+  `pgrep -fl target/fast/mm2` before trusting a benchmark). Flush stats:
+  `clear` calls now drain 0 cmds; `flip` drains ~690 cmds at ~3.1 ms
+  (~36% of in-race wall). Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Tests: `fill_modes_write_pattern_and_masked_fields`,
+  `queued_fill_partitions_rows_by_class`, and interleaved fill cmds in
+  `raster_pool_drains_queued_draws_bit_for_bit` (58 ddraw tests pass).
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: the Flip drain is ~36% of in-race main-thread
+  wall; a per-cmd tri bucket by residue class was tried and reverted
+  under a polluted benchmark — retry it on an idle machine if the drain
+  scan still shows.
 - 2026-09-18 THESEUS_FLUSH_STATS per-callsite flush counters: What:
   `flush_raster_at(mem, "site")` wraps the drain at every
   surface-observation callsite (clear/load/blt/bltfast/flip/getdc/lock/

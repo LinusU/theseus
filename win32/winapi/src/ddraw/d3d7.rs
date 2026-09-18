@@ -1194,10 +1194,6 @@ pub mod IDirect3DDevice7 {
         if dwFlags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) == 0 {
             return DD::OK;
         }
-        // A clear rewrites the target — queued draws must land first (this
-        // also publishes their drew_since_clear flags before the check
-        // below reads them).
-        flush_raster_at(&mut ctx.memory, "clear");
         let (surface_addr, skip_target) = {
             let devices = d3d_state().devices.borrow();
             let Some(device) = devices.get(&this) else {
@@ -1246,93 +1242,11 @@ pub mod IDirect3DDevice7 {
         } else {
             Vec::new()
         };
-        // Rows covered by the clear rects; without a list this is the whole
-        // surface. Calls `write` per scanline run to fill. Whole-surface
-        // fills split the pixel range across the band-worker count — the
-        // pattern is uniform so disjoint byte chunks give the same result.
-        let fill = |ctx: &mut Context,
-                    surf: &std::rc::Rc<RefCell<crate::ddraw::Surface>>,
-                    write: &(dyn Fn(&mut [u8]) + Send + Sync)| {
-            let mut surf = surf.borrow_mut();
-            let Some(addr) = surf.lock(&mut ctx.memory) else {
-                return;
-            };
-            let bpp = surf.bytes_per_pixel;
-            let stride = surf.width * bpp;
-            let write_range = |ctx: &mut Context, at: u32, len: usize, f: &dyn Fn(&mut [u8])| {
-                let start = at as usize;
-                let Some(end) = start.checked_add(len) else {
-                    return;
-                };
-                let Some(buf) = ctx.memory.bytes.get_mut(start..end) else {
-                    return;
-                };
-                f(buf);
-            };
-            if rects.is_empty() {
-                let total = (surf.height * stride) as usize;
-                let Some(end) = (addr as usize).checked_add(total) else {
-                    return;
-                };
-                let Some(buf) = ctx.memory.bytes.get_mut(addr as usize..end) else {
-                    return;
-                };
-                // A fill is a memset — ~40µs for a whole 640x480 surface.
-                // Banding pays the pool's wake+join latency (~ms), so it
-                // only wins when the serial pass would take far longer.
-                let k = if total >= 16 * 1024 * 1024 {
-                    ENV_KNOBS.par_threads.clamp(1, MAX_BANDS)
-                } else {
-                    1
-                };
-                if k <= 1 {
-                    write(buf);
-                } else {
-                    // Split on the element pitch so pattern phases line up.
-                    let per =
-                        (total.div_ceil(k) / (bpp as usize) * (bpp as usize)).max(bpp as usize);
-                    struct FillCtx<'x> {
-                        buf: *mut u8,
-                        total: usize,
-                        per: usize,
-                        write: &'x (dyn Fn(&mut [u8]) + Send + Sync),
-                    }
-                    unsafe fn fill_band(ctx: usize, band: usize) {
-                        let c = unsafe { &*(ctx as *const FillCtx) };
-                        let start = band * c.per;
-                        if start < c.total {
-                            let n = c.per.min(c.total - start);
-                            // SAFETY: bands write disjoint chunks.
-                            let chunk =
-                                unsafe { std::slice::from_raw_parts_mut(c.buf.add(start), n) };
-                            (c.write)(chunk);
-                        }
-                    }
-                    let fc = FillCtx {
-                        buf: buf.as_mut_ptr(),
-                        total,
-                        per,
-                        write,
-                    };
-                    run_bands(fill_band, &fc as *const FillCtx as usize);
-                }
-                return;
-            }
-            for &(x1, y1, x2, y2) in &rects {
-                let left = x1.max(0).min(surf.width as i32) as u32;
-                let right = x2.max(0).min(surf.width as i32) as u32;
-                let top = y1.max(0).min(surf.height as i32) as u32;
-                let bottom = y2.max(0).min(surf.height as i32) as u32;
-                for y in top..bottom {
-                    write_range(
-                        ctx,
-                        addr + y * stride + left * bpp,
-                        (right.saturating_sub(left) * bpp) as usize,
-                        write,
-                    );
-                }
-            }
-        };
+        // Collect the (surface, fill) pairs this Clear applies. They land
+        // either as one queued fill command — ordered between the draws
+        // already submitted and the ones still coming — or immediately
+        // for rect lists and the serial raster.
+        let mut fills: Vec<(std::rc::Rc<RefCell<crate::ddraw::Surface>>, FillMode)> = Vec::new();
         if dwFlags & D3DCLEAR_ZBUFFER != 0 {
             // The z-buffer is the DDSCAPS_ZBUFFER surface attached to the
             // render target; store dvZ packed into its declared depth field.
@@ -1375,57 +1289,127 @@ pub mod IDirect3DDevice7 {
                     if mask == u32::MAX >> ((4 - bpp.min(4)) * 8) {
                         // The depth field spans the whole element, so the
                         // clear is a plain repeated-byte fill.
-                        fill(ctx, &zbuf, &|buf| {
-                            fill_pattern(buf, &z.to_le_bytes()[..bpp as usize])
-                        });
+                        let mut pat = [0u8; 8];
+                        pat[..bpp as usize].copy_from_slice(&z.to_le_bytes()[..bpp as usize]);
+                        fills.push((zbuf, FillMode::Pat { pat, plen: bpp }));
                     } else {
-                        fill(ctx, &zbuf, &|buf| {
-                            // Write only the depth field; a stencil or other
-                            // trailing field keeps its current value.
-                            for px in buf.chunks_exact_mut(bpp as usize) {
-                                let mut cur = 0u32;
-                                for (i, b) in px.iter().enumerate() {
-                                    cur |= (*b as u32) << (i * 8);
-                                }
-                                let v = (cur & !mask) | z;
-                                for (i, b) in px.iter_mut().enumerate() {
-                                    *b = (v >> (i * 8)) as u8;
-                                }
-                            }
-                        });
+                        fills.push((zbuf, FillMode::Masked { val: z, mask, bpp }));
                     }
                 }
             } else {
                 log::debug!("Clear zbuf: no z-buffer attached to {surface_addr:#x}");
             }
         }
-        if dwFlags & D3DCLEAR_TARGET == 0 || skip_target {
+        if dwFlags & D3DCLEAR_TARGET != 0 && !skip_target {
+            if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
+                device.drew_since_clear = false;
+            }
+            let mode = match surf.borrow().bytes_per_pixel {
+                4 => {
+                    let mut pat = [0u8; 8];
+                    pat[..4].copy_from_slice(&dwColor.to_le_bytes());
+                    FillMode::Pat { pat, plen: 4 }
+                }
+                2 => {
+                    let r = ((dwColor >> 16) & 0xFF) as u16;
+                    let g = ((dwColor >> 8) & 0xFF) as u16;
+                    let b = (dwColor & 0xFF) as u16;
+                    let pixel: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                    let mut pat = [0u8; 8];
+                    pat[..2].copy_from_slice(&pixel.to_le_bytes());
+                    FillMode::Pat { pat, plen: 2 }
+                }
+                _ => FillMode::Pat {
+                    pat: [0; 8],
+                    plen: 1,
+                },
+            };
+            fills.push((surf.clone(), mode));
+        }
+        if fills.is_empty() {
             return DD::OK;
         }
-        if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
-            device.drew_since_clear = false;
+        if rects.is_empty() && ENV_KNOBS.par_threads > 1 {
+            // Defer the fill into the raster queue: per-class row order
+            // places it after the draws already queued and before the
+            // ones still coming, so the guest keeps running instead of
+            // stalling here on a full drain.
+            let mut jobs = Vec::with_capacity(fills.len());
+            for (s, mode) in &fills {
+                let mut surf = s.borrow_mut();
+                let Some(addr) = surf.lock(&mut ctx.memory) else {
+                    continue;
+                };
+                jobs.push(FillJob {
+                    addr,
+                    pitch: surf.width * surf.bytes_per_pixel,
+                    row_bytes: surf.width * surf.bytes_per_pixel,
+                    rows: surf.height,
+                    mode: *mode,
+                });
+            }
+            if jobs.is_empty() {
+                return DD::OK;
+            }
+            // A queued draw sampling a span this fill overwrites must
+            // land its reads first — the same hazard rule as a draw's
+            // render target vs queued textures.
+            let overlap = |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| {
+                a.start < b.end && b.start < a.end
+            };
+            let spans: Vec<std::ops::Range<u32>> = jobs
+                .iter()
+                .map(|j| j.addr..j.addr.saturating_add(j.rows * j.pitch))
+                .collect();
+            let tex_hazard = {
+                let q_texs = d3d_state().raster_tex_spans.borrow();
+                spans.iter().any(|s| q_texs.iter().any(|t| overlap(s, t)))
+            };
+            if tex_hazard {
+                flush_raster(&mut ctx.memory);
+            }
+            {
+                // Registered as a write target so a later draw sampling
+                // the cleared span takes the hazard flush — its texels
+                // must come from the post-clear pixels.
+                let mut q_rts = d3d_state().raster_rt_spans.borrow_mut();
+                for s in &spans {
+                    if !q_rts.contains(s) {
+                        q_rts.push(s.clone());
+                    }
+                }
+            }
+            let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
+            push_cmd(
+                ctx,
+                DrawCmd {
+                    this,
+                    prim: 0,
+                    fvf: 0,
+                    vcount: 0,
+                    t: Box::default(),
+                    zbuf_addr: 0,
+                    zbuf_mask: 0,
+                    zstride: 0,
+                    stride: 0,
+                    tris: Vec::new(),
+                    seg_verts: Vec::new(),
+                    fill: Some(jobs),
+                    min_y: 0,
+                    max_y: max_rows as i32,
+                    pixels_written: AtomicU32::new(0),
+                    last_color: AtomicU32::new(0),
+                    probe_hit: AtomicBool::new(false),
+                    probe_miss: AtomicBool::new(false),
+                },
+            );
+            return DD::OK;
         }
-        let bpp = surf.borrow().bytes_per_pixel;
-        match bpp {
-            4 => {
-                fill(ctx, &surf, &|buf| {
-                    fill_pattern(buf, &dwColor.to_le_bytes());
-                });
-            }
-            2 => {
-                let r = ((dwColor >> 16) & 0xFF) as u16;
-                let g = ((dwColor >> 8) & 0xFF) as u16;
-                let b = (dwColor & 0xFF) as u16;
-                let pixel: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-                fill(ctx, &surf, &|buf| {
-                    fill_pattern(buf, &pixel.to_le_bytes());
-                });
-            }
-            _ => {
-                fill(ctx, &surf, &|buf| {
-                    buf.fill(0);
-                });
-            }
+        // Immediate path — the queued draws must land before the fill
+        // (and the flush publishes their drew_since_clear flags).
+        flush_raster_at(&mut ctx.memory, "clear");
+        for (s, mode) in &fills {
+            clear_fill(ctx, s, &rects, *mode);
         }
         DD::OK
     }
@@ -3215,6 +3199,95 @@ fn depth_to_field(z: f32, mask: u32) -> u32 {
     ((((z.clamp(0.0, 1.0) as f64) * max) as u64) << shift) as u32
 }
 
+/// Fill `surf` over `rects` (empty = whole surface) with `mode` — the
+/// synchronous Clear path, used for rect lists and the serial raster.
+/// Whole-surface fills split the pixel range across the band-worker
+/// count only when the serial pass would take far longer than the
+/// pool's wake+join latency.
+fn clear_fill(
+    ctx: &mut Context,
+    surf: &std::rc::Rc<RefCell<crate::ddraw::Surface>>,
+    rects: &[(i32, i32, i32, i32)],
+    mode: FillMode,
+) {
+    let mut surf = surf.borrow_mut();
+    let Some(addr) = surf.lock(&mut ctx.memory) else {
+        return;
+    };
+    let bpp = surf.bytes_per_pixel;
+    let stride = surf.width * bpp;
+    let write_range = |ctx: &mut Context, at: u32, len: usize| {
+        let start = at as usize;
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        let Some(buf) = ctx.memory.bytes.get_mut(start..end) else {
+            return;
+        };
+        apply_fill(buf, mode);
+    };
+    if rects.is_empty() {
+        let total = (surf.height * stride) as usize;
+        let Some(end) = (addr as usize).checked_add(total) else {
+            return;
+        };
+        let Some(buf) = ctx.memory.bytes.get_mut(addr as usize..end) else {
+            return;
+        };
+        // A fill is a memset — ~40µs for a whole 640x480 surface.
+        // Banding pays the pool's wake+join latency (~ms), so it
+        // only wins when the serial pass would take far longer.
+        let k = if total >= 16 * 1024 * 1024 {
+            ENV_KNOBS.par_threads.clamp(1, MAX_BANDS)
+        } else {
+            1
+        };
+        if k <= 1 {
+            apply_fill(buf, mode);
+        } else {
+            // Split on the element pitch so pattern phases line up.
+            let per = (total.div_ceil(k) / (bpp as usize) * (bpp as usize)).max(bpp as usize);
+            struct FillCtx {
+                buf: *mut u8,
+                total: usize,
+                per: usize,
+                mode: FillMode,
+            }
+            unsafe fn fill_band(ctx: usize, band: usize) {
+                let c = unsafe { &*(ctx as *const FillCtx) };
+                let start = band * c.per;
+                if start < c.total {
+                    let n = c.per.min(c.total - start);
+                    // SAFETY: bands write disjoint chunks.
+                    let chunk = unsafe { std::slice::from_raw_parts_mut(c.buf.add(start), n) };
+                    apply_fill(chunk, c.mode);
+                }
+            }
+            let fc = FillCtx {
+                buf: buf.as_mut_ptr(),
+                total,
+                per,
+                mode,
+            };
+            run_bands(fill_band, &fc as *const FillCtx as usize);
+        }
+        return;
+    }
+    for &(x1, y1, x2, y2) in rects {
+        let left = x1.max(0).min(surf.width as i32) as u32;
+        let right = x2.max(0).min(surf.width as i32) as u32;
+        let top = y1.max(0).min(surf.height as i32) as u32;
+        let bottom = y2.max(0).min(surf.height as i32) as u32;
+        for y in top..bottom {
+            write_range(
+                ctx,
+                addr + y * stride + left * bpp,
+                (right.saturating_sub(left) * bpp) as usize,
+            );
+        }
+    }
+}
+
 /// Fill `buf` with `pixel` repeated, widening the copy unit to ~16 bytes so
 /// large surface clears don't run one element at a time.
 fn fill_pattern(buf: &mut [u8], pixel: &[u8]) {
@@ -3336,6 +3409,18 @@ impl<'a> PixMem<'a> {
             (s.as_ptr() as *mut [u16; 4]).write_unaligned(v);
         }
         true
+    }
+
+    /// Run `f` on `n` writable bytes starting at `at`. Used by queued
+    /// uniform fills, whose class-partitioned rows stay single-writer.
+    #[inline]
+    fn wr_range(&self, at: u32, n: usize, f: impl FnOnce(&mut [u8])) {
+        let Some(s) = self.b.get(at as usize..at as usize + n) else {
+            return;
+        };
+        // SAFETY: AtomicU8 is layout-identical to u8, and the class
+        // split gives the claiming worker exclusive access to this range.
+        f(unsafe { std::slice::from_raw_parts_mut(s.as_ptr() as *mut u8, s.len()) });
     }
 }
 
@@ -4063,16 +4148,6 @@ pub(crate) mod neon {
                 let alpha = vmulq_f32(w0v, inv_area_v);
                 let beta = vmulq_f32(w1v, inv_area_v);
                 let gamma = vmulq_f32(w2v, inv_area_v);
-                let wsum = vaddq_f32(vdupq_n_f32(wsum_b), vmulq_f32(dxf, gwsum));
-                let unum = vaddq_f32(vdupq_n_f32(unum_b), vmulq_f32(dxf, guw));
-                let vnum = vaddq_f32(vdupq_n_f32(vnum_b), vmulq_f32(dxf, gvw));
-                let uaff = vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu));
-                let vaff = vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv));
-                let dfr = vaddq_f32(vdupq_n_f32(diff_b.0), vmulq_f32(dxf, gdr));
-                let dfg = vaddq_f32(vdupq_n_f32(diff_b.1), vmulq_f32(dxf, gdg));
-                let dfb = vaddq_f32(vdupq_n_f32(diff_b.2), vmulq_f32(dxf, gdb));
-                let dfa = vaddq_f32(vdupq_n_f32(diff_b.3), vmulq_f32(dxf, gda));
-
                 // Depth field for all lanes, then a per-lane eligibility
                 // and pass mask matching `z_in`/`z_passes`. With no live
                 // z the whole block collapses to an all-pass mask.
@@ -4131,6 +4206,25 @@ pub(crate) mod neon {
                     // Proceed where !z_in or the test passed.
                     pass = vandq_u32(vorrq_u32(vmvnq_u32(zin), zpass), lane_ok);
                 }
+
+                // Whole-chunk exit: every lane failed the depth test (or
+                // fell off the span) — alpha-test below can only remove
+                // lanes, so nothing after this can write. Overdrawn
+                // frames spend most chunks here.
+                if vmaxvq_u32(pass) == 0 {
+                    px += 4;
+                    continue;
+                }
+
+                let wsum = vaddq_f32(vdupq_n_f32(wsum_b), vmulq_f32(dxf, gwsum));
+                let unum = vaddq_f32(vdupq_n_f32(unum_b), vmulq_f32(dxf, guw));
+                let vnum = vaddq_f32(vdupq_n_f32(vnum_b), vmulq_f32(dxf, gvw));
+                let uaff = vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu));
+                let vaff = vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv));
+                let dfr = vaddq_f32(vdupq_n_f32(diff_b.0), vmulq_f32(dxf, gdr));
+                let dfg = vaddq_f32(vdupq_n_f32(diff_b.1), vmulq_f32(dxf, gdg));
+                let dfb = vaddq_f32(vdupq_n_f32(diff_b.2), vmulq_f32(dxf, gdb));
+                let dfa = vaddq_f32(vdupq_n_f32(diff_b.3), vmulq_f32(dxf, gda));
 
                 // Perspective or affine texture coordinates per lane.
                 let wnz = vmvnq_u32(vceqq_f32(wsum, zero4));
@@ -4740,6 +4834,7 @@ fn draw_strided(
 /// The resolved draw-call inputs the pixel loops need: render target and
 /// z-buffer addresses, bound texture, filter and blend state, transform
 /// and lighting. One snapshot lives in each queued `DrawCmd`.
+#[derive(Default)]
 struct RastTargets {
     rt_surface: u32,
     rt_addr: u32,
@@ -4793,6 +4888,28 @@ struct RastTargets {
     lighting: Option<Lighting>,
 }
 
+/// A queued uniform fill — a deferred `IDirect3DDevice7::Clear`. Each job
+/// covers one surface's pixel range and renders class-partitioned rows
+/// like a draw, so the fill stays ordered between the queued draws it
+/// sits among.
+struct FillJob {
+    /// Pixel base, row pitch, covered-row byte width, row count.
+    addr: u32,
+    pitch: u32,
+    row_bytes: u32,
+    rows: u32,
+    mode: FillMode,
+}
+
+#[derive(Clone, Copy)]
+enum FillMode {
+    /// Repeat `pat[..plen]` — a plain pattern memset.
+    Pat { pat: [u8; 8], plen: u32 },
+    /// `(cur & !mask) | val` per `bpp`-byte element — a depth fill that
+    /// preserves non-depth fields (e.g. a stencil byte).
+    Masked { val: u32, mask: u32, bpp: u32 },
+}
+
 /// One materialized draw call in the deferred raster queue. Vertices and
 /// render state are snapshotted at enqueue because the guest can reuse its
 /// buffers and reprogram the device before the queue drains.
@@ -4808,6 +4925,8 @@ struct DrawCmd {
     stride: u32,
     tris: Vec<TriSetup>,
     seg_verts: Vec<[RhwVertex; 2]>,
+    /// Present instead of geometry for a deferred Clear.
+    fill: Option<Vec<FillJob>>,
     /// Screen-space row range over every vertex, clamped the same way the
     /// per-triangle test clamps — a residue class with no scanline inside
     /// skips the whole command without scanning its vertex list.
@@ -5804,6 +5923,7 @@ fn rasterize(
         stride,
         tris,
         seg_verts,
+        fill: None,
         min_y: cmd_min_y,
         max_y: cmd_max_y,
         pixels_written: AtomicU32::new(0),
@@ -5811,6 +5931,14 @@ fn rasterize(
         probe_hit: AtomicBool::new(false),
         probe_miss: AtomicBool::new(false),
     };
+    // A submitted draw counts for the mid-scene Clear heuristic even
+    // while it sits in the queue — the next Clear reads the flag before
+    // this command has rendered.
+    if (!cmd.tris.is_empty() || !cmd.seg_verts.is_empty())
+        && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&cmd.this)
+    {
+        device.drew_since_clear = true;
+    }
     if ENV_KNOBS.par_threads <= 1 {
         render_band(&cmd, PixMem::new(ctx.memory.bytes), -1);
         finish_draw(&cmd);
@@ -5846,11 +5974,15 @@ fn rasterize(
             }
         }
     }
-    // Push and wake the pool so workers stream the draw while the guest
-    // keeps executing — the append itself is lock-free: write the slot,
-    // then publish via a `qlen` release store. THESEUS_NO_STREAM leaves
-    // workers parked until a flush, which is the old drain-at-flush
-    // batching.
+    push_cmd(ctx, cmd);
+}
+
+/// Append `cmd` to the deferred raster queue and wake a worker so it
+/// streams while the guest keeps executing — the append itself is
+/// lock-free: write the slot, then publish via a `qlen` release store.
+/// THESEUS_NO_STREAM leaves workers parked until a flush, which is the
+/// old drain-at-flush batching.
+fn push_cmd(ctx: &mut Context, cmd: DrawCmd) {
     let pool = raster_pool();
     let mut i = pool.qlen.load(Ordering::Relaxed);
     if i >= QUEUE_CAP {
@@ -5888,8 +6020,12 @@ fn tex_spans(t: &RastTargets) -> impl Iterator<Item = std::ops::Range<u32>> + '_
         .filter(|s| s.start != 0)
 }
 
-/// Emit the per-draw diagnostics and mark the device as having drawn.
+/// Emit the per-draw diagnostics. `drew_since_clear` is latched at
+/// enqueue — a Clear can arrive while this draw is still queued.
 fn finish_draw(cmd: &DrawCmd) {
+    if cmd.fill.is_some() {
+        return;
+    }
     let px = cmd.pixels_written.load(Ordering::Relaxed);
     log::debug!(
         "rasterize: prim={} verts={} tris={} segs={} wrote {} px rt_surf={:#x} rt={:#x} {}x{} tex={:#x} color={:#06x}",
@@ -5905,11 +6041,6 @@ fn finish_draw(cmd: &DrawCmd) {
         cmd.t.tex_addr,
         cmd.last_color.load(Ordering::Relaxed)
     );
-    if px != 0
-        && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&cmd.this)
-    {
-        device.drew_since_clear = true;
-    }
 }
 
 /// Row-space granularity for work claiming: a unit of work is residue
@@ -6494,9 +6625,54 @@ fn render_band(cmd: &DrawCmd, m: PixMem, slot: i32) {
     render_band_sel(cmd, m, slot, cfg!(target_arch = "aarch64"))
 }
 
+/// Apply one fill mode to a covered span — shared by the immediate
+/// (rect-list or serial) Clear path and the queued fill's row slices.
+fn apply_fill(buf: &mut [u8], mode: FillMode) {
+    match mode {
+        FillMode::Pat { pat, plen } => fill_pattern(buf, &pat[..plen as usize]),
+        FillMode::Masked { val, mask, bpp } => {
+            // Write only the depth field; a stencil or other trailing
+            // field keeps its current value.
+            for px in buf.chunks_exact_mut(bpp as usize) {
+                let mut cur = 0u32;
+                for (i, b) in px.iter().enumerate() {
+                    cur |= (*b as u32) << (i * 8);
+                }
+                let v = (cur & !mask) | val;
+                for (i, b) in px.iter_mut().enumerate() {
+                    *b = (v >> (i * 8)) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Render a deferred clear: each job's rows are split across residue
+/// classes exactly like a draw's scanlines, so the fill lands between
+/// the queued draws before and after it with no extra synchronization.
+fn render_fill(jobs: &[FillJob], m: PixMem, slot: i32) {
+    for j in jobs {
+        let (mut y, step) = if slot < 0 {
+            (0, 1)
+        } else {
+            (slot as u32, PLAN_MOD as u32)
+        };
+        while y < j.rows {
+            m.wr_range(j.addr + y * j.pitch, j.row_bytes as usize, |buf| {
+                apply_fill(buf, j.mode)
+            });
+            y += step;
+        }
+    }
+}
+
 fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = simd;
+    if let Some(jobs) = &cmd.fill {
+        render_fill(jobs, m, slot);
+        return;
+    }
     let t = &*cmd.t;
     // Whole-command residue test: if this class owns no scanline inside
     // the draw's row range, nothing below can write a pixel — skipping
@@ -7984,6 +8160,7 @@ mod tests {
             stride: 32,
             tris,
             seg_verts: Vec::new(),
+            fill: None,
             min_y,
             max_y,
             pixels_written: AtomicU32::new(0),
@@ -8092,6 +8269,7 @@ mod tests {
             stride: RW * 2,
             tris,
             seg_verts: Vec::new(),
+            fill: None,
             min_y,
             max_y,
             pixels_written: AtomicU32::new(0),
@@ -8245,6 +8423,7 @@ mod tests {
                 stride: RW * 2,
                 tris,
                 seg_verts: Vec::new(),
+                fill: None,
                 min_y,
                 max_y,
                 pixels_written: AtomicU32::new(0),
@@ -8406,7 +8585,52 @@ mod tests {
         let mut mem_b = Memory::leak_new(0x20_0000);
         fill(&mut mem_b);
         let mut cmds = Vec::new();
-        for _ in 0..16 {
+        for ci in 0..16 {
+            // A deferred Clear queued mid-stream must land between the
+            // draws around it identically in serial and pooled order.
+            if ci % 4 == 2 {
+                let pat = [r.u() as u8; 8];
+                let zval = (r.u() >> 8) as u32 & 0x7fff;
+                cmds.push(DrawCmd {
+                    this: 0,
+                    prim: 0,
+                    fvf: 0,
+                    vcount: 0,
+                    t: Box::default(),
+                    zbuf_addr: 0,
+                    zbuf_mask: 0,
+                    zstride: 0,
+                    stride: 0,
+                    tris: Vec::new(),
+                    seg_verts: Vec::new(),
+                    fill: Some(vec![
+                        FillJob {
+                            addr: RT,
+                            pitch: RW * 2,
+                            row_bytes: RW * 2,
+                            rows: RH,
+                            mode: FillMode::Pat { pat, plen: 2 },
+                        },
+                        FillJob {
+                            addr: ZBUF,
+                            pitch: RW * 2,
+                            row_bytes: RW * 2,
+                            rows: RH,
+                            mode: FillMode::Masked {
+                                val: zval,
+                                mask: 0x7fff,
+                                bpp: 2,
+                            },
+                        },
+                    ]),
+                    min_y: 0,
+                    max_y: RH as i32,
+                    pixels_written: AtomicU32::new(0),
+                    last_color: AtomicU32::new(0),
+                    probe_hit: AtomicBool::new(false),
+                    probe_miss: AtomicBool::new(false),
+                });
+            }
             let mut t = raster_targets();
             t.rt_addr = RT;
             t.rt_width = RW;
@@ -8481,6 +8705,7 @@ mod tests {
                 stride: RW * 2,
                 tris,
                 seg_verts: Vec::new(),
+                fill: None,
                 min_y,
                 max_y,
                 pixels_written: AtomicU32::new(0),
@@ -8524,6 +8749,71 @@ mod tests {
                 .collect();
             panic!("pool drain differs: first diffs at {diffs:x?}");
         }
+    }
+
+    #[test]
+    fn fill_modes_write_pattern_and_masked_fields() {
+        // Pat repeats its byte pattern; Masked rewrites only the masked
+        // field of each element and preserves the rest (a stencil byte).
+        let mut buf = vec![0u8; 16];
+        apply_fill(
+            &mut buf,
+            FillMode::Pat {
+                pat: [0x12, 0x34, 0, 0, 0, 0, 0, 0],
+                plen: 2,
+            },
+        );
+        assert_eq!(buf, [0x12u8, 0x34].repeat(8));
+        apply_fill(
+            &mut buf,
+            FillMode::Masked {
+                val: 0x00_4433,
+                mask: 0x00FF_FFFF,
+                bpp: 4,
+            },
+        );
+        // 0x34123412 & !0x00FF_FFFF | 0x4433 keeps the top byte.
+        assert_eq!(buf, 0x3400_4433u32.to_le_bytes().repeat(4));
+    }
+
+    #[test]
+    fn queued_fill_partitions_rows_by_class() {
+        // Serial (slot -1) and per-class renders must produce identical
+        // bytes — each class writes exactly its own residue rows.
+        let jobs = vec![
+            FillJob {
+                addr: 0x800,
+                pitch: 16,
+                row_bytes: 16,
+                rows: 100,
+                mode: FillMode::Pat {
+                    pat: [0x5A; 8],
+                    plen: 2,
+                },
+            },
+            FillJob {
+                addr: 0x4000,
+                pitch: 8,
+                row_bytes: 8,
+                rows: 37,
+                mode: FillMode::Masked {
+                    val: 0xBEEF,
+                    mask: 0xFFFF,
+                    bpp: 2,
+                },
+            },
+        ];
+        let mut a = Memory::leak_new(0x1_0000);
+        let mut b = Memory::leak_new(0x1_0000);
+        for i in (0..0x1_0000u32).step_by(4) {
+            a.write::<u32>(i, i);
+            b.write::<u32>(i, i);
+        }
+        render_fill(&jobs, PixMem::new(&a.bytes[..]), -1);
+        for s in 0..PLAN_MOD {
+            render_fill(&jobs, PixMem::new(&b.bytes[..]), s as i32);
+        }
+        assert!(a.bytes[..] == b.bytes[..], "class-partitioned fill differs");
     }
 
     #[test]
