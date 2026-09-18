@@ -5267,7 +5267,7 @@ pub(crate) struct Stage {
 /// degrades to the old drain-at-flip path under backpressure. The copy
 /// command itself lands behind the whole outstanding backlog, so the
 /// ring needs a few frames of slack before `busy` can force a drain.
-static STAGES: LazyLock<[Stage; 4]> = LazyLock::new(|| {
+static STAGES: LazyLock<[Stage; 6]> = LazyLock::new(|| {
     std::array::from_fn(|_| Stage {
         buf: Mutex::new(Vec::new()),
         done: AtomicU32::new(0),
@@ -6762,63 +6762,73 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
         (cmd.cls_tris, cmd.cls_off) = bucket_tris(&cmd.tris, cls);
     }
     let pool = raster_pool();
-    if pool.qlen.load(Ordering::Relaxed) >= QUEUE_CAP {
-        // Over-capacity just means an early flush — drains and resets.
-        // Runs before the lock: the reclaim inside takes SUBMIT_LOCK.
-        flush_raster(mem);
-    }
-    let _g = SUBMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Register the command's pixel spans with the queue — the
-    // render-to-texture overlap check walks these deduplicated lists.
-    {
-        let mut q_rts = d3d_state()
-            .raster_rt_spans
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut q_texs = d3d_state()
-            .raster_tex_spans
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (writes, reads) = cmd_spans(&cmd);
-        for s in writes {
-            if !q_rts.contains(&s) {
-                q_rts.push(s);
+    loop {
+        if pool.qlen.load(Ordering::Relaxed) >= QUEUE_CAP {
+            // Over-capacity just means an early flush — drains and resets.
+            // Runs before the lock: the reclaim inside takes SUBMIT_LOCK.
+            flush_raster(mem);
+        }
+        let _g = SUBMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let i = pool.qlen.load(Ordering::Relaxed);
+        if i >= QUEUE_CAP {
+            // A concurrent pusher (producer thread + the deferred-present
+            // copy on the emulation thread) filled the queue between the
+            // early check and the lock — drop the lock, drain, retry.
+            drop(_g);
+            flush_raster(mem);
+            continue;
+        }
+        // Register the command's pixel spans with the queue — the
+        // render-to-texture overlap check walks these deduplicated lists.
+        {
+            let mut q_rts = d3d_state()
+                .raster_rt_spans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut q_texs = d3d_state()
+                .raster_tex_spans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (writes, reads) = cmd_spans(&cmd);
+            for s in writes {
+                if !q_rts.contains(&s) {
+                    q_rts.push(s);
+                }
+            }
+            for s in reads {
+                if !q_texs.contains(&s) {
+                    q_texs.push(s);
+                }
             }
         }
-        for s in reads {
-            if !q_texs.contains(&s) {
-                q_texs.push(s);
+        let b = match CMD_BOX_POOL.with(|p| p.borrow_mut().pop()) {
+            // SAFETY: pooled boxes came from `Box::into_raw` below; reuse
+            // overwrites the drained contents before publishing.
+            Some(p) => {
+                let mut b = unsafe { Box::from_raw(p) };
+                *b = cmd;
+                b
+            }
+            None => Box::new(cmd),
+        };
+        pool.slots[i].store(Box::into_raw(b) as usize, Ordering::Relaxed);
+        let bytes = mem.bytes.as_ptr() as usize;
+        if pool.bytes.load(Ordering::Relaxed) != bytes {
+            pool.bytes.store(bytes, Ordering::Relaxed);
+            pool.nbytes.store(mem.bytes.len(), Ordering::Relaxed);
+        }
+        pool.qlen.store(i + 1, Ordering::Release);
+        if !ENV_KNOBS.no_stream {
+            // A notify is only needed when a worker is parked AND the push
+            // made a free class claimable. The parked count is a lock-free
+            // read — a 0 means nobody can be sleeping on a stale view, so
+            // the lock + span scan only run when a waiter actually exists.
+            if pool.parked_n.load(Ordering::Acquire) != 0 && pool.has_claimable() {
+                let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
+                pool.go.notify_all();
             }
         }
-    }
-    let i = pool.qlen.load(Ordering::Relaxed);
-    debug_assert!(i < QUEUE_CAP);
-    let b = match CMD_BOX_POOL.with(|p| p.borrow_mut().pop()) {
-        // SAFETY: pooled boxes came from `Box::into_raw` below; reuse
-        // overwrites the drained contents before publishing.
-        Some(p) => {
-            let mut b = unsafe { Box::from_raw(p) };
-            *b = cmd;
-            b
-        }
-        None => Box::new(cmd),
-    };
-    pool.slots[i].store(Box::into_raw(b) as usize, Ordering::Relaxed);
-    let bytes = mem.bytes.as_ptr() as usize;
-    if pool.bytes.load(Ordering::Relaxed) != bytes {
-        pool.bytes.store(bytes, Ordering::Relaxed);
-        pool.nbytes.store(mem.bytes.len(), Ordering::Relaxed);
-    }
-    pool.qlen.store(i + 1, Ordering::Release);
-    if !ENV_KNOBS.no_stream {
-        // A notify is only needed when a worker is parked AND the push
-        // made a free class claimable. The parked count is a lock-free
-        // read — a 0 means nobody can be sleeping on a stale view, so
-        // the lock + span scan only run when a waiter actually exists.
-        if pool.parked_n.load(Ordering::Acquire) != 0 && pool.has_claimable() {
-            let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
-            pool.go.notify_all();
-        }
+        break;
     }
 }
 
@@ -7408,14 +7418,19 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     }
 }
 
-/// Deferred-present enqueue: queue a class-strided copy of the back
-/// buffer's pixels into a free stage slot. Returns false when deferral
-/// can't run this flip — no parallel workers, no streaming queue, or
-/// both stage slots still in flight (the raster is ~2 frames behind) —
-/// and the caller falls back to the synchronous drain-and-present path.
-/// The copy registers no hazard spans: its ordering against every
-/// earlier and later writer of the back buffer is the queue's per-class
-/// submission order.
+/// Deferred-present enqueue: push a class-strided copy of the back
+/// buffer's pixels into a free stage slot. The push bypasses the
+/// producer channel on purpose — the copy needs no expansion, and
+/// queuing it behind the channel's burst backlog would make it complete
+/// several frames late. Landing after everything already pushed, its
+/// snapshot is a consistent cut of the draw stream: per-class order
+/// puts it after every queued command's writes to those rows and before
+/// every later-pushed command's. Commands still expanding on the
+/// producer land after the copy and simply aren't in this frame.
+/// Returns false when deferral can't run — no parallel workers, no
+/// streaming queue, the adaptive shutoff, or the target stage still
+/// `busy` (the raster fell ~STAGES frames behind) — and the caller
+/// falls back to the synchronous drain-and-present path.
 pub(crate) fn defer_flip_copy(
     mem: &mut Memory,
     addr: u32,
@@ -7489,20 +7504,6 @@ pub(crate) fn defer_flip_copy(
         probe_hit: AtomicBool::new(false),
         probe_miss: AtomicBool::new(false),
     };
-    if !ENV_KNOBS.no_producer {
-        PEND_SEQ.fetch_add(1, Ordering::Release);
-        let p = producer(mem.bytes.as_ptr() as usize, mem.bytes.len());
-        match p.jobs.send(ProdJob::Cmd(Box::new(cmd), Vec::new())) {
-            Ok(()) => return true,
-            Err(e) => {
-                PEND_SEQ.fetch_sub(1, Ordering::Release);
-                if let ProdJob::Cmd(cmd, spans) = e.0 {
-                    submit_fill(mem, *cmd, spans);
-                }
-                return true;
-            }
-        }
-    }
     submit_fill(mem, cmd, Vec::new());
     true
 }

@@ -680,30 +680,36 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: the outlined-leaf tail is now tiny; remaining
   levers stay deferred present or register-locals in generated blocks.
 - 2026-09-18 deferred present via queued stage copy: What: `Flip` no
-  longer drains the raster queue. It enqueues a `CopyJob` command that
+  longer drains the raster queue. It pushes a `CopyJob` command that
   snapshots the back buffer into a host `Stage` ring — each residue
   class copies only its own scanlines (`y≡slot`), so the queue's
-  per-class order puts the copy after the frame's writes and before
-  the next frame's, tearing-free with no extra locking. The next flips
-  upload whichever stage completed (`defer_take`, newest-ready-wins)
-  and a fallback `flush_raster`+direct upload runs whenever no stage
-  is ready or a slot stayed `busy` ~4 frames — bounded, and it marks
-  `DEFER_PRESENTED` so stale stages can't regress the screen. An
-  adaptive shutoff (8 consecutive take-misses -> 64 flips off) covers
-  producer saturation. THESEUS_NO_DEFER disables. Repro:
-  `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
+  per-class order puts the copy after every earlier write to those
+  rows and before every later one, tearing-free with no locking. The
+  push bypasses the producer channel (`submit_fill` direct): a channel
+  job would sit behind the ~600-job burst backlog and finish ~5 frames
+  late; a direct push lands after the newest *queued* command and
+  completes in ~1-2 frames, capturing a consistent draw-stream cut.
+  `defer_take` uploads the newest completed stage; a miss presents
+  NOTHING (no drain — a drain marks pending copies stale and forces
+  every later flip to drain too). The synchronous path only runs when
+  deferral never engaged (disabled, stage `busy` ~6 frames behind, or
+  the adaptive shutoff: 8 consecutive take-misses -> 64 flips off).
+  `defer_mark` after each sync/direct present suppresses stale stages.
+  Fixed a real two-pusher race: `push_cmd`'s QUEUE_CAP check now lives
+  inside SUBMIT_LOCK with a drain-and-retry loop — the emulation-thread
+  copy is the first non-producer pusher. THESEUS_NO_DEFER disables.
+  Repro: `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
   THESEUS_FLUSH_STATS=1 THESEUS_INJECT_VKEY=... ./target/fast/mm2
-  /tmp/mm2g` -> in-race `defer_ok≈640/5s, defer_busy=0` but every copy
-  landed ~5 frames late (`enq_pend≈630`: the producer channel is the
-  bottleneck on this loaded box), so take-misses forced the fallback
-  and the shutoff now keeps overhead ~nil. Menus show `flip: calls=0`
-  (fully deferred). Clean-machine win pending producer headroom.
-  Change: `win32/winapi/src/ddraw/d3d7.rs` (`CopyJob`/`Stage`/`STAGES`,
-  `render_copy`, `defer_flip_copy`/`defer_take`/`defer_mark`),
-  `ddraw.rs` (`pixels_to_rgba` split, deferred present in `flip`),
-  `ddraw7.rs` (unconditional pre-flip flush removed — `flip` owns it).
-  Check: `check.sh: OK (fmt 3 files, clippy+test winapi, build mm2,
-  whitespace)`; 275 tests pass. Next: in-race throughput is bounded by
-  the single-threaded producer's draw expansion (~46us/draw, ~5-frame
-  channel backlog) — parallel expansion with ordered push or a cheaper
-  `expand_draw` is the remaining structural lever.
+  /tmp/mm2g` -> in-race drain `flip: ns≈1.0-1.9s/5s` vs `2.3-2.4s`
+  baseline, `defer_ok≈230-530/5s defer_busy≈10` — total flips flat
+  because the guest re-blocks on the producer channel (enq_pend≈620:
+  single-threaded `expand_draw` is the real in-race bottleneck);
+  menus fully deferred (`flip: calls=0`). Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (`CopyJob`/`Stage`/`STAGES`,
+  `render_copy`, `defer_*`, `push_cmd` cap race), `ddraw.rs`
+  (`pixels_to_rgba` split, `flip` deferred path, `present` mark,
+  `FLIP_N` module scope), `ddraw7.rs` (pre-flip flush removed — `flip`
+  owns it). Check: `check.sh: OK (fmt 3 files, clippy+test winapi,
+  build mm2, whitespace)`; 275 tests pass. Next: parallel or cheaper
+  `expand_draw` — the producer's serial expansion (~600-job bursts)
+  bounds in-race throughput; QoS pinning measured nothing earlier.

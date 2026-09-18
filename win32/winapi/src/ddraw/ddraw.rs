@@ -365,6 +365,10 @@ pub struct Surface {
     pub rgba_scratch: Vec<u8>,
 }
 
+/// Global flip counter — `Surface::present` reads it to suppress staged
+/// deferred frames older than a direct present.
+static FLIP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Surface {
     /// The guest address of the surface's pixels, allocating them from the
     /// process heap on first use. `None` when the heap cannot satisfy the
@@ -685,6 +689,9 @@ impl Surface {
         };
         texture.set_pixels(pixels, self.width * 4);
         window.borrow_mut().host.render(texture);
+        // The live front surface is newer than any staged back-buffer
+        // copy — suppress those so they can't regress the screen.
+        crate::ddraw::d3d7::defer_mark(FLIP_N.load(std::sync::atomic::Ordering::Relaxed));
         self.rgba_scratch = scratch;
     }
 
@@ -701,7 +708,6 @@ impl Surface {
         // Refresh the back buffer's texture every flip, not just in
         // palettized modes — a palette is only needed to expand indexed
         // pixels, while 16/32bpp buffers convert without one.
-        static FLIP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let flip_n = FLIP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // THESEUS_PED_PROBE dumps the MM2 pedestrian manager's guest state
         // (spawned array, per-ped world positions, camera world position) so
@@ -934,18 +940,31 @@ impl Surface {
             back.width,
             back.height,
         );
-        // Deferred present: queue a class-strided copy of the finished
+        // Deferred present: push a class-strided copy of the finished
         // back buffer into a staging slot, then upload whichever stage
         // completed — the raster queue keeps draining behind the guest
-        // instead of this thread waiting on it. A frame always lands one
-        // flip late on screen. Both slots busy means the raster fell ~2
-        // frames behind, so the flush+upload below stays the fallback.
+        // instead of this thread waiting on it. A `defer_take` miss
+        // presents nothing at all: the screen keeps the last staged
+        // frame and the pipeline caps (QUEUE_CAP/PENDING_CAP) bound how
+        // far ahead the guest can run. Draining on a miss would mark
+        // the just-enqueued copies stale and force every later flip to
+        // drain too, so the synchronous path below runs only when
+        // deferral never engaged this flip.
         let bpp = back.bytes_per_pixel;
-        let mut shown = false;
-        if let Some(addr) = back.pixels.filter(|_| matches!(bpp, 1 | 2 | 4)) {
+        let dump_path = std::env::var("THESEUS_FLIP_DUMP").ok();
+        let dump_now = dump_path.is_some()
+            && flip_n
+                == std::env::var("THESEUS_FLIP_DUMP_AT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+        let mut deferred = false;
+        if !dump_now && let Some(addr) = back.pixels.filter(|_| matches!(bpp, 1 | 2 | 4)) {
             let (w, h) = (back.width, back.height);
             let row_bytes = w * bpp;
-            if crate::ddraw::d3d7::defer_flip_copy(mem, addr, row_bytes, row_bytes, h, flip_n)
+            deferred =
+                crate::ddraw::d3d7::defer_flip_copy(mem, addr, row_bytes, row_bytes, h, flip_n);
+            if deferred
                 && let Some((stage, _)) = crate::ddraw::d3d7::defer_take(row_bytes, h, flip_n)
             {
                 let buf = stage.buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -958,12 +977,11 @@ impl Surface {
                 {
                     texture.set_pixels(pixels, w * 4);
                     window.borrow_mut().host.render(texture);
-                    shown = true;
                 }
                 back.rgba_scratch = scratch;
             }
         }
-        if !shown {
+        if !deferred {
             // The frame's queued draws must land before the upload —
             // either deferral is off or the stage ring fell behind.
             crate::ddraw::d3d7::flush_raster_at(mem, "flip");
@@ -973,24 +991,19 @@ impl Surface {
             // pixels as a PPM once (on the Nth flip, N from
             // THESEUS_FLIP_DUMP_AT), so we can compare against what the
             // texture shows.
-            if let Ok(path) = std::env::var("THESEUS_FLIP_DUMP") {
-                let at: u64 = std::env::var("THESEUS_FLIP_DUMP_AT")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                if flip_n == at
-                    && let (Some(addr), true) = (back.pixels, back.bytes_per_pixel == 2)
-                {
-                    let (w, h) = (back.width, back.height);
-                    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                    for i in 0..(w * h) {
-                        let p = mem.read::<u16>(addr + i * 2);
-                        out.push((((p >> 11) & 0x1f) << 3) as u8);
-                        out.push((((p >> 5) & 0x3f) << 2) as u8);
-                        out.push(((p & 0x1f) << 3) as u8);
-                    }
-                    let _ = std::fs::write(&path, out);
+            if let Some(path) = &dump_path
+                && dump_now
+                && let (Some(addr), true) = (back.pixels, back.bytes_per_pixel == 2)
+            {
+                let (w, h) = (back.width, back.height);
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for i in 0..(w * h) {
+                    let p = mem.read::<u16>(addr + i * 2);
+                    out.push((((p >> 11) & 0x1f) << 3) as u8);
+                    out.push((((p >> 5) & 0x3f) << 2) as u8);
+                    out.push(((p & 0x1f) << 3) as u8);
                 }
+                let _ = std::fs::write(path, out);
             }
             let Target::Texture(texture) = &mut back.target else {
                 return DD::ERR_INVALIDSURFACETYPE;
