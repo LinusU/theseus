@@ -1763,9 +1763,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   (vs 55440 pre-M2 baseline ~ +5%); the parked-gate removes per-push
   lock traffic but is within run noise. Change:
   `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
-  clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
-  the rasterizer is at its cheap-lever limit — kernel is NEON-clean
-  (scalar_px=0), claims are CAS, submit is sliced. What remains is
-  either deep (kernel specialization per (tex_fmt, blend) pairs, or
-  register-locals in generated blocks) or structural (a second
-  producer thread for translate-independent work).
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass.
+  Also rejected after benchmarking: `claim_class` picking the
+  most-remaining class instead of first-come (-26%: the two-pass scan
+  plus CAS retry churn on the hot claim path swamps any tail win), and
+  `run_rows` per-tri prologue hoisting — only ~9 of ~30 vector splats
+  are tri-invariant, so moving the tri loop inside the kernel buys
+  little for a big refactor. Next: the rasterizer is at its
+  cheap-lever limit — kernel is NEON-clean (scalar_px=0), claims are
+  CAS, submit is sliced. What remains is either deep (kernel
+  specialization per (tex_fmt, blend) pairs, or register-locals in
+  generated blocks) or structural (a second producer thread for
+  translate-independent work).
