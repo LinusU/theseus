@@ -606,9 +606,13 @@ Suspects worth a look when the backlog is otherwise blocked:
   drain-overlap loop a class can become claimable mid-drain with no
   `done` notify (producer pushes after a class owner released, or an
   early release) — the main claimant used to sleep until the final
-  fold, missing it. Now it spins on `items_done` for ~8k iterations and
-  re-scans claims when a fold lands, falling to the condvar wait only
-  when the queue truly stalls. Repro: London roam 95s -> `RPL[46080]`
+  fold, missing it. Now it spins for ~8k iterations watching
+  `items_done` (a fold landed) and `qlen` (a push landed), re-scanning
+  claims on either, falling to the condvar wait only when the queue
+  truly stalls. A post-change in-race sample shows `cond_wait` inside
+  the flush collapsing 841->26 of ~5200 main samples (~15%->0.5%; the
+  residue moved to a ~7% spin + ~36% real `run_rows` work). Repro:
+  London roam 95s -> `RPL[46080]`
   (slow menu phase) and `RPL[64200]` (quiet machine), in-race
   ~5640/5880 vs ~5040/5760 — neutral-to-slightly-positive; kept for
   the correctness-of-opportunity fix it covers. Also measured and
