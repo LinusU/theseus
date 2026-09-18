@@ -569,3 +569,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: profile the
   current plateau (~51-52k flips/90s roam; main ~60% guest + ~30%
   flip drain tail) for the next lever.
+- 2026-09-18 kill producer waits: `drew` flag call-time + drain-before-
+  barrier: What: (a) `Clear` waited ~21% of the main thread on
+  `producer_barrier` just to read `DREW_SINCE_CLEAR` — the flag moved to
+  `Device::drew`, marked on the emulation thread at draw-accept time in
+  `rasterize` and reset by `Clear`/`BeginScene` on the same thread, so
+  no wait is needed. (b) `flush_raster` now drains the already-queued
+  batch before calling `producer_barrier`, looping so the barrier's
+  pushed tail drains too — the drain's locked re-verify already
+  tolerated mid-drain pushes. Producer-side callers (`IS_PRODUCER`)
+  drain once and return (a loop would spin on a `PEND_DONE` only the
+  in-flight job can advance). Repro: London roam 90s -> in-race
+  `sample` shows `Clear` ~0% (was 21%) and the flip's producer-tail
+  `swtch_pri` 1154->168 samples (~17%->3%); in-race flips ~3120->~4800
+  between comparable runs and one sampled run hit `RPL[51360]` in 83s.
+  Change: `win32/winapi/src/ddraw/d3d7.rs` (`Device::drew` field;
+  `DREW_SINCE_CLEAR`/`PendingDraw::this`/`DrawCmd::this` removed;
+  `drain_queued` extracted). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
+  main thread is now ~51% Flip (real drain ~28% + worker join ~17%)
+  and ~8% draw-call submit; next lever is the drain tail's join wait
+  or guest dispatch.

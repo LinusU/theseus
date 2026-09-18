@@ -491,6 +491,10 @@ pub struct Device {
     clip_status: Option<D3DCLIPSTATUS>,
     clip_planes: SmallMap<u32, [f32; 4]>,
     in_scene: bool,
+    /// Geometry submitted since the last color clear — the mid-scene
+    /// Clear heuristic. Marked on the emulation thread at draw-call
+    /// time, so `Clear` reads it without waiting on the producer.
+    drew: bool,
     /// Draw snapshots keyed by (bound stage-0 texture, render target),
     /// each valid while `RAST_EPOCH` is unchanged — every render-state,
     /// texture-stage, transform, viewport, material, light, and
@@ -532,6 +536,7 @@ impl Device {
             clip_status: None,
             clip_planes: SmallMap::default(),
             in_scene: false,
+            drew: false,
             targets_cache: SmallMap::default(),
         }
     }
@@ -1246,12 +1251,9 @@ pub mod IDirect3DDevice7 {
             device.in_scene = true;
             // A new scene starts a new clear epoch: the first in-scene
             // clear must be allowed to fill even if the previous frame's
-            // draws left drew_since_clear set (once latched, the skip path
-            // could never reset it and every later clear was zbuf-only).
-            DREW_SINCE_CLEAR
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&this);
+            // draws left `drew` set (once latched, the skip path could
+            // never reset it and every later clear was zbuf-only).
+            device.drew = false;
         }
         DD::OK
     }
@@ -1358,10 +1360,6 @@ pub mod IDirect3DDevice7 {
         if dwFlags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) == 0 {
             return DD::OK;
         }
-        // Draws still expanding on the producer mark `drew` during their
-        // submit — wait for them before reading the flag, or a Clear
-        // arriving right after a draw burst would miss them.
-        producer_barrier();
         let (surface_addr, skip_target) = {
             let devices = d3d_state().devices.borrow();
             let Some(device) = devices.get(&this) else {
@@ -1371,13 +1369,10 @@ pub mod IDirect3DDevice7 {
             // pass; on real hardware that would erase the frame, so the only
             // consistent reading is that this clear is meant to refresh just
             // the depth buffer for the HUD pass. Skip the color fill once
-            // geometry has landed since the last clear.
-            let skip = device.in_scene
-                && DREW_SINCE_CLEAR
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(&this)
-                && !ENV_KNOBS.no_clear_skip;
+            // geometry has landed since the last clear. `drew` is marked on
+            // this thread at draw-call time, so no producer wait is needed
+            // to observe it.
+            let skip = device.in_scene && device.drew && !ENV_KNOBS.no_clear_skip;
             (device.render_target, skip)
         };
         log::debug!(
@@ -1474,10 +1469,9 @@ pub mod IDirect3DDevice7 {
             }
         }
         if dwFlags & D3DCLEAR_TARGET != 0 && !skip_target {
-            DREW_SINCE_CLEAR
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&this);
+            if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
+                device.drew = false;
+            }
             let mode = match surf.borrow().bytes_per_pixel {
                 4 => {
                     let mut pat = [0u8; 8];
@@ -1535,7 +1529,6 @@ pub mod IDirect3DDevice7 {
                 .collect();
             let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
             let cmd = DrawCmd {
-                this,
                 prim: 0,
                 fvf: 0,
                 vcount: 0,
@@ -5257,7 +5250,6 @@ fn bucket_tris(tris: &[TriSetup], mut cls_tris: Vec<u32>) -> (Vec<u32>, [u32; PL
 /// render state are snapshotted at enqueue because the guest can reuse its
 /// buffers and reprogram the device before the queue drains.
 struct DrawCmd {
-    this: u32,
     prim: u32,
     fvf: u32,
     vcount: u32,
@@ -6123,7 +6115,6 @@ fn rasterize(
         .unwrap_or(&[])
         .to_vec();
     let pd = PendingDraw {
-        this,
         prim: dptPrimitiveType,
         fvf: dwVertexTypeDesc,
         vcount: dwVertexCount,
@@ -6137,6 +6128,14 @@ fn rasterize(
         zstride,
         stride,
     };
+    // A submitted draw counts for the mid-scene Clear heuristic at call
+    // time: the flag lives on the emulation thread, so a `Clear` arriving
+    // while this draw is still expanding on the producer already sees it.
+    if !pd.verts_idx.is_empty()
+        && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this)
+    {
+        device.drew = true;
+    }
     if ENV_KNOBS.par_threads <= 1 {
         let cmd = expand_draw(pd);
         render_band(&cmd, PixMem::new(ctx.memory.bytes), -1);
@@ -6180,7 +6179,6 @@ fn rasterize(
 /// producer thread so the raster queue stays fed while the emulation
 /// thread keeps executing the guest.
 struct PendingDraw {
-    this: u32,
     prim: u32,
     fvf: u32,
     vcount: u32,
@@ -6244,12 +6242,6 @@ thread_local! {
 /// the pairing must be atomic or a push could land in a just-collected
 /// slot (lost draw) or lose its just-registered spans (missed hazard).
 static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
-
-/// Devices that submitted real geometry since the last color-clear —
-/// the producer-side replacement for `Device::drew_since_clear`, which
-/// only the emulation thread may touch (`devices` is a `RefCell`).
-static DREW_SINCE_CLEAR: LazyLock<Mutex<std::collections::HashSet<u32>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 /// Deep-enough pending backlog to absorb a draw burst; past it the
 /// emulation thread waits for expansion rather than letting the queue
@@ -6508,7 +6500,6 @@ fn expand_draw(pd: PendingDraw) -> DrawCmd {
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
 
     DrawCmd {
-        this: pd.this,
         prim: pd.prim,
         fvf: pd.fvf,
         vcount: pd.vcount,
@@ -6597,15 +6588,6 @@ fn queue_hazard(cmd: &DrawCmd) -> bool {
 /// producer pipeline, or on the emulation thread when it is off.
 fn submit_draw(mem: &mut Memory, mut cmd: DrawCmd) {
     debug_assert!(cmd.fill.is_none());
-    // A submitted draw counts for the mid-scene Clear heuristic even
-    // while it sits in the queue — the next Clear reads the flag
-    // before this command has rendered.
-    if !cmd.tris.is_empty() || !cmd.seg_verts.is_empty() {
-        DREW_SINCE_CLEAR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cmd.this);
-    }
     // The pending slot is taken out (not borrowed) while pushing so a
     // queue-cap flush inside push_cmd can reenter close_pending.
     let mut p_opt = PENDING_DRAW.with(|d| d.borrow_mut().take());
@@ -7281,14 +7263,50 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     {
         return;
     }
-    // Draws still expanding on the producer are part of the queue
-    // logically — anything that observes the queue must see them first.
-    producer_barrier();
-    // The held-back pending draw is part of the queue logically —
-    // anything that observes the queue must see it first. Under the
-    // producer pipeline the pending draw lives on the producer and the
-    // barrier already closed it; this is for the inline paths.
-    close_pending(mem);
+    // Drain what is already queued BEFORE waiting on the producer's
+    // in-flight expansion: the drain's locked re-verify tolerates
+    // mid-drain pushes (span registration and reclaim share SUBMIT_LOCK),
+    // so the queue drain overlaps the producer tail instead of yielding
+    // through it. Only once the queue is momentarily empty does the
+    // barrier wait for whatever the producer still holds.
+    // On the producer (a queue-cap or hazard flush mid-job) there is no
+    // tail to wait on — the job being processed IS the in-flight count —
+    // so a drain-and-return is the whole answer; looping would spin on a
+    // PEND_DONE that only this call's return can advance.
+    let is_producer = IS_PRODUCER.with(|c| c.get());
+    loop {
+        // The held-back pending draw is part of the queue logically —
+        // anything that observes the queue must see it first. Under the
+        // producer pipeline the pending draw lives on the producer and
+        // the barrier below closes it; this is for the inline paths.
+        close_pending(mem);
+        drain_queued(mem);
+        // Commands pushed after the last drain's reclaim start a fresh
+        // batch — go drain them without paying a producer wait.
+        if raster_pool().qlen.load(Ordering::Acquire) != 0 {
+            continue;
+        }
+        if is_producer {
+            return;
+        }
+        // Empty queue + no job in flight + nothing pending = every
+        // submitted draw rendered. A DONE==SEQ read still can't have a
+        // queued cmd: a push publishes the slot before its job's DONE
+        // bump.
+        if PEND_DONE.load(Ordering::Acquire) == PEND_SEQ.load(Ordering::Acquire)
+            && !PENDING_ACTIVE.load(Ordering::Acquire)
+        {
+            return;
+        }
+        // Waits for the producer's tail and pushes the held-back draw —
+        // the next pass drains whatever those jobs queued.
+        producer_barrier();
+    }
+}
+
+/// Drain every queued command — serial or parallel per the thread count —
+/// and reclaim the batch. A no-op when the queue is empty.
+fn drain_queued(mem: &mut Memory) {
     // Blt/Lock hazard flushes fire ~20k times a second against an
     // almost-always-empty queue — the whole drain/reclaim path below is
     // a no-op when nothing is queued (the span lists were cleared by the
@@ -9065,7 +9083,6 @@ mod tests {
         let (min_y, max_y) = row_range(&tris, &[], t.rt_height);
         let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
         let cmd = DrawCmd {
-            this: 0,
             prim: 4,
             fvf: 0x1c4,
             vcount: 3,
@@ -9177,7 +9194,6 @@ mod tests {
         let (min_y, max_y) = row_range(&tris, &[], RH);
         let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
         let cmd = DrawCmd {
-            this: 0,
             prim: 4,
             fvf: 0x1c4,
             vcount: 3,
@@ -9334,7 +9350,6 @@ mod tests {
             let (min_y, max_y) = row_range(&tris, &[], RH);
             let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
             let cmd = DrawCmd {
-                this: 0,
                 prim: 4,
                 fvf: 0x1c4,
                 vcount: 3,
@@ -9516,7 +9531,6 @@ mod tests {
                 let pat = [r.u() as u8; 8];
                 let zval = (r.u() >> 8) as u32 & 0x7fff;
                 cmds.push(DrawCmd {
-                    this: 0,
                     prim: 0,
                     fvf: 0,
                     vcount: 0,
@@ -9621,7 +9635,6 @@ mod tests {
             let (min_y, max_y) = row_range(&tris, &[], RH);
             let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
             cmds.push(DrawCmd {
-                this: 0,
                 prim: 4,
                 fvf: 0x1c4,
                 vcount: 3,
@@ -9725,7 +9738,6 @@ mod tests {
             let (min_y, max_y) = row_range(&tris, &[], RH);
             let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
             DrawCmd {
-                this: 0,
                 prim: 4,
                 fvf: 0x1c4,
                 vcount: 3,
@@ -9748,7 +9760,6 @@ mod tests {
             }
         };
         let fill_cmd = || DrawCmd {
-            this: 0,
             prim: 0,
             fvf: 0,
             vcount: 0,
