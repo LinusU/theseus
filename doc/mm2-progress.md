@@ -1134,6 +1134,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 tc: dead-flag elision extended to shifts: What: the same
+  marks now let shl/shr/sar/rol/ror emit flag-free forms (+~2.5k sites,
+  ~22.7k total). x86 masks the count to 5 bits at every width while
+  Rust's wrapping_sh*/rotate_* mask by type width, so sub-32-bit
+  operands widen to u32 (and sar sign-extends) before shifting.
+  rcl/rcr/sbb read CF so the liveness pass never marks them. Repro:
+  same London roam -> ~92 flips/s; a SpanVecs experiment hoisting
+  run()'s broadcast constants into a per-claim struct measured neutral
+  (~88) — a vdupq and a ldr q are both ~1 cycle and LLVM already keeps
+  the constants in registers across the row loop — reverted, not kept.
+  Change: `tc/src/codegen/math.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test tc, translate, build mm2, whitespace)`. Next: flag
+  elision is done for the cheap cases; remaining eager sites
+  (mul/div/cmpxchg/xadd/string ops) are rarer or wider. Workers are
+  ~42% idle waiting for work — the main thread's spread-out guest exec
+  is the limiter.
 - 2026-09-18 tc: block-local dead-flag elision: What: every generated
   add/sub/and/or/xor/inc/dec/neg/cmp/test computed all six EFLAGS bits
   (~30 instrs) even when a later op overwrote them unread. gen_block

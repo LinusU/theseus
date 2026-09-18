@@ -31,12 +31,30 @@ impl<'a> CodeGen<'a> {
                 // Rust operator is enough — the helpers only differ in the
                 // flag computation.
                 let expr = if self.flags_dead {
+                    // x86 masks the count to 5 bits at every operand width;
+                    // wrapping_sh* masks by the Rust type width instead, so
+                    // sub-32-bit operands must widen before shifting.
+                    let w = op_size(instr, 0);
                     match func.as_str() {
                         "add" => format!("({op0}).wrapping_add({op1})"),
                         "sub" => format!("({op0}).wrapping_sub({op1})"),
                         "and" => format!("({op0}) & ({op1})"),
                         "or" => format!("({op0}) | ({op1})"),
                         "xor" => format!("({op0}) ^ ({op1})"),
+                        "shl" if w == 32 => format!("({op0}).wrapping_shl(({op1}) as u32)"),
+                        "shl" => format!("(({op0}) as u32).wrapping_shl(({op1}) as u32) as u{w}"),
+                        "shr" if w == 32 => format!("({op0}).wrapping_shr(({op1}) as u32)"),
+                        "shr" => format!("(({op0}) as u32).wrapping_shr(({op1}) as u32) as u{w}"),
+                        "sar" if w == 32 => {
+                            format!("(({op0}) as i32).wrapping_shr(({op1}) as u32) as u32")
+                        }
+                        "sar" => {
+                            format!(
+                                "((({op0}) as i{w}) as i32).wrapping_shr(({op1}) as u32) as u{w}"
+                            )
+                        }
+                        "rol" => format!("({op0}).rotate_left(({op1}) as u32)"),
+                        "ror" => format!("({op0}).rotate_right(({op1}) as u32)"),
                         _ => format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)"),
                     }
                 } else {
