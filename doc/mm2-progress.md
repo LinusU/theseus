@@ -194,6 +194,30 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test runtime, build mm2, whitespace)`. Next: reg-field
   reloads after guest stores; `cpu_loop` trampoline on ret edges;
   `dispatch_job` per-draw channel cost.
+- 2026-09-18 injected input verified delivered but menus ignore it
+  (reproduced failure): What: the canonical scripted-race line
+  (`THESEUS_INJECT_VKEY=0x0d,0x0d,0x28,0x28,0x28,0x28,0x0d` + clicks
+  `540,450;530,440`) no longer navigates — the game stays on the main
+  menu; clicks on RACES/QUICK RACE/QUIT-OK and Enter/arrows/Tab are all
+  inert, while Escape still opens the QUIT? dialog. Verified the whole
+  delivery path end-to-end: WM_KEYDOWN/MOUSEMOVE/LBUTTON*/CHAR enqueue at
+  hwnd=1, pop via the game's pump, and dispatch through `call32_x86` to
+  the real `gfxWindow` wndproc at 0x4a88e0 (a known block; no missing
+  addrs); `GetCursorPos` reports the injected position (the game's own
+  cursor sprite renders at it) and DI button/axis state updates. Two
+  classes register (`DetectWindow` 0xfafbfc81, then `gfxWindow`
+  0x4a88e0) and the last one wins — matching the real window, so
+  dispatch is correct. Conclusion: input reaches the game; the menu is
+  not acting on it — game-side state (likely a modal/focus state such as
+  the driver combo, or an input-gate the prior runs didn't hit), not a
+  delivery regression. This blocks scripted in-race benchmarks until
+  resolved. Repro: `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP=
+  /tmp/x.ppm THESEUS_INJECT_VKEY="0x0d@8000,0x28@8600" timeout 14
+  ./target/fast/mm2 game` — frame still shows the main menu. Check:
+  `check.sh: OK (fmt 0 files, whitespace)` (instrumentation reverted
+  before the run). Next: find what gates the menu's input acceptance
+  (watch a guest "menu-mode" flag, or compare against a last-good
+  commit), and whether the popup's destroyed-window input state leaks.
 - 2026-09-18 flip path: cache debug env knobs once: What:
   `Surface::flip` (plus `flush_raster_at` and `defer_flip_copy`)
   called `std::env::var` ~9x per flip for THESEUS_PED_PROBE/RIDE/
