@@ -22,7 +22,8 @@ User-requested priority backlog, in order. Open items outrank every audit:
    built-in bitmap font into the DC's bitmap (shared core with
    `TextOutA`); a headless frame shows the driver-info panel text
    ("RANKING: AMATEUR", "LAST RACE: LONDON'S CALLING", ...).
-4. In-race graphical glitches: PARTIAL. `FOGENABLE` gating fixed the
+4. In-race graphical glitches: DONE 2026-09-18 (live display capture
+   under real delivered input). `FOGENABLE` gating fixed the
    washed-out screen. A 2026-09-08 frame survey of the scripted London
    crash-course race found no non-content defect: the dominant artifact
    (a large grey rectangle once the car leaves the course) is a correctly
@@ -46,9 +47,13 @@ User-requested priority backlog, in order. Open items outrank every audit:
    the near plane like real D3D, and a latched `drew_since_clear` flag
    that skipped every color Clear in-race is fixed — the frame-start
    clear now lands, so the sky renders sky-grey instead of black.
-   Remaining: a live capture on a display while a human drives.
-   Activation, focus, clicks, and physical key delivery are all verified
-   on real hardware since 2026-09-17 (AX trust granted to the host).
+   DONE 2026-09-18: live display capture while real CGEvent input drove
+   the car (see the log entry) — menus, London crash-course, HUD, and
+   the TIME'S UP modal all render correctly; the only candidate artifact
+   (distant-facade moire) traced to `mips=0` draws, the game's own
+   texture state, not an emulation gap. Activation, focus, clicks, and
+   physical key delivery are all verified on real hardware since
+   2026-09-17 (AX trust granted to the host).
 5. Sound: DONE 2026-09-09. The banks were always in `mm2aud.ar`; the game
    never opened DirectSound because enumeration listed only the NULL-GUID
    primary driver. UI clicks now produce audio (mixer WAV peaks at the
@@ -639,3 +644,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   reverted state. Next: the drain tail is now dominated by genuinely
   busy workers, not unclaimed work — remaining levers are deferred
   present (risky ring redesign) or accepting the ~52k plateau.
+- 2026-09-18 live display drive + capture (item 4 closed): What: ran
+  the windowed build on /tmp/mm2g and drove it with real CGEvent
+  input (probe-key Return x2 -> CRASH COURSE, probe-click on GO
+  DRIVE, probe-hold Up arrow) while capturing the window with
+  `screencapture -l<winid>`. `frontmost=mm2` at every sample, the wm
+  trace logged WM_KEYDOWN/WM_KEYUP and WM_LBUTTONDOWN/UP, and the
+  captures show the cab driving through London (sidewalk, TIME'S UP,
+  translucent end-of-lesson modal with readable menu text) — no new
+  defect vs the headless frame survey. The only candidate artifact,
+  a swirly moire on distant facades, traced via
+  `THESEUS_PROBE=30,60,120,240` on a headless in-race run to draws
+  binding `mips=0` textures — the game's own unmipped surfaces /
+  MIPFILTER state, so point-sampled minification aliases the same on
+  real D3D7 hardware. Repro: windowed `./target/fast/mm2 /tmp/mm2g`
+  + CGEvent input + screencapture (scratch script
+  /tmp/mm2-live-drive.sh). Change: doc only. Check: `check.sh: OK
+  (fmt 0 files, whitespace)`. Next: perf plateau levers — deferred
+  present or guest dispatch.
