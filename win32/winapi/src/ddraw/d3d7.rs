@@ -6309,6 +6309,8 @@ struct Producer {
 /// counts in-flight work for `producer_barrier` and backpressure.
 static PEND_SEQ: AtomicU64 = AtomicU64::new(0);
 static PEND_DONE: AtomicU64 = AtomicU64::new(0);
+/// THESEUS_FLUSH_STATS: producer thread busy-ns per stats window.
+static PROD_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 /// Whether a pending draw is held back on whichever thread submits —
 /// lets `producer_barrier` skip the round-trip when nothing is pending.
 /// Written after the submit-side PENDING_DRAW mutation, before the
@@ -6363,6 +6365,7 @@ fn producer(mem_bytes: usize, mem_len: usize) -> &'static Producer {
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     };
+                    let t0 = std::time::Instant::now();
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                         ProdJob::Draw(pd) => submit_draw(&mut mem, expand_draw(*pd)),
                         ProdJob::Cmd(cmd, spans) => submit_fill(&mut mem, *cmd, spans),
@@ -6371,6 +6374,7 @@ fn producer(mem_bytes: usize, mem_len: usize) -> &'static Producer {
                     if r.is_err() {
                         log::error!("raster producer: job panicked");
                     }
+                    PROD_BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     // Posted (or dropped on panic) — either way the job is
                     // no longer in flight.
                     PEND_DONE.fetch_add(1, Ordering::Release);
@@ -7351,7 +7355,7 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
     rows.sort();
     let ok = DEFER_OK.swap(0, Ordering::Relaxed);
     log::warn!(
-        "flushstats {} | defer_ok={} defer_busy={} qlen={} pend={} enq_qlen={:.0} enq_pend={:.0}",
+        "flushstats {} | defer_ok={} defer_busy={} qlen={} pend={} enq_qlen={:.0} enq_pend={:.0} prod_ms={}",
         rows.join(" | "),
         ok,
         DEFER_BUSY.swap(0, Ordering::Relaxed),
@@ -7359,6 +7363,7 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
         PEND_SEQ.load(Ordering::Relaxed) - PEND_DONE.load(Ordering::Relaxed),
         DEFER_QLEN.swap(0, Ordering::Relaxed) as f64 / ok.max(1) as f64,
         DEFER_PEND.swap(0, Ordering::Relaxed) as f64 / ok.max(1) as f64,
+        PROD_BUSY_NS.swap(0, Ordering::Relaxed) / 1_000_000,
     );
 }
 
