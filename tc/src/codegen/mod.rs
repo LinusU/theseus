@@ -278,11 +278,11 @@ pub fn type_for_size(size: usize) -> String {
 }
 
 pub fn get_mem(typ: String, addr: String) -> String {
-    format!("ctx.memory.read::<{typ}>({addr})")
+    format!("__mem.read::<{typ}>({addr})")
 }
 
 pub fn set_mem(typ: String, addr: String, expr: String) -> String {
-    format!("ctx.memory.write::<{typ}>({addr}, {expr});")
+    format!("__mem.write::<{typ}>({addr}, {expr});")
 }
 
 impl<'a> CodeGen<'a> {
@@ -673,6 +673,11 @@ impl<'a> CodeGen<'a> {
                     "pub fn {name}(ctx: &mut Context) -> Cont {{",
                     name = block.name()
                 ));
+                // Snapshot memory's access fields once per block: plain
+                // locals can't be aliased by guest stores, so LLVM keeps
+                // them in registers instead of reloading ctx.memory's
+                // fields after every write it can't prove disjoint.
+                self.line("let __mem = GuestMem::of(&ctx.memory);");
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
                 let flag_live = Self::flag_live_marks(
                     instrs,
@@ -1105,13 +1110,10 @@ mod tests {
         let mut codegen = super::CodeGen::new(&state, false);
 
         for (bytes, want) in [
-            (
-                [0xdb, 0x28],
-                "ctx.memory.read::<F80>(ctx.cpu.regs.eax).to_f64()",
-            ),
+            ([0xdb, 0x28], "__mem.read::<F80>(ctx.cpu.regs.eax).to_f64()"),
             (
                 [0xdb, 0x38],
-                "ctx.memory.write::<F80>(ctx.cpu.regs.eax, F80::from_f64(ctx.cpu.fpu.get(0)))",
+                "__mem.write::<F80>(ctx.cpu.regs.eax, F80::from_f64(ctx.cpu.fpu.get(0)))",
             ),
         ] {
             let mut decoder =
@@ -1145,7 +1147,7 @@ mod tests {
             ),
             (
                 &[0x0f, 0xba, 0x28, 0x03][..],
-                "ctx.memory.write::<u32>(addr, bts(value, bit, &mut ctx.cpu.flags));",
+                "__mem.write::<u32>(addr, bts(value, bit, &mut ctx.cpu.flags));",
             ),
         ] {
             let mut decoder =
@@ -1315,11 +1317,7 @@ mod tests {
             };
 
             codegen.gen_instr(&instr).unwrap();
-            assert!(
-                codegen
-                    .buf
-                    .contains("ctx.memory.read::<u64>(ctx.cpu.regs.eax)")
-            );
+            assert!(codegen.buf.contains("__mem.read::<u64>(ctx.cpu.regs.eax)"));
         }
     }
 
@@ -1372,11 +1370,13 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("let ptr_offset = ctx.memory.read::<u32>(ctx.cpu.regs.eax);")
+                .contains("let ptr_offset = __mem.read::<u32>(ctx.cpu.regs.eax);")
         );
-        assert!(codegen.buf.contains(
-            "let ptr_segment = ctx.memory.read::<u16>(ctx.cpu.regs.eax.wrapping_add(4u32));"
-        ));
+        assert!(
+            codegen.buf.contains(
+                "let ptr_segment = __mem.read::<u16>(ctx.cpu.regs.eax.wrapping_add(4u32));"
+            )
+        );
         assert!(codegen.buf.contains("ctx.cpu.regs.es = ptr_segment;"));
         assert!(codegen.buf.contains("ctx.cpu.regs.eax = ptr_offset;"));
         assert!(!codegen.buf.contains("todo!"));
@@ -1402,18 +1402,16 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("let ptr_offset = ctx.memory.read::<u32>(ctx.cpu.regs.eax);")
+                .contains("let ptr_offset = __mem.read::<u32>(ctx.cpu.regs.eax);")
         );
-        assert!(codegen.buf.contains(
-            "let ptr_segment = ctx.memory.read::<u16>(ctx.cpu.regs.eax.wrapping_add(4u32));"
-        ));
+        assert!(
+            codegen.buf.contains(
+                "let ptr_segment = __mem.read::<u16>(ctx.cpu.regs.eax.wrapping_add(4u32));"
+            )
+        );
         assert!(codegen.buf.contains("ctx.cpu.regs.es = ptr_segment;"));
         assert!(codegen.buf.contains("ctx.cpu.regs.eax = ptr_offset;"));
-        assert!(
-            !codegen
-                .buf
-                .contains("ctx.memory.read::<u64>(ctx.cpu.regs.eax)")
-        );
+        assert!(!codegen.buf.contains("__mem.read::<u64>(ctx.cpu.regs.eax)"));
     }
 
     #[test]
@@ -1439,7 +1437,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("let ptr = ctx.memory.read::<u32>(ctx.cpu.regs.eax);"),
+                .contains("let ptr = __mem.read::<u32>(ctx.cpu.regs.eax);"),
             "wanted a single 4-byte far-pointer read in {:?}",
             codegen.buf
         );
@@ -1525,7 +1523,7 @@ mod tests {
 
         codegen.gen_instr(&instr).unwrap();
         assert!(codegen.buf.contains(
-            "ctx.memory.read::<u16>(segofs(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_si().wrapping_add(0x10u16)))"
+            "__mem.read::<u16>(segofs(ctx.cpu.regs.get_ds(), ctx.cpu.regs.get_si().wrapping_add(0x10u16)))"
         ));
     }
 
@@ -1549,7 +1547,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.memory.read::<u32>(ctx.cpu.regs.ecx.wrapping_add(0xffffffc3u32))")
+                .contains("__mem.read::<u32>(ctx.cpu.regs.ecx.wrapping_add(0xffffffc3u32))")
         );
         assert!(
             codegen
@@ -1559,7 +1557,7 @@ mod tests {
         // The m16:32 selector lives at EA+4, not at the loaded offset+4.
         assert!(
             codegen.buf.contains(
-                "ctx.memory.read::<u16>((ctx.cpu.regs.ecx.wrapping_add(0xffffffc3u32)).wrapping_add(4u32))"
+                "__mem.read::<u16>((ctx.cpu.regs.ecx.wrapping_add(0xffffffc3u32)).wrapping_add(4u32))"
             ),
             "selector read must come from the pointer's effective address: {:?}",
             codegen.buf
@@ -1651,7 +1649,7 @@ mod tests {
         codegen.gen_instr(&instr).unwrap();
         assert!(codegen.buf.contains("ctx.cpu.regs.ecx.wrapping_mul(4u32)"));
         assert!(codegen.buf.contains(
-            "ctx.memory.read::<u32>(ctx.cpu.regs.ebx.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4u32)).wrapping_add(0x12345678u32))"
+            "__mem.read::<u32>(ctx.cpu.regs.ebx.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4u32)).wrapping_add(0x12345678u32))"
         ));
     }
 
@@ -1959,7 +1957,7 @@ mod tests {
             (
                 &[0xde, 0x10][..],
                 vec![
-                    "ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), ctx.memory.read::<u16>(ctx.cpu.regs.eax) as i16 as f64);",
+                    "ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), __mem.read::<u16>(ctx.cpu.regs.eax) as i16 as f64);",
                 ],
             ),
             // ficomp dword ptr [eax]
@@ -2093,12 +2091,12 @@ mod tests {
             // punpcklwd mm1, [eax]: only 32 bits of the memory source are read
             (
                 &[0x0f, 0x61, 0x08],
-                "punpcklwd(ctx.cpu.mmx.mm1 as u32, ctx.memory.read::<u32>(ctx.cpu.regs.eax))",
+                "punpcklwd(ctx.cpu.mmx.mm1 as u32, __mem.read::<u32>(ctx.cpu.regs.eax))",
             ),
             // punpckhwd reads a full qword
             (
                 &[0x0f, 0x69, 0x08],
-                "punpckhwd(ctx.cpu.mmx.mm1, ctx.memory.read::<u64>(ctx.cpu.regs.eax))",
+                "punpckhwd(ctx.cpu.mmx.mm1, __mem.read::<u64>(ctx.cpu.regs.eax))",
             ),
             // pmovmskb eax, mm0: GPR destination
             (
@@ -2141,12 +2139,12 @@ mod tests {
             // movups xmm0, [eax]
             (
                 &[0x0f, 0x10, 0x00],
-                "ctx.cpu.xmm.xmm0 = ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax);",
+                "ctx.cpu.xmm.xmm0 = __mem.read::<[u32; 4]>(ctx.cpu.regs.eax);",
             ),
             // movups [eax], xmm1
             (
                 &[0x0f, 0x11, 0x08],
-                "ctx.memory.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
+                "__mem.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
             ),
             // movaps xmm0, xmm1 (same lowering as movups in emulated memory)
             (&[0x0f, 0x28, 0xc1], "ctx.cpu.xmm.xmm0 = ctx.cpu.xmm.xmm1;"),
@@ -2186,7 +2184,7 @@ mod tests {
             // mulps xmm0, [eax]
             (
                 &[0x0f, 0x59, 0x00],
-                "ctx.cpu.xmm.xmm0 = mulps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = mulps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // subps xmm0, xmm1
             (
@@ -2206,7 +2204,7 @@ mod tests {
             // orps xmm0, [eax]
             (
                 &[0x0f, 0x56, 0x00],
-                "ctx.cpu.xmm.xmm0 = orps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = orps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // xorps xmm0, xmm1
             (
@@ -2254,7 +2252,7 @@ mod tests {
             // rsqrtps xmm0, [eax]
             (
                 &[0x0f, 0x52, 0x00],
-                "ctx.cpu.xmm.xmm0 = rsqrtps(ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = rsqrtps(__mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // rcpps xmm0, xmm1
             (
@@ -2297,7 +2295,7 @@ mod tests {
             // maxps xmm0, [eax]
             (
                 &[0x0f, 0x5f, 0x00],
-                "ctx.cpu.xmm.xmm0 = maxps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = maxps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // cmpeqps xmm0, xmm1
             (
@@ -2307,7 +2305,7 @@ mod tests {
             // cmpltps xmm0, [eax]
             (
                 &[0x0f, 0xc2, 0x00, 0x01],
-                "ctx.cpu.xmm.xmm0 = cmpps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax), 0x1);",
+                "ctx.cpu.xmm.xmm0 = cmpps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax), 0x1);",
             ),
         ] {
             codegen.buf.clear();
@@ -2345,7 +2343,7 @@ mod tests {
             // unpcklps xmm0, [eax]
             (
                 &[0x0f, 0x14, 0x00],
-                "ctx.cpu.xmm.xmm0 = unpcklps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = unpcklps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // unpckhps xmm0, xmm1
             (
@@ -2365,7 +2363,7 @@ mod tests {
             // unpckhpd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x15, 0x00],
-                "ctx.cpu.xmm.xmm0 = unpckhpd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = unpckhpd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -2403,12 +2401,12 @@ mod tests {
             // movss xmm0, [eax] — a memory source zeroes the upper 96 bits.
             (
                 &[0xf3, 0x0f, 0x10, 0x00],
-                "ctx.cpu.xmm.xmm0 = movd_to_xmm(ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movd_to_xmm(__mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
             // movss [eax], xmm1
             (
                 &[0xf3, 0x0f, 0x11, 0x08],
-                "ctx.memory.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1[0]);",
+                "__mem.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1[0]);",
             ),
             // movhlps xmm0, xmm1
             (
@@ -2451,42 +2449,42 @@ mod tests {
             // movlps xmm0, [eax]
             (
                 &[0x0f, 0x12, 0x00][..],
-                "ctx.cpu.xmm.xmm0 = movlps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movlps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movhps xmm0, [eax]
             (
                 &[0x0f, 0x16, 0x00],
-                "ctx.cpu.xmm.xmm0 = movhps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movhps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movlps [eax], xmm1
             (
                 &[0x0f, 0x13, 0x08],
-                "ctx.memory.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
+                "__mem.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
             ),
             // movhps [eax], xmm1
             (
                 &[0x0f, 0x17, 0x08],
-                "ctx.memory.write::<[u32; 2]>(ctx.cpu.regs.eax, high_qword(ctx.cpu.xmm.xmm1));",
+                "__mem.write::<[u32; 2]>(ctx.cpu.regs.eax, high_qword(ctx.cpu.xmm.xmm1));",
             ),
             // movlpd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x12, 0x00],
-                "ctx.cpu.xmm.xmm0 = movlpd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movlpd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movhpd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x16, 0x00],
-                "ctx.cpu.xmm.xmm0 = movhpd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movhpd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movlpd [eax], xmm1
             (
                 &[0x66, 0x0f, 0x13, 0x08],
-                "ctx.memory.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
+                "__mem.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
             ),
             // movhpd [eax], xmm1
             (
                 &[0x66, 0x0f, 0x17, 0x08],
-                "ctx.memory.write::<[u32; 2]>(ctx.cpu.regs.eax, high_qword(ctx.cpu.xmm.xmm1));",
+                "__mem.write::<[u32; 2]>(ctx.cpu.regs.eax, high_qword(ctx.cpu.xmm.xmm1));",
             ),
         ] {
             codegen.buf.clear();
@@ -2524,7 +2522,7 @@ mod tests {
             // subss xmm0, [eax]
             (
                 &[0xf3, 0x0f, 0x5c, 0x00],
-                "ctx.cpu.xmm.xmm0 = subss(ctx.cpu.xmm.xmm0, ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = subss(ctx.cpu.xmm.xmm0, __mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
             // mulss xmm0, xmm1
             (
@@ -2572,7 +2570,7 @@ mod tests {
             // rcpss xmm0, [eax]
             (
                 &[0xf3, 0x0f, 0x53, 0x00],
-                "ctx.cpu.xmm.xmm0 = rcpss(ctx.cpu.xmm.xmm0, ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = rcpss(ctx.cpu.xmm.xmm0, __mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
             // minss xmm0, xmm1
             (
@@ -2620,7 +2618,7 @@ mod tests {
             // cvtsi2ss xmm0, [eax]
             (
                 &[0xf3, 0x0f, 0x2a, 0x00],
-                "ctx.cpu.xmm.xmm0 = cvtsi2ss(ctx.cpu.xmm.xmm0, ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = cvtsi2ss(ctx.cpu.xmm.xmm0, __mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
             // cvtss2si eax, xmm1
             (
@@ -2630,7 +2628,7 @@ mod tests {
             // cvtss2si eax, [eax]
             (
                 &[0xf3, 0x0f, 0x2d, 0x00],
-                "ctx.cpu.regs.eax = cvtss2si(ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.regs.eax = cvtss2si(__mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -2668,7 +2666,7 @@ mod tests {
             // cvtpi2ps xmm0, [eax]
             (
                 &[0x0f, 0x2a, 0x00],
-                "ctx.cpu.xmm.xmm0 = cvtpi2ps(ctx.cpu.xmm.xmm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = cvtpi2ps(ctx.cpu.xmm.xmm0, __mem.read::<u64>(ctx.cpu.regs.eax));",
             ),
             // cvtps2pi mm0, xmm1
             (
@@ -2678,7 +2676,7 @@ mod tests {
             // cvttps2pi mm0, [eax]
             (
                 &[0x0f, 0x2c, 0x00],
-                "ctx.cpu.mmx.mm0 = cvttps2pi(ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.mmx.mm0 = cvttps2pi(__mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -2716,7 +2714,7 @@ mod tests {
             // ucomiss xmm0, [eax]
             (
                 &[0x0f, 0x2e, 0x00],
-                "ctx.cpu.flags = ucomiss_update_flags(ctx.cpu.flags, ctx.cpu.xmm.xmm0[0], ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.flags = ucomiss_update_flags(ctx.cpu.flags, ctx.cpu.xmm.xmm0[0], __mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
             // movmskps eax, xmm1
             (
@@ -2754,17 +2752,17 @@ mod tests {
             // movntps [eax], xmm1
             (
                 &[0x0f, 0x2b, 0x08][..],
-                "ctx.memory.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
+                "__mem.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
             ),
             // movntss [eax], xmm1
             (
                 &[0xf3, 0x0f, 0x2b, 0x08],
-                "ctx.memory.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1[0]);",
+                "__mem.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1[0]);",
             ),
             // movntq [eax], mm1
             (
                 &[0x0f, 0xe7, 0x08],
-                "ctx.memory.write::<u64>(ctx.cpu.regs.eax, ctx.cpu.mmx.mm1);",
+                "__mem.write::<u64>(ctx.cpu.regs.eax, ctx.cpu.mmx.mm1);",
             ),
         ] {
             codegen.buf.clear();
@@ -2849,7 +2847,7 @@ mod tests {
             // cmovbe eax, [ebx]
             (
                 &[0x0f, 0x46, 0x03],
-                "if ctx.setbe() != 0 { ctx.cpu.regs.eax = ctx.memory.read::<u32>(ctx.cpu.regs.ebx); }",
+                "if ctx.setbe() != 0 { ctx.cpu.regs.eax = __mem.read::<u32>(ctx.cpu.regs.ebx); }",
             ),
         ] {
             codegen.buf.clear();
@@ -2884,7 +2882,7 @@ mod tests {
             // cmpxchg8b qword ptr [eax]
             (
                 &[0x0f, 0xc7, 0x08],
-                "let cmpxchg8b_old = ctx.memory.read::<u64>(ctx.cpu.regs.eax);",
+                "let cmpxchg8b_old = __mem.read::<u64>(ctx.cpu.regs.eax);",
             ),
             (
                 &[0x0f, 0xc7, 0x08],
@@ -3489,7 +3487,7 @@ mod tests {
 
         codegen.gen_instr(&instr).unwrap();
         assert!(codegen.buf.contains(
-            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) - ctx.memory.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
+            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) - __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
         ));
     }
 
@@ -3510,7 +3508,7 @@ mod tests {
 
         codegen.gen_instr(&instr).unwrap();
         assert!(codegen.buf.contains(
-            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) + ctx.memory.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
+            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) + __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
         ));
     }
 
@@ -3525,11 +3523,11 @@ mod tests {
         for (bytes, want) in [
             (
                 &[0xda, 0x30][..],
-                "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) / ctx.memory.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);",
+                "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) / __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);",
             ),
             (
                 &[0xda, 0x38][..],
-                "ctx.cpu.fpu.set(0, ctx.memory.read::<u32>(ctx.cpu.regs.eax) as i32 as f64 / ctx.cpu.fpu.get(0));",
+                "ctx.cpu.fpu.set(0, __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64 / ctx.cpu.fpu.get(0));",
             ),
         ] {
             let mut decoder =
@@ -3555,15 +3553,15 @@ mod tests {
         for (bytes, want_write) in [
             (
                 &[0xdb, 0x08][..],
-                "ctx.memory.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 32) as u32);",
+                "__mem.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 32) as u32);",
             ),
             (
                 &[0xdd, 0x08][..],
-                "ctx.memory.write::<u64>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 64));",
+                "__mem.write::<u64>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 64));",
             ),
             (
                 &[0xdf, 0x08][..],
-                "ctx.memory.write::<u16>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 16) as u16);",
+                "__mem.write::<u16>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 16) as u16);",
             ),
         ] {
             let mut decoder =
@@ -4364,7 +4362,7 @@ mod tests {
         codegen.gen_instr(&instr).unwrap();
         let write = codegen
             .buf
-            .find("ctx.memory.write::<u32>(ctx.cpu.regs.eax, xadd_tmp)")
+            .find("__mem.write::<u32>(ctx.cpu.regs.eax, xadd_tmp)")
             .expect("xadd should write the sum to memory");
         let reg = codegen
             .buf
@@ -4495,7 +4493,7 @@ mod tests {
         for (bytes, want) in [
             (
                 &[0x0f, 0xe7, 0x01][..],
-                "ctx.memory.write::<u64>(ctx.cpu.regs.ecx, ctx.cpu.mmx.mm0);",
+                "__mem.write::<u64>(ctx.cpu.regs.ecx, ctx.cpu.mmx.mm0);",
             ),
             (
                 &[0x0f, 0xf7, 0xc1][..],
@@ -4619,25 +4617,19 @@ mod tests {
                 "arpl(arpl_dst, (ctx.cpu.regs.ecx) as u16, &mut ctx.cpu.flags)",
             ), // arpl ax, cx
             (&[0x63, 0xc8], "ctx.cpu.regs.set_ax(res);"), // arpl ax, cx writes the low word
-            (
-                &[0x63, 0x09],
-                "ctx.memory.write::<u16>(ctx.cpu.regs.ecx, res);",
-            ), // arpl word ptr [ecx], cx
-            (&[0x0f, 0x00, 0xc0], "ctx.cpu.regs.eax = 0;"), // sldt eax
-            (&[0x0f, 0x00, 0xc8], "ctx.cpu.regs.eax = 0;"), // str eax
+            (&[0x63, 0x09], "__mem.write::<u16>(ctx.cpu.regs.ecx, res);"), // arpl word ptr [ecx], cx
+            (&[0x0f, 0x00, 0xc0], "ctx.cpu.regs.eax = 0;"),                // sldt eax
+            (&[0x0f, 0x00, 0xc8], "ctx.cpu.regs.eax = 0;"),                // str eax
             (
                 &[0x0f, 0x00, 0x01],
-                "ctx.memory.write::<u16>(ctx.cpu.regs.ecx, 0);",
+                "__mem.write::<u16>(ctx.cpu.regs.ecx, 0);",
             ), // sldt [ecx]
-            (&[0x0f, 0x01, 0xe0], "ctx.cpu.regs.eax = 0;"), // smsw eax
-            (&[0x0f, 0x01, 0x01], "ctx.sgdt(ctx.cpu.regs.ecx);"), // sgdt [ecx]
-            (&[0x0f, 0x01, 0x09], "ctx.sidt(ctx.cpu.regs.ecx);"), // sidt [ecx]
-            (&[0x62, 0x08], "bound(bound_idx, bound_lo, bound_hi)"), // bound ecx, [eax]
+            (&[0x0f, 0x01, 0xe0], "ctx.cpu.regs.eax = 0;"),                // smsw eax
+            (&[0x0f, 0x01, 0x01], "ctx.sgdt(ctx.cpu.regs.ecx);"),          // sgdt [ecx]
+            (&[0x0f, 0x01, 0x09], "ctx.sidt(ctx.cpu.regs.ecx);"),          // sidt [ecx]
+            (&[0x62, 0x08], "bound(bound_idx, bound_lo, bound_hi)"),       // bound ecx, [eax]
             (&[0x62, 0x08], "unhandled_interrupt(0x5, 0x0);"), // bound ecx, [eax] traps on #BR
-            (
-                &[0x66, 0x62, 0x08],
-                "ctx.memory.read::<u16>(ctx.cpu.regs.eax)",
-            ), // bound cx, [eax]
+            (&[0x66, 0x62, 0x08], "__mem.read::<u16>(ctx.cpu.regs.eax)"), // bound cx, [eax]
         ] {
             codegen.buf.clear();
             let mut decoder =
@@ -4816,11 +4808,11 @@ mod tests {
             (&[0x0f, 0xae, 0x39], "// 00000000 clflush"),   // clflush [ecx]
             (
                 &[0x0f, 0xae, 0x19],
-                "ctx.memory.write::<u32>(ctx.cpu.regs.ecx, ctx.cpu.mxcsr);",
+                "__mem.write::<u32>(ctx.cpu.regs.ecx, ctx.cpu.mxcsr);",
             ), // stmxcsr [ecx]
             (
                 &[0x0f, 0xae, 0x11],
-                "ctx.cpu.mxcsr = ctx.memory.read::<u32>(ctx.cpu.regs.ecx);",
+                "ctx.cpu.mxcsr = __mem.read::<u32>(ctx.cpu.regs.ecx);",
             ), // ldmxcsr [ecx]
         ] {
             codegen.buf.clear();
@@ -4860,7 +4852,7 @@ mod tests {
             ),
             (
                 &[0x0f, 0xc4, 0x01, 0x02][..],
-                "pinsrw(ctx.cpu.mmx.mm0, ctx.memory.read::<u16>(ctx.cpu.regs.ecx) as u16, 0x2u8)",
+                "pinsrw(ctx.cpu.mmx.mm0, __mem.read::<u16>(ctx.cpu.regs.ecx) as u16, 0x2u8)",
             ),
             (
                 &[0x0f, 0x70, 0xc1, 0x1b][..],
@@ -4868,7 +4860,7 @@ mod tests {
             ),
             (
                 &[0x0f, 0x70, 0x01, 0x1b][..],
-                "pshufw(ctx.memory.read::<u64>(ctx.cpu.regs.ecx), 0x1bu8)",
+                "pshufw(__mem.read::<u64>(ctx.cpu.regs.ecx), 0x1bu8)",
             ),
         ] {
             let mut decoder =
@@ -4901,17 +4893,17 @@ mod tests {
             // movsd xmm0, [eax] — a memory source zeroes the upper 64 bits.
             (
                 &[0xf2, 0x0f, 0x10, 0x00],
-                "ctx.cpu.xmm.xmm0 = movq_to_xmm(ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movq_to_xmm(__mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movsd [eax], xmm1
             (
                 &[0xf2, 0x0f, 0x11, 0x08],
-                "ctx.memory.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
+                "__mem.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
             ),
             // movntsd [eax], xmm1 (SSE4a store)
             (
                 &[0xf2, 0x0f, 0x2b, 0x08],
-                "ctx.memory.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
+                "__mem.write::<[u32; 2]>(ctx.cpu.regs.eax, low_qword(ctx.cpu.xmm.xmm1));",
             ),
         ] {
             codegen.buf.clear();
@@ -4949,12 +4941,12 @@ mod tests {
             // movupd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x10, 0x00],
-                "ctx.cpu.xmm.xmm0 = ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax);",
+                "ctx.cpu.xmm.xmm0 = __mem.read::<[u32; 4]>(ctx.cpu.regs.eax);",
             ),
             // movupd [eax], xmm1
             (
                 &[0x66, 0x0f, 0x11, 0x08],
-                "ctx.memory.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
+                "__mem.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
             ),
             // movapd xmm0, xmm1
             (
@@ -4964,7 +4956,7 @@ mod tests {
             // movntpd [eax], xmm1
             (
                 &[0x66, 0x0f, 0x2b, 0x08],
-                "ctx.memory.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
+                "__mem.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
             ),
         ] {
             codegen.buf.clear();
@@ -5002,7 +4994,7 @@ mod tests {
             // movddup xmm0, [eax]
             (
                 &[0xf2, 0x0f, 0x12, 0x00],
-                "ctx.cpu.xmm.xmm0 = movddup(ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movddup(__mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movsldup xmm0, xmm1
             (
@@ -5012,7 +5004,7 @@ mod tests {
             // movshdup xmm0, [eax]
             (
                 &[0xf3, 0x0f, 0x16, 0x00],
-                "ctx.cpu.xmm.xmm0 = movshdup(ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movshdup(__mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // haddps xmm0, xmm1
             (
@@ -5022,7 +5014,7 @@ mod tests {
             // hsubps xmm0, [eax]
             (
                 &[0xf2, 0x0f, 0x7d, 0x00],
-                "ctx.cpu.xmm.xmm0 = hsubps(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = hsubps(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // haddpd xmm0, xmm1
             (
@@ -5080,7 +5072,7 @@ mod tests {
             // mulpd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x59, 0x00],
-                "ctx.cpu.xmm.xmm0 = mulpd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = mulpd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // andnpd xmm0, xmm1
             (
@@ -5123,7 +5115,7 @@ mod tests {
             // mulsd xmm0, [eax]
             (
                 &[0xf2, 0x0f, 0x59, 0x00],
-                "ctx.cpu.xmm.xmm0 = mulsd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = mulsd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -5171,7 +5163,7 @@ mod tests {
             // ucomisd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x2e, 0x00],
-                "ctx.cpu.flags = ucomisd_update_flags(ctx.cpu.flags, low_qword(ctx.cpu.xmm.xmm0), ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.flags = ucomisd_update_flags(ctx.cpu.flags, low_qword(ctx.cpu.xmm.xmm0), __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movmskpd eax, xmm1
             (
@@ -5219,7 +5211,7 @@ mod tests {
             // maxpd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x5f, 0x00],
-                "ctx.cpu.xmm.xmm0 = maxpd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = maxpd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // sqrtsd xmm0, xmm1
             (
@@ -5234,7 +5226,7 @@ mod tests {
             // maxsd xmm0, [eax]
             (
                 &[0xf2, 0x0f, 0x5f, 0x00],
-                "ctx.cpu.xmm.xmm0 = maxsd(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = maxsd(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -5272,7 +5264,7 @@ mod tests {
             // cvtsi2sd xmm0, [eax]
             (
                 &[0xf2, 0x0f, 0x2a, 0x00],
-                "ctx.cpu.xmm.xmm0 = cvtsi2sd(ctx.cpu.xmm.xmm0, ctx.memory.read::<u32>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = cvtsi2sd(ctx.cpu.xmm.xmm0, __mem.read::<u32>(ctx.cpu.regs.eax));",
             ),
             // cvtsd2si eax, xmm1
             (
@@ -5282,7 +5274,7 @@ mod tests {
             // cvtsd2si eax, [eax]
             (
                 &[0xf2, 0x0f, 0x2d, 0x00],
-                "ctx.cpu.regs.eax = cvtsd2si(ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.regs.eax = cvtsd2si(__mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // cvttsd2si eax, xmm1
             (
@@ -5340,7 +5332,7 @@ mod tests {
             // cvtdq2ps xmm0, [eax]
             (
                 &[0x0f, 0x5b, 0x00],
-                "ctx.cpu.xmm.xmm0 = cvtdq2ps(ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = cvtdq2ps(__mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // cvtdq2pd xmm0, xmm1
             (
@@ -5393,7 +5385,7 @@ mod tests {
             // pslld xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xf2, 0x00],
-                "ctx.cpu.xmm.xmm0 = pslld_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = pslld_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // psrad xmm0, xmm1
             (
@@ -5436,7 +5428,7 @@ mod tests {
             // punpcklqdq xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x6c, 0x00],
-                "ctx.cpu.xmm.xmm0 = punpcklqdq_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = punpcklqdq_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // pshufd xmm0, xmm1, 0x1b
             (
@@ -5446,7 +5438,7 @@ mod tests {
             // pshuflw xmm0, [eax], 0
             (
                 &[0xf2, 0x0f, 0x70, 0x00, 0x00],
-                "ctx.cpu.xmm.xmm0 = pshuflw_xmm(ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax), 0x0);",
+                "ctx.cpu.xmm.xmm0 = pshuflw_xmm(__mem.read::<[u32; 4]>(ctx.cpu.regs.eax), 0x0);",
             ),
             // pshufhw xmm0, xmm1, 0xff
             (
@@ -5489,7 +5481,7 @@ mod tests {
             // pshufb mm0, [eax] (0F 38 00 00)
             (
                 &[0x0f, 0x38, 0x00, 0x00],
-                "pshufb(ctx.cpu.mmx.mm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax))",
+                "pshufb(ctx.cpu.mmx.mm0, __mem.read::<u64>(ctx.cpu.regs.eax))",
             ),
             // pshufb xmm0, xmm1 (66 0F 38 00 C1)
             (
@@ -5499,7 +5491,7 @@ mod tests {
             // pshufb xmm0, [eax] (66 0F 38 00 00)
             (
                 &[0x66, 0x0f, 0x38, 0x00, 0x00],
-                "pshufb_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax))",
+                "pshufb_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax))",
             ),
         ] {
             codegen.buf.clear();
@@ -5537,7 +5529,7 @@ mod tests {
             // pabsw mm0, [eax] (0F 38 1D 00)
             (
                 &[0x0f, 0x38, 0x1d, 0x00],
-                "pabsw(ctx.memory.read::<u64>(ctx.cpu.regs.eax))",
+                "pabsw(__mem.read::<u64>(ctx.cpu.regs.eax))",
             ),
             // pabsd xmm0, xmm1 (66 0F 38 1E C1)
             (
@@ -5580,7 +5572,7 @@ mod tests {
             // phaddd mm0, [eax] (0F 38 02 00)
             (
                 &[0x0f, 0x38, 0x02, 0x00],
-                "phaddd(ctx.cpu.mmx.mm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax))",
+                "phaddd(ctx.cpu.mmx.mm0, __mem.read::<u64>(ctx.cpu.regs.eax))",
             ),
             // phaddw xmm0, xmm1 (66 0F 38 01 C1)
             (
@@ -5590,7 +5582,7 @@ mod tests {
             // phaddd xmm0, [eax] (66 0F 38 02 00)
             (
                 &[0x66, 0x0f, 0x38, 0x02, 0x00],
-                "phaddd_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax))",
+                "phaddd_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax))",
             ),
         ] {
             codegen.buf.clear();
@@ -5628,7 +5620,7 @@ mod tests {
             // phsubd mm0, [eax] (0F 38 06 00)
             (
                 &[0x0f, 0x38, 0x06, 0x00],
-                "phsubd(ctx.cpu.mmx.mm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax))",
+                "phsubd(ctx.cpu.mmx.mm0, __mem.read::<u64>(ctx.cpu.regs.eax))",
             ),
             // phsubw xmm0, xmm1 (66 0F 38 05 C1)
             (
@@ -5638,7 +5630,7 @@ mod tests {
             // phsubd xmm0, [eax] (66 0F 38 06 00)
             (
                 &[0x66, 0x0f, 0x38, 0x06, 0x00],
-                "phsubd_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax))",
+                "phsubd_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax))",
             ),
         ] {
             codegen.buf.clear();
@@ -5676,7 +5668,7 @@ mod tests {
             // phsubsw xmm0, [eax] (66 0F 38 07 00)
             (
                 &[0x66, 0x0f, 0x38, 0x07, 0x00],
-                "phsubsw_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax))",
+                "phsubsw_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax))",
             ),
         ] {
             codegen.buf.clear();
@@ -5790,7 +5782,7 @@ mod tests {
             // palignr mm0, [eax], 4 (0F 3A 0F 00 04)
             (
                 &[0x0f, 0x3a, 0x0f, 0x00, 0x04],
-                "palignr(ctx.cpu.mmx.mm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax), 0x4)",
+                "palignr(ctx.cpu.mmx.mm0, __mem.read::<u64>(ctx.cpu.regs.eax), 0x4)",
             ),
             // palignr xmm0, xmm1, 16 (66 0F 3A 0F C1 10)
             (
@@ -5833,7 +5825,7 @@ mod tests {
             // phaddsw xmm0, [eax] (66 0F 38 03 00)
             (
                 &[0x66, 0x0f, 0x38, 0x03, 0x00],
-                "phaddsw_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax))",
+                "phaddsw_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax))",
             ),
         ] {
             codegen.buf.clear();
@@ -5871,7 +5863,7 @@ mod tests {
             // psignw mm0, [eax] (0F 38 09 00)
             (
                 &[0x0f, 0x38, 0x09, 0x00],
-                "psignw(ctx.cpu.mmx.mm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax))",
+                "psignw(ctx.cpu.mmx.mm0, __mem.read::<u64>(ctx.cpu.regs.eax))",
             ),
             // psignd xmm0, xmm1 (66 0F 38 0A C1)
             (
@@ -5909,7 +5901,7 @@ mod tests {
             // paddb xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xfc, 0x00][..],
-                "ctx.cpu.xmm.xmm0 = paddb_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = paddb_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // psubd xmm0, xmm1
             (
@@ -5919,7 +5911,7 @@ mod tests {
             // pxor xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xef, 0x00],
-                "ctx.cpu.xmm.xmm0 = pxor_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = pxor_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // pandn xmm0, xmm1
             (
@@ -5962,7 +5954,7 @@ mod tests {
             // pcmpgtb xmm0, [eax]
             (
                 &[0x66, 0x0f, 0x64, 0x00],
-                "ctx.cpu.xmm.xmm0 = pcmpgtb_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = pcmpgtb_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // pavgb xmm0, xmm1
             (
@@ -6010,7 +6002,7 @@ mod tests {
             // psubsw xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xe9, 0x00],
-                "ctx.cpu.xmm.xmm0 = psubsw_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = psubsw_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // packuswb xmm0, xmm1
             (
@@ -6095,7 +6087,7 @@ mod tests {
             // pmulhw xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xe5, 0x00],
-                "ctx.cpu.xmm.xmm0 = pmulhw_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = pmulhw_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
             // pmulhuw xmm0, xmm1
             (
@@ -6105,7 +6097,7 @@ mod tests {
             // pmuludq xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xf4, 0x00],
-                "ctx.cpu.xmm.xmm0 = pmuludq_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = pmuludq_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -6143,7 +6135,7 @@ mod tests {
             // pmaddwd xmm0, [eax]
             (
                 &[0x66, 0x0f, 0xf5, 0x00],
-                "ctx.cpu.xmm.xmm0 = pmaddwd_xmm(ctx.cpu.xmm.xmm0, ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = pmaddwd_xmm(ctx.cpu.xmm.xmm0, __mem.read::<[u32; 4]>(ctx.cpu.regs.eax));",
             ),
         ] {
             codegen.buf.clear();
@@ -6176,12 +6168,12 @@ mod tests {
             // movdqu xmm0, [eax]
             (
                 &[0xf3, 0x0f, 0x6f, 0x00][..],
-                "ctx.cpu.xmm.xmm0 = ctx.memory.read::<[u32; 4]>(ctx.cpu.regs.eax);",
+                "ctx.cpu.xmm.xmm0 = __mem.read::<[u32; 4]>(ctx.cpu.regs.eax);",
             ),
             // movdqa [eax], xmm1
             (
                 &[0x66, 0x0f, 0x7f, 0x08],
-                "ctx.memory.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
+                "__mem.write::<[u32; 4]>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm1);",
             ),
             // movdqa xmm1, xmm0
             (
@@ -6229,17 +6221,17 @@ mod tests {
             // movd [eax], xmm0
             (
                 &[0x66, 0x0f, 0x7e, 0x00],
-                "ctx.memory.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm0[0]);",
+                "__mem.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.xmm.xmm0[0]);",
             ),
             // movq xmm0, [eax]
             (
                 &[0xf3, 0x0f, 0x7e, 0x00],
-                "ctx.cpu.xmm.xmm0 = movq_to_xmm(ctx.memory.read::<[u32; 2]>(ctx.cpu.regs.eax));",
+                "ctx.cpu.xmm.xmm0 = movq_to_xmm(__mem.read::<[u32; 2]>(ctx.cpu.regs.eax));",
             ),
             // movq [eax], xmm0
             (
                 &[0x66, 0x0f, 0xd6, 0x00],
-                "ctx.memory.write::<u64>(ctx.cpu.regs.eax, movq_from_xmm(ctx.cpu.xmm.xmm0));",
+                "__mem.write::<u64>(ctx.cpu.regs.eax, movq_from_xmm(ctx.cpu.xmm.xmm0));",
             ),
             // movq xmm1, xmm0
             (
@@ -6558,7 +6550,7 @@ mod tests {
         };
 
         let want =
-            "ctx.cpu.mmx.mm0 = pdistib(ctx.cpu.mmx.mm0, ctx.memory.read::<u64>(ctx.cpu.regs.eax));";
+            "ctx.cpu.mmx.mm0 = pdistib(ctx.cpu.mmx.mm0, __mem.read::<u64>(ctx.cpu.regs.eax));";
         codegen.buf.clear();
         codegen.gen_instr(&instr).unwrap();
         assert!(

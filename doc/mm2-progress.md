@@ -157,6 +157,30 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 `GuestMem` block-local memory view kills the reloads:
+  What: every generated block now opens with `let __mem =
+  GuestMem::of(&ctx.memory)` and all ~75k `ctx.memory.read/write`
+  sites route through it. `GuestMem` is a Copy snapshot of
+  base/len/null_page/watch/watch_val as plain SSA values, so guest
+  stores — which LLVM must assume can alias `ctx`'s fields — no
+  longer force `bytes`/`len`/`null_page` reloads at every access.
+  Disasm: the two `ldr` field reloads per access are gone; base/len
+  sit in callee-saved regs (x22/x23) for the whole block. Repro:
+  idle-menu flip rate on identical content (`RUST_LOG=warn
+  THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1`, no injects) — new
+  4440-4880/s vs old 4000-4400/s across the t=3-42s window
+  (**~+8-10% guest throughput**). RPL-total A/B is unusable here:
+  faster menus shift which screen fixed-wall-time injects land on,
+  so totals mix phases. Gotcha: an intermediate build left
+  `GuestMem` out of `runtime::*`'s re-exports and rustc's
+  unresolved-name suggestion search turned name resolution into a
+  >50min stall — exporting it restored ~4min builds. Change:
+  `runtime/src/{memory,lib}.rs`,
+  `tc/src/codegen/{mod,control_flow,misc,fpu}.rs`. Check:
+  `check.sh: OK (fmt 6 files, clippy+test runtime tc, translate,
+  build mm2, whitespace)`. Next: reg-field reloads after guest
+  stores (same aliasing problem, would need hoisted regs),
+  `indirect` slot hashing, cpu_loop on ret edges.
 - 2026-09-18 memory: cold self-less diagnostics unblock field caching:
   What: `null_ptr`/`read_oob`/`write_oob` took `&self`/`&mut self`, so
   the opaque calls could (in LLVM's view) write the `bytes`/`len`

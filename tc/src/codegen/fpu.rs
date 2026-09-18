@@ -26,7 +26,7 @@ impl<'a> CodeGen<'a> {
     fn fpu_get_mem(&self, instr: &iced_x86::Instruction) -> String {
         let addr = self.gen_addr(instr);
         if instr.memory_size() == iced_x86::MemorySize::Float80 {
-            format!("ctx.memory.read::<F80>({addr}).to_f64()")
+            format!("__mem.read::<F80>({addr}).to_f64()")
         } else {
             let size = mem_size(instr);
             if size != 64 {
@@ -41,10 +41,10 @@ impl<'a> CodeGen<'a> {
         // TODO: is this only needed by fst?
         let addr = self.gen_addr(instr);
         if instr.memory_size() == iced_x86::MemorySize::Float80 {
-            format!("ctx.memory.write::<F80>({addr}, F80::from_f64({expr}));")
+            format!("__mem.write::<F80>({addr}, F80::from_f64({expr}));")
         } else {
             let size = mem_size(instr);
-            format!("ctx.memory.write::<f{size}>({addr}, {expr});")
+            format!("__mem.write::<f{size}>({addr}, {expr});")
         }
     }
 

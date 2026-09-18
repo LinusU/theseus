@@ -331,6 +331,106 @@ impl<'a> Memory<'a> {
     }
 }
 
+/// A snapshot of `Memory`'s access-relevant fields as plain values.
+/// Generated blocks hoist one per function (`let __mem =
+/// GuestMem::of(&ctx.memory)`): SSA locals can't be aliased by guest
+/// stores, so LLVM keeps `base`/`len` in registers for the whole block
+/// instead of reloading `ctx.memory`'s fields after every write it
+/// can't prove disjoint.
+#[derive(Clone, Copy)]
+pub struct GuestMem {
+    base: *mut u8,
+    len: usize,
+    null_page: bool,
+    watch: u32,
+    watch_val: u32,
+}
+
+impl GuestMem {
+    #[inline]
+    pub fn of(mem: &Memory) -> Self {
+        GuestMem {
+            base: mem.bytes.as_ptr() as *mut u8,
+            len: mem.bytes.len(),
+            null_page: mem.null_page,
+            watch: mem.watch,
+            watch_val: mem.watch_val,
+        }
+    }
+
+    /// Cold THESEUS_WATCH_MEM hit path — rebuilt as a slice only when a
+    /// watchpoint actually fires.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn watch_log(&self, start: usize, end: usize) {
+        let bytes = unsafe { std::slice::from_raw_parts(self.base, self.len) };
+        log::warn!(
+            "watch {:#x}: {}-byte write of {:02x?} (caller {})",
+            self.watch,
+            end - start,
+            &bytes[start..end],
+            std::panic::Location::caller()
+        );
+    }
+
+    /// Cold THESEUS_WATCH_MEMVAL hit path.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn watch_val_log(&self, start: usize, end: usize) {
+        let bytes = unsafe { std::slice::from_raw_parts(self.base, self.len) };
+        if u32::from_le_bytes(bytes[start..end].try_into().unwrap()) == self.watch_val {
+            log::warn!(
+                "watchval {:#x} written to {:#x} (caller {})",
+                self.watch_val,
+                start,
+                std::panic::Location::caller()
+            );
+        }
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn read<T: MemRead>(&self, addr: u32) -> T {
+        if addr < 0x1000 && self.null_page {
+            Memory::null_ptr(addr);
+        }
+        let start = addr as usize;
+        // `addr` is a widened u32 so start+size can't overflow a usize.
+        let end = start + std::mem::size_of::<T>();
+        if end <= self.len {
+            // Every type in MemRead accepts all bit patterns, so an
+            // unaligned read is a valid T on the little-endian host.
+            unsafe { std::ptr::read_unaligned(self.base.add(start) as *const T) }
+        } else {
+            Memory::read_oob(addr)
+        }
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn write<T: MemWrite>(&self, addr: u32, val: T) {
+        if addr < 0x1000 && self.null_page {
+            Memory::null_ptr(addr);
+        }
+        let start = addr as usize;
+        let size = std::mem::size_of::<T>();
+        let end = start + size;
+        if end > self.len {
+            Memory::write_oob::<T>(addr);
+            return;
+        }
+        unsafe { std::ptr::write_unaligned(self.base.add(start) as *mut T, val) };
+        if self.watch != 0 && start <= self.watch as usize && (self.watch as usize) < end {
+            self.watch_log(start, end);
+        }
+        if self.watch_val != 0 && size == 4 {
+            self.watch_val_log(start, end);
+        }
+    }
+}
+
 impl Memory<'static> {
     pub fn leak_new(size: usize) -> Self {
         // safety: safe to assume_init on zeroed u8

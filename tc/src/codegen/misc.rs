@@ -176,12 +176,12 @@ impl<'a> CodeGen<'a> {
                         addr
                     };
                     self.line(format!("let addr = {addr};"));
-                    self.line(format!("let value = ctx.memory.read::<u{size}>(addr);"));
+                    self.line(format!("let value = __mem.read::<u{size}>(addr);"));
                     if operation == "bt" {
                         self.line("bt(value, bit, &mut ctx.cpu.flags);");
                     } else {
                         self.line(format!(
-                            "ctx.memory.write::<u{size}>(addr, {operation}(value, bit, &mut ctx.cpu.flags));"
+                            "__mem.write::<u{size}>(addr, {operation}(value, bit, &mut ctx.cpu.flags));"
                         ));
                     }
                 } else if operation == "bt" {
@@ -305,14 +305,12 @@ impl<'a> CodeGen<'a> {
                 // Compare EDX:EAX with m64; on equal write ECX:EBX, else load
                 // EDX:EAX from memory. Only ZF is affected.
                 let addr = self.gen_addr(instr);
-                self.line(format!(
-                    "let cmpxchg8b_old = ctx.memory.read::<u64>({addr});"
-                ));
+                self.line(format!("let cmpxchg8b_old = __mem.read::<u64>({addr});"));
                 self.line("let cmpxchg8b_eq = ctx.cpu.regs.get_edx_eax() == cmpxchg8b_old;");
                 self.line("ctx.cpu.flags.set(Flags::ZF, cmpxchg8b_eq);");
                 self.line("if cmpxchg8b_eq {");
                 self.line(format!(
-                    "ctx.memory.write::<u64>({addr}, ((ctx.cpu.regs.ecx as u64) << 32) | (ctx.cpu.regs.ebx as u64));"
+                    "__mem.write::<u64>({addr}, ((ctx.cpu.regs.ecx as u64) << 32) | (ctx.cpu.regs.ebx as u64));"
                 ));
                 self.line("} else {");
                 self.line("ctx.cpu.regs.set_edx_eax(cmpxchg8b_old);");
@@ -516,7 +514,7 @@ impl<'a> CodeGen<'a> {
                         format!("ctx.cpu.regs.{set}(res);")
                     }
                     k if is_memory_op(k) => {
-                        format!("ctx.memory.write::<u16>({}, res);", self.gen_addr(instr))
+                        format!("__mem.write::<u16>({}, res);", self.gen_addr(instr))
                     }
                     k => panic!("unhandled ARPL destination operand kind: {k:?}"),
                 };
@@ -548,9 +546,9 @@ impl<'a> CodeGen<'a> {
                     ("u32", "i32", 4)
                 };
                 self.line(format!(
-                    "let bound_lo = ctx.memory.read::<{mem_t}>({addr}) as {cast} as i32;"
+                    "let bound_lo = __mem.read::<{mem_t}>({addr}) as {cast} as i32;"
                 ));
-                self.line(format!("let bound_hi = ctx.memory.read::<{mem_t}>({addr}.wrapping_add({step}u32)) as {cast} as i32;"));
+                self.line(format!("let bound_hi = __mem.read::<{mem_t}>({addr}.wrapping_add({step}u32)) as {cast} as i32;"));
                 self.line(format!(
                     "let bound_idx = ({}) as {cast} as i32;",
                     self.get_op(instr, 0)

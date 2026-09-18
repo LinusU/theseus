@@ -60,12 +60,12 @@ impl<'a> CodeGen<'a> {
                 let addr = self.gen_addr(&instr.iced);
                 match instr.iced.memory_size() {
                     iced_x86::MemorySize::SegPtr16 => {
-                        extra = Some(format!("let addr = ctx.memory.read::<SegOfs>({addr});"));
+                        extra = Some(format!("let addr = __mem.read::<SegOfs>({addr});"));
                         seg = Some("addr.seg".into());
                         cont = Tail::Dyn("ctx.indirect16(addr)".into());
                     }
                     iced_x86::MemorySize::WordOffset => {
-                        extra = Some(format!("let addr = ctx.memory.read::<u16>({addr});"));
+                        extra = Some(format!("let addr = __mem.read::<u16>({addr});"));
                         cont = if self.module.bitness() == 16 {
                             Tail::Dyn("ctx.indirect16((ctx.cpu.regs.cs, addr).into())".into())
                         } else {
@@ -75,12 +75,12 @@ impl<'a> CodeGen<'a> {
                         };
                     }
                     iced_x86::MemorySize::DwordOffset => {
-                        extra = Some(format!("let addr = ctx.memory.read::<u32>({addr});"));
+                        extra = Some(format!("let addr = __mem.read::<u32>({addr});"));
                         cont = Tail::Dyn("ctx.indirect32(addr)".into());
                     }
                     iced_x86::MemorySize::SegPtr32 => {
                         extra = Some(format!(
-                            "let addr = ctx.memory.read::<u32>({addr}); let seg = ctx.memory.read::<u16>(({addr}).wrapping_add(4u32));"
+                            "let addr = __mem.read::<u32>({addr}); let seg = __mem.read::<u16>(({addr}).wrapping_add(4u32));"
                         ));
                         seg = Some("seg".into());
                         cont = Tail::Dyn("ctx.indirect32(addr)".into());
