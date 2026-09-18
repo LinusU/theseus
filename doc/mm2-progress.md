@@ -152,6 +152,17 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 NEON-vs-scalar pixel counters under FLUSH_PROF: What:
+  `neon_px`/`scalar_px` atomics (gated on `THESEUS_FLUSH_PROF`, reported
+  in the flushprof line) measure which path emits pixels. Repro:
+  `THESEUS_FLUSH_PROF=1` London roam 90 s -> `scalar_px=0`, so every
+  textured draw already passes the NEON gate — widening the gate is a
+  dead end; remaining drain cost is the kernel's per-chunk math and the
+  per-class traversal. Band balance looks fine (worker last-claim
+  ~700us vs flush ~3.5ms over ~32 classes). Check: `check.sh: OK (fmt
+  1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  DrawCmd/RastTargets box pooling (~600 allocs/frame), then the kernel
+  is down to bit-exactness-bound math.
 - 2026-09-18 Bayer threshold LUT: What: the dither chunk built its
   rotated 4-entry threshold from scalar lookups; a const-folded
   16-entry (row, rotation) table collapses it to one `vld1`. Repro:

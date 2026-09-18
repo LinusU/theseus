@@ -6877,8 +6877,10 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
                 .iter()
                 .map(|a| a.load(Ordering::Relaxed) / 1000)
                 .collect();
+            let neon_px = NEON_PX.swap(0, Ordering::Relaxed);
+            let scalar_px = SCALAR_PX.swap(0, Ordering::Relaxed);
             log::warn!(
-                "flushprof n={n} flush={:.0}us qlen={:.1} workers={times:?}us",
+                "flushprof n={n} flush={:.0}us qlen={:.1} workers={times:?}us neon_px={neon_px} scalar_px={scalar_px}",
                 fl as f32 / 300.0 / 1000.0,
                 ql as f32 / 300.0,
             );
@@ -7084,6 +7086,11 @@ fn row_setup(tri: &TriSetup, py: i32, t: &RastTargets) -> Option<RowCtx> {
     })
 }
 
+/// THESEUS_FLUSH_PROF diagnostics: pixels emitted by the NEON kernel vs
+/// the scalar path (draws that fail the NEON gate).
+static NEON_PX: AtomicU64 = AtomicU64::new(0);
+static SCALAR_PX: AtomicU64 = AtomicU64::new(0);
+
 fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = simd;
@@ -7102,6 +7109,7 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     let (zbuf_addr, zbuf_mask, zstride, stride) =
         (cmd.zbuf_addr, cmd.zbuf_mask, cmd.zstride, cmd.stride);
     let probe = ENV_KNOBS.probe;
+    let prof = ENV_KNOBS.flush_prof;
     // Per-pixel debug accounting accumulates locally and publishes once per
     // claim so the hot loop does no atomic traffic.
     let mut written = 0u32;
@@ -7186,6 +7194,7 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         let (g_wsum, g_uw, g_vw, g_u, g_v) = (tri.g_wsum, tri.g_uw, tri.g_vw, tri.g_u, tri.g_v);
         let g_diff = tri.g_diff;
 
+        let w_base = written;
         #[cfg(target_arch = "aarch64")]
         if let Some(fs) = &fast {
             // SAFETY: the kernel writes only this tri's covered rows
@@ -7203,6 +7212,9 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
                     &mut last,
                 )
             };
+            if prof {
+                NEON_PX.fetch_add((written - w_base) as u64, Ordering::Relaxed);
+            }
             continue;
         }
 
@@ -7528,6 +7540,9 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
                     }
                 }
             }
+        }
+        if prof {
+            SCALAR_PX.fetch_add((written - w_base) as u64, Ordering::Relaxed);
         }
     }
     // Lines draw as one-pixel spans: walk each segment at pixel granularity
