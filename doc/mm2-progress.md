@@ -152,6 +152,29 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 cached ptr/len locals for generated memory ops — REVERTED:
+  What: `Memory::read`/`write` reload `bytes.ptr`/`bytes.len` from `ctx`
+  at every access (~2 ldr each over ~75k emitted sites) because stores
+  through the buffer may alias the fields. `read_at`/`write_at` variants
+  took caller-cached `__mp`/`__ml` bound once per generated fn; the
+  disasm confirmed a tight ~7-instr read path (`ldp` hoisted to the
+  prologue, no per-access reloads). But London roam 90 s fell to
+  40320/20040 flips vs ~44-48k — the two pinned callee-saved regs
+  (x22/x23) starve the allocator across the giant generated bodies.
+  Reverted (`git checkout runtime/src/memory.rs tc/src/codegen/` +
+  retranslate); revert-verified at RPL[43920]. Guest-side lever is now
+  clearly register pressure: any per-block caching scheme that holds
+  locals across a whole fn needs to pay for itself against spills.
+- 2026-09-18 `#[inline(always)]` on push/pop32 is a regression — REVERTED:
+  What: `Context::push32`/`pop32` appeared as ~150 outlined copies in the
+  binary (~135k call sites; the inliner declines `#[inline]` inside the
+  largest generated fns) at ~3% of the main thread. Forcing
+  `#[inline(always)]` inlined everywhere but bloated every site with the
+  ~30-instr write body — London roam 90 s dropped to ~37800 flips from
+  ~46500, and mm2 build time went 46 s -> 4m50 s. Reverted
+  (`git checkout runtime/src/ops/misc.rs`); the outlined call is cheaper
+  than the i-cache cost. The useful direction is a *smaller* push/pop
+  fast path, not more inlining.
 - 2026-09-18 FastSpan is draw-level now: What: the NEON span context was
   built per (tri, class) visit — ~28 fields copied including ~18 that are
   per-draw constants — while `run` is called per covered row. The struct
