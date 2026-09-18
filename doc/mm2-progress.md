@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 THESEUS_FLUSH_STATS per-callsite flush counters: What:
+  `flush_raster_at(mem, "site")` wraps the drain at every
+  surface-observation callsite (clear/load/blt/bltfast/flip/getdc/lock/
+  releasedc/unlock) and, under THESEUS_FLUSH_STATS=1, accumulates
+  calls/backlog/drain-ns per site, printed every ~5 s. Repro: London
+  roam 100 s in-race -> only `clear` (2/frame, ~540 cmds drained each,
+  ~3.6 ms — ~45% of wall) and `flip` (~5 cmds) ever flush; lock/blt/
+  load/getdc/unlock calls = 0 in-race. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `win32/winapi/src/ddraw/ddraw7.rs`.
+  Check: `check.sh: OK (fmt 2 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: defer Clear's fills into the raster queue so the
+  guest no longer stalls on the mid-scene world-pass drain.
 - 2026-09-17 rebase-by-gradient attribute eval + libm-free mip level:
   What: (a) the per-pixel attribute stepping is replaced by `base + dx *
   grad` evaluated at each pixel center — same one-fma cost, no

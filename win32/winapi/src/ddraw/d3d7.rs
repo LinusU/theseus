@@ -1197,7 +1197,7 @@ pub mod IDirect3DDevice7 {
         // A clear rewrites the target — queued draws must land first (this
         // also publishes their drew_since_clear flags before the check
         // below reads them).
-        flush_raster(&mut ctx.memory);
+        flush_raster_at(&mut ctx.memory, "clear");
         let (surface_addr, skip_target) = {
             let devices = d3d_state().devices.borrow();
             let Some(device) = devices.get(&this) else {
@@ -2123,7 +2123,7 @@ pub mod IDirect3DDevice7 {
             return DD::OK;
         }
         // The destination texture's pixels are rewritten below.
-        flush_raster(&mut ctx.memory);
+        flush_raster_at(&mut ctx.memory, "load");
         let (dst_rc, src_rc) = {
             let surfaces = state().surf.borrow();
             (
@@ -6289,6 +6289,68 @@ pub(crate) fn run_bands(job: BandJob, ctx: usize) {
 /// result is identical to the serial draw order. Runs before any
 /// host-side surface read or write and at every flip, the points where
 /// the guest could observe or mutate the render targets.
+/// THESEUS_FLUSH_STATS=1 accumulates (calls, backlog sum, drain ns) per
+/// flush callsite and prints the table every ~5 s — diagnostic for which
+/// surface-observation points still find queued work.
+pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
+    if std::env::var("THESEUS_FLUSH_STATS").is_err() {
+        flush_raster(mem);
+        return;
+    }
+    struct Stat {
+        calls: AtomicU64,
+        backlog: AtomicU64,
+        ns: AtomicU64,
+    }
+    static STATS: LazyLock<Mutex<HashMap<&'static str, Stat>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let pool = raster_pool();
+    let q0 = pool.qlen.load(Ordering::Acquire) as u64;
+    let done0 = pool.items_done.load(Ordering::Acquire) as u64;
+    let t0 = std::time::Instant::now();
+    flush_raster(mem);
+    let ns = t0.elapsed().as_nanos() as u64;
+    let drained = q0.saturating_sub(done0 / PLAN_MOD as u64);
+    {
+        let mut g = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.entry(site).or_insert_with(|| Stat {
+            calls: AtomicU64::new(0),
+            backlog: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+        });
+        s.calls.fetch_add(1, Ordering::Relaxed);
+        s.backlog.fetch_add(drained, Ordering::Relaxed);
+        s.ns.fetch_add(ns, Ordering::Relaxed);
+    }
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST.load(Ordering::Relaxed);
+    if epoch < prev + 5
+        || LAST
+            .compare_exchange(prev, epoch, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let g = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows: Vec<String> = g
+        .iter()
+        .map(|(k, s)| {
+            format!(
+                "{k}: calls={} backlog={} ns={}",
+                s.calls.swap(0, Ordering::Relaxed),
+                s.backlog.swap(0, Ordering::Relaxed),
+                s.ns.swap(0, Ordering::Relaxed)
+            )
+        })
+        .collect();
+    rows.sort();
+    log::warn!("flushstats {}", rows.join(" | "));
+}
+
 pub(crate) fn flush_raster(mem: &mut Memory) {
     let m = PixMem::new(mem.bytes);
     let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS) as i32;
