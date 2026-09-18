@@ -374,29 +374,28 @@ const TRACKED_FLAGS: u32 = iced_x86::RflagsBits::CF
 /// add's AF write that lahf still reads. Two more cases where the
 /// emitted code may write nothing: shift/rotate counts of zero (the
 /// helpers early-return) and rep-prefixed cmps/scas with ecx==0.
-fn flag_writes(instr: &Instr) -> u32 {
+fn flag_writes(instr: &iced_x86::Instruction) -> u32 {
     use iced_x86::Mnemonic::*;
-    let w = instr.iced.rflags_modified() & !instr.iced.rflags_undefined() & TRACKED_FLAGS;
+    let w = instr.rflags_modified() & !instr.rflags_undefined() & TRACKED_FLAGS;
     if w == 0 {
         return 0;
     }
     // Count operand index: shld/shrd carry it in op2, the rest in op1.
-    let count_at = match instr.iced.mnemonic() {
+    let count_at = match instr.mnemonic() {
         Shld | Shrd => 2,
         Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => 1,
         _ => u32::MAX,
     };
     if count_at != u32::MAX {
         let const_nonzero = matches!(
-            instr.iced.op_kind(count_at),
-            iced_x86::OpKind::Immediate8 if instr.iced.immediate8() != 0
+            instr.op_kind(count_at),
+            iced_x86::OpKind::Immediate8 if instr.immediate8() != 0
         );
         if !const_nonzero {
             return 0;
         }
     }
-    if instr.iced.has_rep_prefix() || instr.iced.has_repe_prefix() || instr.iced.has_repne_prefix()
-    {
+    if instr.has_rep_prefix() || instr.has_repe_prefix() || instr.has_repne_prefix() {
         return 0;
     }
     w
@@ -431,7 +430,7 @@ fn flag_live_exit(blocks: &HashMap<u32, Block>, seg: bool) -> HashMap<u32, u32> 
         let (mut uses, mut defs) = (0, 0);
         for i in instrs {
             uses |= i.iced.rflags_read() & TRACKED_FLAGS & !defs;
-            defs |= flag_writes(i);
+            defs |= flag_writes(&i.iced);
         }
         let Some(last) = instrs.last() else { continue };
         let (mut all_exit, mut succs) = (false, Vec::new());
@@ -521,12 +520,11 @@ pub struct CodeGen<'a> {
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
-    /// True while emitting an instruction whose arithmetic flag writes are
-    /// provably dead — overwritten before any read within the block or its
-    /// statically-known successors. Emission sites with a flag-free form
-    /// check this to skip the flag computation; everything else emits the
-    /// eager form unchanged.
-    flags_dead: bool,
+    /// Mask of TRACKED flag bits the current instruction's emitted code
+    /// must still write (from `flag_live_marks`): 0 = provably dead (emit
+    /// the flag-free form), a strict subset = emit only those sets inline.
+    /// Everything else emits the eager form unchanged.
+    flags_live: u32,
     /// Flags live at each block's exit, from `flag_live_exit`.
     live_exit: HashMap<u32, u32>,
     /// Output buffer.
@@ -541,7 +539,7 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             trace,
             unknown: Default::default(),
-            flags_dead: false,
+            flags_live: 0,
             live_exit: flag_live_exit(&state.blocks, state.module.segment_addressed()),
             buf: Default::default(),
         }
@@ -613,23 +611,24 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    /// Per-instruction dead-flags marks for a block: instruction i's
-    /// arithmetic-flag writes are provably unread when every flag bit it
-    /// modifies is overwritten before any flag read, within the block or
-    /// its statically-known successors (`exit_live`, from the inter-block
-    /// fixpoint; TRACKED_FLAGS when unknown). Ops that read flags
-    /// (adc/sbb/cmpxchg/...) are never marked: their emitted code reads
-    /// `ctx.cpu.flags` even when its writes are dead.
-    fn flag_dead_marks(instrs: &[Instr], exit_live: u32) -> Vec<bool> {
+    /// Per-instruction live-flag-write masks for a block: `masks[i]` is the
+    /// subset of instruction i's flag writes that a later read may still
+    /// observe (within the block or its statically-known successors —
+    /// `exit_live` comes from the inter-block fixpoint; TRACKED_FLAGS when
+    /// unknown). Zero means the writes are provably dead and the op can be
+    /// emitted without flag math. Ops that read flags
+    /// (adc/sbb/cmpxchg/...) keep their full write set: their emitted
+    /// helpers write every flag regardless.
+    fn flag_live_marks(instrs: &[Instr], exit_live: u32) -> Vec<u32> {
         let mut live = exit_live & TRACKED_FLAGS;
-        let mut dead = vec![false; instrs.len()];
+        let mut masks = vec![0; instrs.len()];
         for (i, instr) in instrs.iter().enumerate().rev() {
-            let w = flag_writes(instr);
+            let w = flag_writes(&instr.iced);
             let r = instr.iced.rflags_read() & TRACKED_FLAGS;
-            dead[i] = r == 0 && w != 0 && (w & live) == 0;
+            masks[i] = if r == 0 { w & live } else { w };
             live = (live & !w) | r;
         }
-        dead
+        masks
     }
 
     fn gen_block(&mut self, block: &Block) {
@@ -640,15 +639,15 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                let flag_dead = Self::flag_dead_marks(
+                let flag_live = Self::flag_live_marks(
                     instrs,
                     self.live_exit
                         .get(&instrs[0].ip.to_addr())
                         .copied()
                         .unwrap_or(TRACKED_FLAGS),
                 );
-                for (instr, &dead) in instrs.iter().zip(&flag_dead) {
-                    self.flags_dead = dead;
+                for (instr, &live) in instrs.iter().zip(&flag_live) {
+                    self.flags_live = live;
                     if self.trace {
                         match self.module {
                             Module::DOS(_) => {
@@ -3707,15 +3706,17 @@ mod tests {
                 hint: None,
             })
             .collect();
-        let dead = super::CodeGen::flag_dead_marks(&instrs, super::TRACKED_FLAGS);
-        assert_eq!(dead, [true, false, false]);
+        let live = super::CodeGen::flag_live_marks(&instrs, super::TRACKED_FLAGS);
+        // jz is the block end and the exit is conservatively all-live, so
+        // the second add's full write set stays live; the first add is dead.
+        assert_eq!(live, [0, super::TRACKED_FLAGS, 0]);
 
         let state = crate::State {
             module: crate::Module::Windows(crate::WindowsModule::default()),
             ..Default::default()
         };
         let mut codegen = super::CodeGen::new(&state, false);
-        codegen.flags_dead = true;
+        codegen.flags_live = 0;
         codegen.gen_instr(&instrs[0]).unwrap();
         assert!(
             codegen.buf.contains("wrapping_add(0x1u32)"),
@@ -3723,7 +3724,7 @@ mod tests {
             codegen.buf
         );
         codegen.buf.clear();
-        codegen.flags_dead = false;
+        codegen.flags_live = super::TRACKED_FLAGS;
         codegen.gen_instr(&instrs[1]).unwrap();
         assert!(
             codegen
@@ -3732,11 +3733,24 @@ mod tests {
             "want flagged add in {:?}",
             codegen.buf
         );
+        // Partially-live flags emit just the live sets inline.
+        codegen.buf.clear();
+        codegen.flags_live = iced_x86::RflagsBits::ZF;
+        codegen.gen_instr(&instrs[1]).unwrap();
+        assert!(
+            codegen.buf.contains("wrapping_add(0x2u32)")
+                && codegen
+                    .buf
+                    .contains("ctx.cpu.flags.set(Flags::ZF, (res) == 0);")
+                && !codegen.buf.contains("&mut ctx.cpu.flags"),
+            "want ZF-only add in {:?}",
+            codegen.buf
+        );
 
         // cmp whose flags are dead still evaluates both operands but drops
         // the flag computation.
         codegen.buf.clear();
-        codegen.flags_dead = true;
+        codegen.flags_live = 0;
         let bytes = [0x39u8, 0xd8]; // cmp eax,ebx
         let mut decoder =
             iced_x86::Decoder::with_ip(32, &bytes, 0x1000, iced_x86::DecoderOptions::NONE);
@@ -3751,6 +3765,17 @@ mod tests {
                 .buf
                 .contains("let _ = (ctx.cpu.regs.eax).wrapping_sub(ctx.cpu.regs.ebx);"),
             "want dead cmp as wrapping_sub in {:?}",
+            codegen.buf
+        );
+        // Partially-live cmp emits only the needed flag sets.
+        codegen.buf.clear();
+        codegen.flags_live = iced_x86::RflagsBits::ZF | iced_x86::RflagsBits::CF;
+        codegen.gen_instr(&cmp).unwrap();
+        assert!(
+            codegen.buf.contains("ctx.cpu.flags.set(Flags::CF,")
+                && codegen.buf.contains("ctx.cpu.flags.set(Flags::ZF,")
+                && !codegen.buf.contains("Flags::OF"),
+            "want CF|ZF cmp in {:?}",
             codegen.buf
         );
     }
@@ -3785,7 +3810,8 @@ mod tests {
         let d: &[u8] = &[0x90, 0xe9, 0xf8, 0xff, 0xff, 0xff];
         for (b, want) in [
             (b_nop, "wrapping_add(0x1u32)"),
-            (b_jbe, "add(ctx.cpu.regs.eax, 0x1u32, &mut ctx.cpu.flags)"),
+            // jbe reads CF|ZF, so the add emits those sets inline.
+            (b_jbe, "ctx.cpu.flags.set(Flags::ZF,"),
         ] {
             let mut blocks = std::collections::HashMap::new();
             blocks.insert(0x1000, mk(0x1000, a));

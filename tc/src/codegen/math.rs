@@ -1,6 +1,74 @@
-use crate::codegen::{CodeGen, get_reg, instr_name, op_size};
+use crate::codegen::{CodeGen, flag_writes, get_reg, instr_name, op_size};
 
 impl<'a> CodeGen<'a> {
+    /// Emit the result and only the `live` flag writes of an arith/logic
+    /// op — `res` is a u{bits}-typed value expression for the already-
+    /// computed result, `x`/`y` the operands. `kind` is one of
+    /// "add"/"sub"/"and"/"or"/"xor"/"inc"/"dec"/"neg". This is the
+    /// partially-dead-flags fast path: only the flag sets a later read may
+    /// observe are emitted, so a `cmp`+`jne` costs `subs`+one `csel`
+    /// instead of the full six-flag computation.
+    pub fn emit_live_flag_sets(
+        &mut self,
+        kind: &str,
+        x: &str,
+        y: &str,
+        res: &str,
+        bits: usize,
+        live: u32,
+    ) {
+        use iced_x86::RflagsBits as RF;
+        let sign = bits - 1;
+        let uty = format!("u{bits}");
+        let emit = |this: &mut Self, flag: u32, name: &str, cond: String| {
+            if live & flag != 0 {
+                this.line(format!("ctx.cpu.flags.set(Flags::{name}, {cond});"));
+            }
+        };
+        let (cf, af, of) = match kind {
+            "add" => (
+                format!("({res}) < ({x})"),
+                format!("((({x}) ^ ({y}) ^ ({res})) & 0x10{uty}) != 0"),
+                format!("((({x}) ^ !({y})) & (({x}) ^ ({res}))) >> {sign} != 0"),
+            ),
+            "sub" => (
+                format!("({x}) < ({y})"),
+                format!("((({x}) ^ ({y}) ^ ({res})) & 0x10{uty}) != 0"),
+                format!("((({x}) ^ ({y})) & (({x}) ^ ({res}))) >> {sign} != 0"),
+            ),
+            "neg" => (
+                format!("({res}) != 0"),
+                format!("(({y}) & 0xf{uty}) != 0"),
+                format!("({res}) == {:#x}{uty}", 1usize << sign),
+            ),
+            "inc" => (
+                String::new(), // CF preserved, never written
+                format!("(({res}) & 0xf{uty}) == 0"),
+                format!("({res}) == {:#x}{uty}", 1usize << sign),
+            ),
+            "dec" => (
+                String::new(),
+                format!("(({x}) & 0xf{uty}) == 0"),
+                format!("({res}) == {:#x}{uty}", (1usize << sign) - 1),
+            ),
+            // Logic ops write 0 to CF/OF; AF is undefined and absent from
+            // the write set, so it can never appear in `live`.
+            "and" | "or" | "xor" => ("false".into(), String::new(), "false".into()),
+            _ => unreachable!("emit_live_flag_sets: {kind}"),
+        };
+        emit(self, RF::CF, "CF", cf);
+        emit(self, RF::AF, "AF", af);
+        emit(self, RF::ZF, "ZF", format!("({res}) == 0"));
+        emit(self, RF::SF, "SF", format!("(({res}) >> {sign}) != 0"));
+        emit(self, RF::OF, "OF", of);
+        emit(
+            self,
+            RF::PF,
+            "PF",
+            format!("(({res}) as u8).count_ones() % 2 == 0"),
+        );
+    }
+
     /// Emit the tail of a divide-error (#DE, vector 0) trap. Real-mode code
     /// dispatches through the DOS interrupt vector; flat code has no IDT, so
     /// the trap is an explicit failure like other unhandled interrupts.
@@ -27,15 +95,16 @@ impl<'a> CodeGen<'a> {
                 };
                 let op0 = self.get_op(instr, 0);
                 let op1 = self.get_op(instr, 1);
+                let live = self.flags_live;
                 // When this op's flag writes are provably dead the plain
                 // Rust operator is enough — the helpers only differ in the
                 // flag computation.
-                let expr = if self.flags_dead {
+                if live == 0 {
                     // x86 masks the count to 5 bits at every operand width;
                     // wrapping_sh* masks by the Rust type width instead, so
                     // sub-32-bit operands must widen before shifting.
                     let w = op_size(instr, 0);
-                    match func.as_str() {
+                    let expr = match func.as_str() {
                         "add" => format!("({op0}).wrapping_add({op1})"),
                         "sub" => format!("({op0}).wrapping_sub({op1})"),
                         "and" => format!("({op0}) & ({op1})"),
@@ -56,11 +125,31 @@ impl<'a> CodeGen<'a> {
                         "rol" => format!("({op0}).rotate_left(({op1}) as u32)"),
                         "ror" => format!("({op0}).rotate_right(({op1}) as u32)"),
                         _ => format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)"),
-                    }
+                    };
+                    self.line(self.set_op(instr, 0, expr));
+                } else if live & flag_writes(instr) != flag_writes(instr)
+                    && matches!(func.as_str(), "add" | "sub" | "and" | "or" | "xor")
+                {
+                    // Partially-live flags: the result plus only the flag
+                    // sets a later read may observe.
+                    let base = match func.as_str() {
+                        "add" => format!("({op0}).wrapping_add({op1})"),
+                        "sub" => format!("({op0}).wrapping_sub({op1})"),
+                        "and" => format!("({op0}) & ({op1})"),
+                        "or" => format!("({op0}) | ({op1})"),
+                        "xor" => format!("({op0}) ^ ({op1})"),
+                        _ => unreachable!(),
+                    };
+                    self.line(format!("let res = {base};"));
+                    self.emit_live_flag_sets(&func, &op0, &op1, "res", op_size(instr, 0), live);
+                    self.line(self.set_op(instr, 0, "res".into()));
                 } else {
-                    format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)")
-                };
-                self.line(self.set_op(instr, 0, expr));
+                    self.line(self.set_op(
+                        instr,
+                        0,
+                        format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)"),
+                    ));
+                }
             }
 
             Adc => {
@@ -229,34 +318,46 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
-            Neg => self.line(self.set_op(
-                instr,
-                0,
-                if self.flags_dead {
-                    format!("({}).wrapping_neg()", self.get_op(instr, 0))
+            Neg | Dec | Inc => {
+                let live = self.flags_live;
+                let w = flag_writes(instr);
+                let kind = match instr.mnemonic() {
+                    Neg => "neg",
+                    Dec => "dec",
+                    _ => "inc",
+                };
+                if live != 0 && live & w != w {
+                    let op0 = self.get_op(instr, 0);
+                    let res = match instr.mnemonic() {
+                        Neg => format!("({op0}).wrapping_neg()"),
+                        Dec => format!("({op0}).wrapping_sub(1)"),
+                        _ => format!("({op0}).wrapping_add(1)"),
+                    };
+                    self.line(format!("let res = {res};"));
+                    // `x` is the original operand; neg's formulas use it as `y`.
+                    let (x, y) = if kind == "neg" {
+                        ("0", op0.as_str())
+                    } else {
+                        (op0.as_str(), "")
+                    };
+                    self.emit_live_flag_sets(kind, x, y, "res", op_size(instr, 0), live);
+                    self.line(self.set_op(instr, 0, "res".into()));
                 } else {
-                    format!("neg({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
-                },
-            )),
-
-            Dec => self.line(self.set_op(
-                instr,
-                0,
-                if self.flags_dead {
-                    format!("({}).wrapping_sub(1)", self.get_op(instr, 0))
-                } else {
-                    format!("dec({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
-                },
-            )),
-            Inc => self.line(self.set_op(
-                instr,
-                0,
-                if self.flags_dead {
-                    format!("({}).wrapping_add(1)", self.get_op(instr, 0))
-                } else {
-                    format!("inc({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
-                },
-            )),
+                    self.line(self.set_op(
+                        instr,
+                        0,
+                        if live == 0 {
+                            match instr.mnemonic() {
+                                Neg => format!("({}).wrapping_neg()", self.get_op(instr, 0)),
+                                Dec => format!("({}).wrapping_sub(1)", self.get_op(instr, 0)),
+                                _ => format!("({}).wrapping_add(1)", self.get_op(instr, 0)),
+                            }
+                        } else {
+                            format!("{kind}({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
+                        },
+                    ));
+                }
+            }
 
             _ => return false,
         }

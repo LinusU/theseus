@@ -54,24 +54,26 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 0, format!("ctx.{}()", instr_name(instr))))
             }
 
-            Cmp => {
+            Cmp | Test => {
                 let op0 = self.get_op(instr, 0);
                 let op1 = self.get_op(instr, 1);
-                if self.flags_dead {
+                let live = self.flags_live;
+                let w = crate::codegen::flag_writes(instr);
+                let bits = crate::codegen::op_size(instr, 0);
+                let (kind, base) = if instr.mnemonic() == Cmp {
+                    ("sub", format!("({op0}).wrapping_sub({op1})"))
+                } else {
+                    ("and", format!("({op0}) & ({op1})"))
+                };
+                if live == 0 {
                     // Flags provably unread: keep operand evaluation (the
                     // memory read side effects) and drop the flag math.
-                    self.line(format!("let _ = ({op0}).wrapping_sub({op1});"));
+                    self.line(format!("let _ = {base};"));
+                } else if live & w != w {
+                    self.line(format!("let res = {base};"));
+                    self.emit_live_flag_sets(kind, &op0, &op1, "res", bits, live);
                 } else {
-                    self.line(format!("sub({op0}, {op1}, &mut ctx.cpu.flags);"));
-                }
-            }
-            Test => {
-                let op0 = self.get_op(instr, 0);
-                let op1 = self.get_op(instr, 1);
-                if self.flags_dead {
-                    self.line(format!("let _ = ({op0}) & ({op1});"));
-                } else {
-                    self.line(format!("and({op0}, {op1}, &mut ctx.cpu.flags);"));
+                    self.line(format!("{kind}({op0}, {op1}, &mut ctx.cpu.flags);"));
                 }
             }
 

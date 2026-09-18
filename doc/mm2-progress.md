@@ -1391,3 +1391,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: re-sample the guest thread — likely `call32_x86`/`cpu_loop`
   Cont dispatch on dynamic edges, `ops::string`/`ops::fpu` concrete
   helpers, and `fpu.set_cmp`-adjacent status work remain.
+- 2026-09-18 Per-flag liveness: emit only the flags a later read may see:
+  What: dead-flag elision was all-or-nothing per instruction — a
+  `cmp`/`test`/`add` feeding a single `jne` still paid the full
+  six-flag computation (~25 instrs incl. the PF eor-fold). The marks
+  are now per-instr live-write masks (`w & live`); `add`/`sub`/`and`/
+  `or`/`xor`/`inc`/`dec`/`neg`/`cmp`/`test` with partial liveness emit
+  `let res = <wrapping op>;` plus only the live `flags.set(F, ...)`
+  lines, using formulas verified against the runtime helpers
+  (CF:`res<x`/`x<y`; AF:`(x^y^res)&0x10`; OF sign-bit xor pairs;
+  logic ops clear CF/OF; neg/inc/dec edge formulas). Flag readers
+  (sbb/adc/shifts/rotates/mul/bt*) keep the full helpers — their
+  writes stay a correct superset. Generated `cmp`+`jne` is now
+  `cmp;csel;orr;str` (~7 instrs), disasm-verified. Repro (London roam,
+  160s wall, RPL split at `GAMETYPE: roam`): baseline 52680/9960 ->
+  56280/11520 (**+15.7% in-race** cumulative over M1-M4, +3.2% this
+  step; menu +4.7%). 169 tc tests incl. new partial-mask assertions;
+  56k flips clean. New generated-code lint noise: `x < 0x0` const
+  compares from `cmp r,0` CF sets (harmless). Change:
+  `tc/src/codegen/{mod,math,misc}.rs`. Check: `check.sh: OK (fmt 3
+  files, clippy+test tc, translate, build mm2, whitespace)`. Next:
+  main thread is ~60% inlined guest blocks + ~28% raster help; sample
+  again for the next lever.
