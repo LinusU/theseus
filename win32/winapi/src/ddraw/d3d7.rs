@@ -34,6 +34,9 @@ pub(crate) struct EnvKnobs {
     line_debug: bool,
     /// THESEUS_NO_STREAM=1 falls back to drain-at-flush batching.
     no_stream: bool,
+    /// THESEUS_FLUSH_PROF=1 enables the per-claim wall-clock timing that
+    /// fills `band_ns`; the clock reads are skipped otherwise.
+    flush_prof: bool,
     /// Scanline-band workers for the deferred raster queue; <= 1 renders
     /// every draw inline exactly as before.
     pub(crate) par_threads: usize,
@@ -54,6 +57,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     }),
     no_ztest: std::env::var("THESEUS_NO_ZTEST").is_ok(),
     no_stream: std::env::var("THESEUS_NO_STREAM").is_ok(),
+    flush_prof: std::env::var("THESEUS_FLUSH_PROF").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
     par_threads: std::env::var("THESEUS_PAR_RASTER")
         .ok()
@@ -5047,7 +5051,7 @@ enum FillMode {
 /// lists the tris whose `class_mask` covers class s, in submission order.
 /// A claimed class then walks only its bucket instead of scanning the
 /// whole list to reject ~31/32 of it.
-fn bucket_tris(tris: &[TriSetup]) -> (Vec<u32>, [u32; 33]) {
+fn bucket_tris(tris: &[TriSetup], mut cls_tris: Vec<u32>) -> (Vec<u32>, [u32; 33]) {
     let mut cnt = [0u32; 33];
     for t in tris {
         let mut m = t.class_mask;
@@ -5060,7 +5064,8 @@ fn bucket_tris(tris: &[TriSetup]) -> (Vec<u32>, [u32; 33]) {
     for s in 0..32 {
         cls_off[s + 1] = cls_off[s] + cnt[s];
     }
-    let mut cls_tris = vec![0u32; cls_off[32] as usize];
+    cls_tris.clear();
+    cls_tris.resize(cls_off[32] as usize, 0);
     let mut cur = cls_off;
     for (i, t) in tris.iter().enumerate() {
         let mut m = t.class_mask;
@@ -5129,6 +5134,10 @@ thread_local! {
     /// back when `flush_raster` reclaims it.
     static TRI_VERT_POOL: RefCell<Vec<Vec<TriSetup>>> = const { RefCell::new(Vec::new()) };
     static SEG_VERT_POOL: RefCell<Vec<Vec<[RhwVertex; 2]>>> = const { RefCell::new(Vec::new()) };
+    /// Same recycling for the per-push class bucket list and the
+    /// per-draw mip span list — both die at flush reclaim.
+    static CLS_POOL: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
+    static MIP_POOL: RefCell<Vec<Vec<(u32, u32, u32)>>> = const { RefCell::new(Vec::new()) };
     /// The newest queued draw, held back one submission so a following
     /// draw with identical render state can merge into it instead of
     /// paying the per-command queue cost (~54% of in-race draws merge).
@@ -5603,7 +5612,7 @@ fn rasterize(
         let tex_mips = if let Some(tex) = &tex_surf
             && device.tss(0, 18).unwrap_or(0) != 1
         {
-            let mut levels = Vec::new();
+            let mut levels = MIP_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
             for att in &tex.borrow().attachments {
                 let l = att.borrow();
                 if !l.caps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -6201,7 +6210,8 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
     // Bucketing is deferred to the actual enqueue so a command that
     // spent time in the pending slot pays for it exactly once.
     if cmd.fill.is_none() {
-        (cmd.cls_tris, cmd.cls_off) = bucket_tris(&cmd.tris);
+        let cls = CLS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        (cmd.cls_tris, cmd.cls_off) = bucket_tris(&cmd.tris, cls);
     }
     let pool = raster_pool();
     let mut i = pool.qlen.load(Ordering::Relaxed);
@@ -6514,7 +6524,7 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
                 }
             };
             if let Some((f, ctx, epoch)) = job {
-                let t0 = std::time::Instant::now();
+                let t0 = ENV_KNOBS.flush_prof.then(std::time::Instant::now);
                 // Claim bands until the counter runs out — whoever wakes
                 // first does the work, so a slow wake can't stall the
                 // publisher. `inflight` covers a claimed band until its
@@ -6544,16 +6554,23 @@ fn band_worker(pool: &'static RasterPool, band: i32) {
                         pool.job_done.notify_one();
                     }
                 }
-                pool.band_ns[band as usize]
-                    .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if let Some(t0) = t0 {
+                    pool.band_ns[band as usize]
+                        .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }
             continue;
         }
         if let Some(s) = claim_class(pool, band as u8) {
             let m = pool.mem();
-            let t0 = std::time::Instant::now();
-            run_class(pool, band as u8, s, m, Some(&mut seen));
-            pool.band_ns[band as usize].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if ENV_KNOBS.flush_prof {
+                let t0 = std::time::Instant::now();
+                run_class(pool, band as u8, s, m, Some(&mut seen));
+                pool.band_ns[band as usize]
+                    .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            } else {
+                run_class(pool, band as u8, s, m, Some(&mut seen));
+            }
             continue;
         }
         // A flip-time band job typically lands tens of µs after the
@@ -6744,9 +6761,9 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
             pool.go.notify_all();
         }
     }
-    let t0 = std::time::Instant::now();
-    // Backlog at flush entry, for THESEUS_FLUSH_PROF diagnostics:
-    // queued commands still needing at least one class rendered.
+    // Backlog and wall time at flush entry, for THESEUS_FLUSH_PROF
+    // diagnostics — the clock reads are skipped when it's off.
+    let t0 = ENV_KNOBS.flush_prof.then(std::time::Instant::now);
     let qlen_at_flush = (pool.qlen.load(Ordering::Acquire) * PLAN_MOD
         - pool.items_done.load(Ordering::Acquire))
         / PLAN_MOD;
@@ -6768,11 +6785,11 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         }
         drop(pool.done.wait(g).unwrap_or_else(|e| e.into_inner()));
     }
-    let t_flush = t0.elapsed();
-    pool.band_ns[0].store(t_flush.as_nanos() as u64, Ordering::Relaxed);
     // THESEUS_FLUSH_PROF reports where drain time goes: the caller's
     // claim loop vs the join wait for the other workers.
-    if std::env::var("THESEUS_FLUSH_PROF").is_ok() {
+    if let Some(t0) = t0 {
+        let t_flush = t0.elapsed();
+        pool.band_ns[0].store(t_flush.as_nanos() as u64, Ordering::Relaxed);
         static N: AtomicU32 = AtomicU32::new(0);
         static FLUSH_NS: AtomicU32 = AtomicU32::new(0);
         static QLEN: AtomicU32 = AtomicU32::new(0);
@@ -6832,6 +6849,24 @@ fn recycle_verts(b: &mut DrawCmd) {
             let mut p = p.borrow_mut();
             if p.len() < VERT_POOL_CAP {
                 p.push(seg);
+            }
+        });
+    }
+    let cls = std::mem::take(&mut b.cls_tris);
+    if cls.capacity() != 0 && cls.capacity() <= POOL_ELEM_CAP {
+        CLS_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < VERT_POOL_CAP {
+                p.push(cls);
+            }
+        });
+    }
+    let mip = std::mem::take(&mut b.t.tex_mips);
+    if mip.capacity() != 0 && mip.capacity() <= POOL_ELEM_CAP {
+        MIP_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < VERT_POOL_CAP {
+                p.push(mip);
             }
         });
     }
@@ -8370,7 +8405,7 @@ mod tests {
             .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
             .collect();
         let (min_y, max_y) = row_range(&tris, &[], t.rt_height);
-        let (cls_tris, cls_off) = bucket_tris(&tris);
+        let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -8482,7 +8517,7 @@ mod tests {
             .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
             .collect();
         let (min_y, max_y) = row_range(&tris, &[], RH);
-        let (cls_tris, cls_off) = bucket_tris(&tris);
+        let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
         let cmd = DrawCmd {
             this: 0,
             prim: 4,
@@ -8639,7 +8674,7 @@ mod tests {
                 .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
                 .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
-            let (cls_tris, cls_off) = bucket_tris(&tris);
+            let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
             let cmd = DrawCmd {
                 this: 0,
                 prim: 4,
@@ -8926,7 +8961,7 @@ mod tests {
                 .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
                 .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
-            let (cls_tris, cls_off) = bucket_tris(&tris);
+            let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
             cmds.push(DrawCmd {
                 this: 0,
                 prim: 4,
@@ -9032,7 +9067,7 @@ mod tests {
                 .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
                 .collect();
             let (min_y, max_y) = row_range(&tris, &[], RH);
-            let (cls_tris, cls_off) = bucket_tris(&tris);
+            let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
             DrawCmd {
                 this: 0,
                 prim: 4,

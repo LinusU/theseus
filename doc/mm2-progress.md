@@ -152,6 +152,16 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 pool `cls_tris`/`tex_mips` + gate drain timing: What:
+  `bucket_tris` takes a recycled Vec (new `CLS_POOL`), `tex_mips` pulls
+  from `MIP_POOL` — both return at `recycle_verts` like tris/seg_verts —
+  and the two `Instant::now` per class claim plus the per-flush getenv
+  are gated on a new `ENV_KNOBS.flush_prof`. Repro: London roam 90 s ->
+  50040/43440 flips (band ~43-50k; the 50040 is the best so far).
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`. Next: kernel is
+  ~65% of drain; per-row ~20 `vdupq` splats still re-run per row (needs
+  the row loop inside `run` to amortize).
 - 2026-09-18 texel gathers skip bounds checks under a verified extent:
   What: `addr_index` maps every addressing mode into [0, n), so a texel
   offset is always < w*h*2 — checking once per draw that every level
