@@ -662,3 +662,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   /tmp/mm2-live-drive.sh). Change: doc only. Check: `check.sh: OK
   (fmt 0 files, whitespace)`. Next: perf plateau levers — deferred
   present or guest dispatch.
+- 2026-09-18 push/pop real-mode cold-split: REVERTED. What: the
+  race-phase `sample` still showed `Context::push32` outlined at ~157
+  codegen-unit copies (~3.4% of main thread) — `#[inline]` alone was
+  not enough for LLVM at the ~137k generated push/pop sites. Splitting
+  the real-mode arm into `#[cold]` helpers dropped the binary to one
+  cold symbol and zeroed its profile hits, but London roam 95s A/B
+  measured RPL[62160]/[63120] vs clean-baseline RPL[63960]/[64200] —
+  ~-2%, at best neutral. IMPORTANT methodology correction: the ~52k
+  RPL figures in earlier entries were polluted by stray benchmark
+  processes; on a clean machine the same-window baseline is ~64k.
+  Repro: `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
+  THESEUS_INJECT_VKEY="0x28@15000,0x0d@17500"
+  THESEUS_INJECT_CLICK="62,73@25000;535,447@43000;530,440@45000"
+  ./target/fast/mm2 /tmp/mm2g`, 95s wall. Change: none kept
+  (`git stash drop`). Check: `check.sh: OK (fmt 0 files,
+  whitespace)`. Next: the outlined-leaf tail is now tiny; remaining
+  levers stay deferred present or register-locals in generated blocks.
