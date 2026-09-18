@@ -1077,6 +1077,7 @@ pub mod IDirectDrawSurface7 {
             surface.attached = Some(attached.clone());
         }
         surface.attachments.push(attached);
+        crate::ddraw::d3d7::bump_rast_epoch();
         DD::OK
     }
 
@@ -1172,6 +1173,7 @@ pub mod IDirectDrawSurface7 {
             return DD::ERR_GENERIC; // not attached
         };
         surface.attachments.remove(pos);
+        crate::ddraw::d3d7::bump_rast_epoch();
         if surface
             .attached
             .as_ref()

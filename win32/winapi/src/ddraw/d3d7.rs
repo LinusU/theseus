@@ -45,6 +45,18 @@ pub(crate) struct EnvKnobs {
     pub(crate) src_dump_at: u64,
 }
 
+/// Bumped by every mutation a draw snapshot can observe: device render
+/// state, texture-stage state, texture bindings, transforms, viewport,
+/// material, lights, render target — and on the surface side, map
+/// insert/remove, attachment changes, and a surface's first pixel
+/// allocation (the mip chain walks `pixels`). `rasterize` reuses the
+/// device's cached `RastTargets` while the epoch is unchanged.
+pub(crate) static RAST_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bump_rast_epoch() {
+    RAST_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     no_clear_skip: std::env::var("THESEUS_NO_CLEAR_SKIP").is_ok(),
     tex_dump: std::env::var("THESEUS_TEX_DUMP").ok(),
@@ -477,6 +489,14 @@ pub struct Device {
     in_scene: bool,
     /// Pixels rasterized since the last full-target clear.
     drew_since_clear: bool,
+    /// Draw snapshots keyed by (bound stage-0 texture, render target),
+    /// each valid while `RAST_EPOCH` is unchanged — every render-state,
+    /// texture-stage, transform, viewport, material, light, and
+    /// surface-structure mutation bumps the epoch. Texture and
+    /// render-target rebinds move the key instead of invalidating, so
+    /// alternating binds still hit. Bounded — a flood of distinct
+    /// bindings clears it rather than growing.
+    targets_cache: SmallMap<(u32, u32), (u64, RastTargets)>,
 }
 
 impl Device {
@@ -511,6 +531,7 @@ impl Device {
             clip_planes: SmallMap::default(),
             in_scene: false,
             drew_since_clear: false,
+            targets_cache: SmallMap::default(),
         }
     }
 
@@ -528,6 +549,7 @@ impl Device {
 
     #[inline]
     fn set_render_state(&mut self, s: u32, v: u32) {
+        bump_rast_epoch();
         if (s as usize) < Self::RS_LEN {
             self.render_states[s as usize] = v;
         } else {
@@ -552,6 +574,7 @@ impl Device {
 
     #[inline]
     fn set_tss(&mut self, stage: u32, s: u32, v: u32) {
+        bump_rast_epoch();
         if (stage as usize) < Self::TSS_STAGE_LEN && (s as usize) < Self::TSS_STATE_LEN {
             // A MAX-valued write would alias the unset sentinel, so it is
             // recorded in the overflow map too; reads consult the map only
@@ -574,7 +597,9 @@ impl Device {
         }
     }
 
-    /// Returns the texture the stage held before the call.
+    /// Returns the texture the stage held before the call. No epoch bump:
+    /// the bound handle is part of the draw-snapshot cache key, so a
+    /// rebind just selects a different entry.
     #[inline]
     fn set_texture(&mut self, stage: u32, tex: u32) -> u32 {
         if (stage as usize) < Self::TEX_STAGE_LEN {
@@ -1265,6 +1290,8 @@ pub mod IDirect3DDevice7 {
                 return DD::ERR_INVALIDPARAMS;
             };
             log::debug!("SetRenderTarget: dev={this:#x} rt={lpNewRenderTarget:#x}");
+            // No epoch bump: the render target is part of the snapshot
+            // cache key, so a rebind selects a different entry.
             std::mem::replace(&mut device.render_target, lpNewRenderTarget)
         };
         // The device holds a reference on the render target: AddRef the new
@@ -1545,6 +1572,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        bump_rast_epoch();
         device.transforms.insert(transform_slot(dwState), matrix);
         DD::OK
     }
@@ -1578,6 +1606,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        bump_rast_epoch();
         device.viewport = Some(viewport);
         DD::OK
     }
@@ -1599,6 +1628,7 @@ pub mod IDirect3DDevice7 {
         if let Some(m) = device.transforms.get(&transform_slot(dwState)) {
             cur = *m;
         }
+        bump_rast_epoch();
         device
             .transforms
             .insert(transform_slot(dwState), mat_mul(cur, rhs));
@@ -1639,6 +1669,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        bump_rast_epoch();
         device.material = Some(material);
         DD::OK
     }
@@ -1681,6 +1712,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        bump_rast_epoch();
         device.lights.insert(dwLightIndex, light);
         DD::OK
     }
@@ -2309,6 +2341,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        bump_rast_epoch();
         device.lights_enabled.insert(dwLightIndex, bEnable != 0);
         DD::OK
     }
@@ -2799,7 +2832,7 @@ struct LitLight {
 /// draws carry baked vertex color that must pass through untouched.
 /// The light list is a fixed array — MM2 enables at most three — so a
 /// hot-path draw does not allocate per call.
-#[derive(Default, PartialEq)]
+#[derive(Default, Clone, PartialEq)]
 struct Lighting {
     ambient: [f32; 4],
     material: D3DMATERIAL7,
@@ -5054,7 +5087,7 @@ fn draw_strided(
 /// The resolved draw-call inputs the pixel loops need: render target and
 /// z-buffer addresses, bound texture, filter and blend state, transform
 /// and lighting. One snapshot lives in each queued `DrawCmd`.
-#[derive(Default, PartialEq)]
+#[derive(Default, Clone, PartialEq)]
 struct RastTargets {
     rt_surface: u32,
     rt_addr: u32,
@@ -5550,10 +5583,21 @@ fn rasterize(
     }
 
     let t = 'targets: {
-        let devices = d3d_state().devices.borrow();
-        let Some(device) = devices.get(&this) else {
+        let mut devices = d3d_state().devices.borrow_mut();
+        let Some(device) = devices.get_mut(&this) else {
             return;
         };
+        // The snapshot is a pure function of epoch-covered inputs plus
+        // the (texture, render-target) key, so an unchanged epoch means a
+        // matching entry is byte-identical to a rebuild — same-key draws
+        // clone it instead.
+        let epoch = RAST_EPOCH.load(Ordering::Relaxed);
+        let cache_key = (device.texture(0), device.render_target);
+        if let Some((e, cached)) = device.targets_cache.get(&cache_key)
+            && *e == epoch
+        {
+            break 'targets cached.clone();
+        }
         let rt_surface_key = device.render_target;
         let tex = device.texture(0);
         let render_state = |state: u32| device.render_state(state);
@@ -5835,7 +5879,7 @@ fn rasterize(
             })
             .unwrap_or((0, 0, 0, 0, 0));
 
-        break 'targets RastTargets {
+        let built = RastTargets {
             rt_surface: rt_surface_key,
             rt_addr,
             rt_width: rt_w,
@@ -5890,6 +5934,13 @@ fn rasterize(
             vp,
             lighting,
         };
+        if device.targets_cache.len() >= 16 {
+            device.targets_cache.clear();
+        }
+        device
+            .targets_cache
+            .insert(cache_key, (epoch, built.clone()));
+        break 'targets built;
     };
 
     if t.rt_bpp != 2 || (t.tex_addr != 0 && t.tex_bpp != 2) {
@@ -6416,10 +6467,15 @@ struct RasterPool {
     qlen: AtomicUsize,
     /// Completed (class, command) work items for the current queue.
     items_done: AtomicUsize,
-    /// Per-residue-class claim cursor: the index of the next queued
-    /// command to render for that class (== commands already claimed).
-    /// Only the owner writes; readers use Acquire.
-    cls_done: [AtomicU32; PLAN_MOD],
+    /// Per-residue-class claim cursor packed as `(batch_epoch << 32) |
+    /// items_claimed`. The epoch is `rast_seq`: a flush reset bumps it
+    /// before clearing `qlen`/cursors, so a claimant straddling the reset
+    /// either sees a mismatched epoch or fails its claim CAS — it can
+    /// never read recycled batch slots against a cleared cursor.
+    cls_done: [AtomicU64; PLAN_MOD],
+    /// Deferred-queue batch sequence, bumped once per flush reset —
+    /// the epoch half of every `cls_done` cursor.
+    rast_seq: AtomicU64,
     /// Per-class owner: 0 is free, otherwise the claimant's id (band
     /// 1..=nworkers, or MAIN_OWNER for the flush caller). CAS-claimed.
     cls_owner: [AtomicU8; PLAN_MOD],
@@ -6471,11 +6527,13 @@ struct JobShared {
 }
 
 impl RasterPool {
-    /// Any free residue class still has queued commands?
+    /// Any free residue class still has queued commands? The cursor is
+    /// the low half of the packed `cls_done` word — a stale-epoch entry
+    /// has a cursor at the old batch's end, so it fails the compare too.
     fn has_claimable(&self) -> bool {
         let q = self.qlen.load(Ordering::Acquire) as u32;
         (0..PLAN_MOD).any(|s| {
-            self.cls_done[s].load(Ordering::Acquire) < q
+            (self.cls_done[s].load(Ordering::Acquire) as u32) < q
                 && self.cls_owner[s].load(Ordering::Acquire) == 0
         })
     }
@@ -6503,7 +6561,8 @@ fn raster_pool() -> &'static RasterPool {
             slots: (0..QUEUE_CAP).map(|_| AtomicUsize::new(0)).collect(),
             qlen: AtomicUsize::new(0),
             items_done: AtomicUsize::new(0),
-            cls_done: std::array::from_fn(|_| AtomicU32::new(0)),
+            cls_done: std::array::from_fn(|_| AtomicU64::new(0)),
+            rast_seq: AtomicU64::new(0),
             cls_owner: std::array::from_fn(|_| AtomicU8::new(0)),
             bytes: AtomicUsize::new(0),
             nbytes: AtomicUsize::new(0),
@@ -6539,7 +6598,7 @@ fn claim_class(pool: &RasterPool, id: u8) -> Option<u32> {
     let q = pool.qlen.load(Ordering::Acquire) as u32;
     for off in 0..PLAN_MOD as u32 {
         let s = (id as u32 + off) % PLAN_MOD as u32;
-        if pool.cls_done[s as usize].load(Ordering::Acquire) < q
+        if (pool.cls_done[s as usize].load(Ordering::Acquire) as u32) < q
             && pool.cls_owner[s as usize]
                 .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -6583,24 +6642,45 @@ fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<
         let job_waiting = seen
             .as_ref()
             .is_some_and(|v| **v < pool.job_epoch.load(Ordering::Acquire));
+        // Snapshot the batch epoch before `qlen`: a flush reset clears
+        // `qlen` first, then bumps `rast_seq`, then rewrites the packed
+        // cursors — so a new-epoch `e0` can never pair with the old
+        // length, and a cursor whose epoch half moved fails both the
+        // compare and the CAS. Without this, a stale `q` paired with a
+        // reset cursor claims slots still holding recycled boxes.
+        let e0 = pool.rast_seq.load(Ordering::Acquire);
         let q = pool.qlen.load(Ordering::Acquire) as u32;
-        let i = pool.cls_done[s_idx].load(Ordering::Relaxed);
-        if job_waiting || i >= q {
+        let v = pool.cls_done[s_idx].load(Ordering::Acquire);
+        let i = v as u32;
+        if job_waiting || (v >> 32) != e0 || i >= q {
             pool.cls_owner[s_idx].store(0, Ordering::Release);
             return;
         }
-        let n = (q - i).min(CLAIM_RUN) as usize;
-        pool.cls_done[s_idx].store(i + n as u32, Ordering::Relaxed);
+        let n = (q - i).min(CLAIM_RUN);
+        // Commit the claim only if the packed cursor is unchanged — a
+        // reset rewrites (epoch, cursor) under the same word.
+        if pool.cls_done[s_idx]
+            .compare_exchange(
+                v,
+                (e0 << 32) | (i + n) as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            pool.cls_owner[s_idx].store(0, Ordering::Release);
+            return;
+        }
         // SAFETY: slot k holds a live `Box<DrawCmd>` until the flush
         // reclaims the batch, which requires this run's fold above —
         // the pointers stay live.
-        for (d, k) in ptrs.iter_mut().zip(i..i + n as u32) {
+        for (d, k) in ptrs.iter_mut().zip(i..i + n) {
             *d = pool.slots[k as usize].load(Ordering::Relaxed) as *const DrawCmd;
         }
-        for &p in &ptrs[..n] {
+        for &p in &ptrs[..n as usize] {
             render_band(unsafe { &*p }, m, s as i32);
         }
-        run_done += n;
+        run_done += n as usize;
     }
 }
 
@@ -6834,9 +6914,13 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         let cmds: Vec<*mut DrawCmd> = (0..n)
             .map(|i| pool.slots[i].load(Ordering::Relaxed) as *mut DrawCmd)
             .collect();
+        // `qlen` must be cleared before the epoch bump: a claimant reads
+        // `rast_seq` then `qlen`, so an epoch it sees must never pair with
+        // the old queue length.
         pool.qlen.store(0, Ordering::Relaxed);
+        let seq = pool.rast_seq.fetch_add(1, Ordering::AcqRel) + 1;
         for s in 0..PLAN_MOD {
-            pool.cls_done[s].store(0, Ordering::Relaxed);
+            pool.cls_done[s].store(seq << 32, Ordering::Relaxed);
             pool.cls_owner[s].store(0, Ordering::Relaxed);
         }
         pool.items_done.store(0, Ordering::Relaxed);
@@ -6922,13 +7006,17 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         }
     }
     // Every item is complete — reclaim the slots and reset the batch.
+    // `qlen` clears before the epoch bump: a claimant snapshots `rast_seq`
+    // then `qlen`, so a new epoch can never pair with the old length —
+    // and its claim CAS fails once the cursor's epoch half moved.
     let n = pool.qlen.load(Ordering::Relaxed);
     let cmds: Vec<*mut DrawCmd> = (0..n)
         .map(|i| pool.slots[i].load(Ordering::Relaxed) as *mut DrawCmd)
         .collect();
     pool.qlen.store(0, Ordering::Relaxed);
+    let seq = pool.rast_seq.fetch_add(1, Ordering::AcqRel) + 1;
     for s in 0..PLAN_MOD {
-        pool.cls_done[s].store(0, Ordering::Relaxed);
+        pool.cls_done[s].store(seq << 32, Ordering::Relaxed);
         pool.cls_owner[s].store(0, Ordering::Relaxed);
     }
     pool.items_done.store(0, Ordering::Relaxed);
@@ -8063,6 +8151,7 @@ mod tests {
             surface: None,
         }));
         for addr in [SURF, SURF2] {
+            bump_rast_epoch();
             state().surf.borrow_mut().insert(
                 addr,
                 std::rc::Rc::new(RefCell::new(crate::ddraw::Surface {
@@ -8145,6 +8234,7 @@ mod tests {
         assert_eq!(d3d_state().d3d7_objects.borrow()[&D3D], 2);
 
         state().surf.borrow_mut().clear();
+        bump_rast_epoch();
         d3d_state().d3d7_objects.borrow_mut().clear();
     }
 

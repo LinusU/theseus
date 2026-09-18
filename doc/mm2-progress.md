@@ -1712,3 +1712,26 @@ Suspects worth a look when the backlog is otherwise blocked:
   `win32/winapi/src/ddraw/ddraw.rs`, `d3d7.rs`. Check: `check.sh: OK
   (fmt 2 files, clippy+test winapi, build mm2, whitespace)`. Next:
   re-sample — expect raster drain or guest tail to dominate now.
+- 2026-09-18 cached RastTargets + queue-claim race fix: What: the
+  post-blit profile put the deferred raster drain on top, and
+  `rasterize` was rebuilding the whole `RastTargets` snapshot (~24
+  map probes + surface borrows + mip walk + lighting) for every draw.
+  Draws now share a per-device snapshot cache keyed by
+  (bound stage-0 texture, render target) — MM2 rebinds textures per
+  draw (~33k/s), so a bare epoch key thrashed (~47% miss); rebinds
+  move the key instead of invalidating. A global `RAST_EPOCH` still
+  guards every draw-visible input (render/TSS/transforms/viewport/
+  material/lights/surface structure + pixel alloc). Also fixed a
+  pre-existing deferred-queue crash (`index out of bounds` on a
+  recycled `DrawCmd`, seen in mm2-m5b-era logs and twice this run):
+  `cls_done` now packs `(batch_epoch<<32)|cursor` and claims CAS, and
+  flush reset order is qlen->epoch->cursors so a claimant straddling
+  a reset can never read recycled slots. Repro: London roam 90 s ->
+  55440 flips vs 54120 (+2.4%); 3 consecutive clean runs past the
+  old ~50k-flip crash point (was ~50% crashy); menu+vehicle-select
+  frame dumps intact. Change: `win32/winapi/src/ddraw/d3d7.rs`,
+  `ddraw.rs`, `ddraw7.rs`. Check: `check.sh: OK (fmt 3 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass.
+  Next: the drain is still the bulk — remaining submit cost is
+  per-tri clip/setup/vertex reads; also worth profiling whether the
+  keyed cache's per-key clones (`tex_mips` Vec) are worth pooling.

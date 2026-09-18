@@ -266,6 +266,7 @@ impl DirectDraw {
         }));
         // TODO: move surf to ddraw
         state().surf.borrow_mut().insert(addr, surf.clone());
+        crate::ddraw::d3d7::bump_rast_epoch();
         Some(surf)
     }
 }
@@ -391,6 +392,10 @@ impl Surface {
                     buf.fill(0x8F);
                 }
                 self.pixels = Some(addr);
+                // The d3d7 draw-snapshot cache reads `pixels` (mip chains
+                // end at the first unfilled level), so a first allocation
+                // must invalidate it.
+                crate::ddraw::d3d7::bump_rast_epoch();
                 Some(addr)
             }
         }
@@ -1559,6 +1564,7 @@ pub(crate) fn surface_alias(
     drop(kernel32);
     surface.borrow_mut().refs += 1;
     state().surf.borrow_mut().insert(addr, surface);
+    crate::ddraw::d3d7::bump_rast_epoch();
     ctx.memory.write::<u32>(ppv, addr);
     DD::OK
 }
@@ -1607,6 +1613,7 @@ pub(crate) fn release_surface(ctx: &mut Context, this: u32) -> u32 {
         .surf
         .borrow_mut()
         .retain(|_, s| !Rc::ptr_eq(s, &surface));
+    crate::ddraw::d3d7::bump_rast_epoch();
     let kernel32 = kernel32::lock();
     for alias in aliases {
         kernel32.process_heap.free(&mut ctx.memory, alias);
@@ -2781,6 +2788,7 @@ mod tests {
         assert_eq!(desc.lpSurface, 0x2000);
         assert_eq!(desc.lPitch_dwLinearSize, 4);
         state().surf.borrow_mut().remove(&0x5000);
+        crate::ddraw::d3d7::bump_rast_epoch();
     }
 
     #[test]
@@ -3014,6 +3022,7 @@ mod tests {
             .surf
             .borrow_mut()
             .insert(addr, Rc::new(RefCell::new(s)));
+        crate::ddraw::d3d7::bump_rast_epoch();
     }
 
     fn rgb565_dd() -> DDPIXELFORMAT {
@@ -3079,6 +3088,7 @@ mod tests {
         assert_eq!(ctx.memory.read::<u16>(0x4000 + 11 * 2), 0x8006);
         assert_eq!(ctx.memory.read::<u16>(0x4000 + 9 * 2), 0);
         state().surf.borrow_mut().clear();
+        crate::ddraw::d3d7::bump_rast_epoch();
     }
 
     #[test]
@@ -3119,6 +3129,7 @@ mod tests {
         assert_eq!(ctx.memory.read::<u16>(0x2000 + 5 * 2), 0x4000);
         assert_eq!(ctx.memory.read::<u16>(0x2000 + 10 * 2), 0x4005);
         state().surf.borrow_mut().clear();
+        crate::ddraw::d3d7::bump_rast_epoch();
     }
 
     fn rgb565() -> PixelFmt {
@@ -3431,6 +3442,7 @@ mod tests {
         );
 
         state().surf.borrow_mut().remove(&SURF);
+        crate::ddraw::d3d7::bump_rast_epoch();
     }
 
     /// A fresh process heap for the interface-pointer allocations these
@@ -3761,6 +3773,7 @@ mod tests {
         for key in [0x5000, 0x6000, 0x7000] {
             state().surf.borrow_mut().remove(&key);
         }
+        crate::ddraw::d3d7::bump_rast_epoch();
     }
 
     #[test]
