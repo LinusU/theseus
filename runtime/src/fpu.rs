@@ -123,11 +123,13 @@ impl FPU {
     }
 
     /// Get st(0), the current top of the FPU stack.
+    #[inline]
     pub fn st0(&mut self) -> &mut f64 {
         let offset = self.st_offset(0);
         &mut self.st[offset]
     }
 
+    #[inline]
     pub fn push(&mut self, val: f64) {
         if self.st_top == 0 {
             Self::exception("fpu stack overflow");
@@ -139,6 +141,7 @@ impl FPU {
     }
 
     /// Popping (FSTP, FADDP, etc.) tags the freed register empty.
+    #[inline]
     pub fn pop(&mut self) {
         if self.st_top == 8 {
             Self::exception("fpu stack underflow");
@@ -151,17 +154,20 @@ impl FPU {
     /// FINCSTP moves TOP up one slot; register contents and tags are
     /// unchanged, unlike a data pop. TOP is a 3-bit field that wraps
     /// mod 8 (8 is the empty sentinel, aliasing TOP = 0).
+    #[inline]
     pub fn inc_top(&mut self) {
         self.st_top = (self.st_top + 1) % 8;
     }
 
     /// FFREE marks the referenced register's tag empty without moving TOP.
+    #[inline]
     pub fn ffree(&mut self, ofs: usize) {
         let offset = self.st_offset(ofs);
         self.tags[offset] = false;
     }
 
     /// FFREEP marks the referenced register empty, then pops the stack.
+    #[inline]
     pub fn ffreep(&mut self, ofs: usize) {
         self.ffree(ofs);
         self.pop();
@@ -170,11 +176,13 @@ impl FPU {
     /// FDECSTP moves the TOP pointer down without writing a value;
     /// the new ST(0) reads whatever the physical register last held.
     /// TOP wraps mod 8 (8 aliases TOP = 0, so FDECSTP goes to 7).
+    #[inline]
     pub fn dec_top(&mut self) {
         self.st_top = (self.st_top + 7) % 8;
     }
 
     /// Index in self.st for a given ST0, ST1 etc reg.
+    #[inline]
     fn st_offset(&self, ofs: usize) -> usize {
         let new = self.st_top + ofs;
         if new >= 8 {
@@ -184,20 +192,24 @@ impl FPU {
         new
     }
 
+    #[inline]
     pub fn swap(&mut self, o1: usize, o2: usize) {
         let o1 = self.st_offset(o1);
         let o2 = self.st_offset(o2);
         self.st.swap(o1, o2);
     }
 
+    #[inline]
     pub fn get(&self, ofs: usize) -> f64 {
         self.st[self.st_offset(ofs)]
     }
 
+    #[inline]
     pub fn set(&mut self, ofs: usize, val: f64) {
         self.st[self.st_offset(ofs)] = val;
     }
 
+    #[inline]
     pub fn set_cmp(&mut self, cmp: std::cmp::Ordering) {
         self.cmp = cmp;
         self.condition = match cmp {
@@ -318,6 +330,7 @@ impl FPU {
         self.pop();
     }
 
+    #[inline]
     pub fn compare(&mut self, left: f64, right: f64) {
         let Some(cmp) = left.partial_cmp(&right) else {
             self.cmp = std::cmp::Ordering::Equal;
@@ -329,6 +342,7 @@ impl FPU {
 
     /// FCOMI/FUCOMI-family compares report through EFLAGS rather than the
     /// FPU status word: unordered sets ZF=PF=CF, less sets CF, equal sets ZF.
+    #[inline]
     pub fn compare_flags(&self, left: f64, right: f64, flags: &mut crate::Flags) {
         let (zf, pf, cf) = match left.partial_cmp(&right) {
             Some(std::cmp::Ordering::Equal) => (true, false, false),
@@ -368,6 +382,7 @@ impl FPU {
         self.condition = condition;
     }
 
+    #[inline]
     pub fn status(&self) -> u16 {
         // Our status register impl doesn't include st_top so include it here.
         self.condition | (self.st_top as u16 & 0b111) << 11

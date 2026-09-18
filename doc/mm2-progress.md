@@ -1366,3 +1366,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 11 files, clippy+test runtime, build mm2,
   whitespace)` (same gate run as the following entry; the two were
   verified together).
+- 2026-09-18 `#[inline]` the guest leaf ops (regs/memory/stack/FPU/
+  ret/indirect): What: every generated micro-op was an out-of-line
+  `bl` — ~137k `push/pop` sites, ~74k `memory.read/write` sites, ~29k
+  `regs.get_*/set_*` sites, ~174k `fpu.get/set/push/pop` sites, ~12.7k
+  `ret32`, ~3.8k `indirect32` — each paying call+ret+location-arg
+  setup for bodies of a few instructions. Now `Regs` accessors,
+  `Memory::{check_access,try_read,read,try_write,write,index,
+  index_mut}`, `Context::{push32,push16,pop32,pop16,indirect*,
+  ret32,ret16}`, `segofs*`, `FPU::{get,set,push,pop,st0,st_offset,
+  inc_top,dec_top,ffree,ffreep,swap,status,compare,compare_flags,
+  set_cmp}`, and `BlockCache` ops are `#[inline]`; the OOB/log/miss
+  paths moved to `#[cold] #[inline(never)]` splits (`read_oob`,
+  `write_oob`, `index_*_oob`, `watch_log`, `indirect_slow`) so
+  inlined bodies stay tight — a `mov reg,[mem]` is now ~9 instrs
+  (null-page cmp, bounds cmp, `ldr`) instead of `bl` + callee.
+  Disasm-verified. fast-profile build went 2m24s -> ~3m30s.
+  Repro (London roam, 160s wall, RPL split at `GAMETYPE: roam`):
+  baseline 52680 total / 9960 race-phase -> 55200 / 11160
+  (**+12.0% in-race**, +3.1% menu-phase); 55k flips ran clean.
+  Change: `runtime/src/{registers,memory,machine,lib,fpu}.rs`,
+  `runtime/src/ops/{misc,control_flow}.rs`. Check: `check.sh: OK
+  (fmt 11 files, clippy+test runtime, build mm2, whitespace)`.
+  Next: re-sample the guest thread — likely `call32_x86`/`cpu_loop`
+  Cont dispatch on dynamic edges, `ops::string`/`ops::fpu` concrete
+  helpers, and `fpu.set_cmp`-adjacent status work remain.

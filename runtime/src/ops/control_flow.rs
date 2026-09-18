@@ -164,6 +164,7 @@ impl Context {
         from
     }
 
+    #[inline]
     pub fn ret32(&mut self, n: u16) -> Cont {
         let ret = self.pop32();
         if self.cpu.real_mode {
@@ -174,6 +175,7 @@ impl Context {
         self.indirect(ret)
     }
 
+    #[inline]
     pub fn ret16(&mut self, n: u16) -> Cont {
         let ret = self.pop16();
         if self.cpu.real_mode {

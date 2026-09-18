@@ -1,6 +1,7 @@
 use crate::{Context, Flags, segofs};
 
 impl Context {
+    #[inline]
     pub fn push32(&mut self, x: u32) {
         if self.cpu.real_mode {
             let sp = self.cpu.regs.get_sp().wrapping_sub(4);
@@ -12,6 +13,7 @@ impl Context {
         }
     }
 
+    #[inline]
     pub fn push16(&mut self, x: u16) {
         if self.cpu.real_mode {
             let sp = self.cpu.regs.get_sp().wrapping_sub(2);
@@ -23,6 +25,7 @@ impl Context {
         }
     }
 
+    #[inline]
     pub fn pop32(&mut self) -> u32 {
         if self.cpu.real_mode {
             let sp = self.cpu.regs.get_sp();
@@ -36,6 +39,7 @@ impl Context {
         }
     }
 
+    #[inline]
     pub fn pop16(&mut self) -> u16 {
         if self.cpu.real_mode {
             let sp = self.cpu.regs.get_sp();
@@ -145,6 +149,7 @@ impl Context {
     }
 
     /// The stack memory address for a 16-bit stack-address attribute.
+    #[inline]
     fn addr16_stack(&self, offset: u16) -> u32 {
         if self.cpu.real_mode {
             segofs(self.cpu.regs.ss, offset)
@@ -154,6 +159,7 @@ impl Context {
     }
 
     /// The stack memory address for a 32-bit stack-address attribute.
+    #[inline]
     fn stack_addr(&self, offset: u32) -> u32 {
         if self.cpu.real_mode {
             segofs(self.cpu.regs.ss, offset as u16)

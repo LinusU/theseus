@@ -89,6 +89,33 @@ impl<'a> Memory<'a> {
         );
     }
 
+    /// Cold out-of-bounds read path: log and return a zeroed value. Kept
+    /// out of line so `read`'s fast path is just the bounds check and load.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn read_oob<T: MemRead>(&self, addr: u32) -> T {
+        log::error!(
+            "out-of-bounds {}-byte read at {addr:#x} (caller {})",
+            std::mem::size_of::<T>(),
+            std::panic::Location::caller()
+        );
+        let zeros = vec![0u8; std::mem::size_of::<T>()];
+        T::read_from_bytes(&zeros).unwrap()
+    }
+
+    /// Cold out-of-bounds write path: log and drop the value.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn write_oob<T: MemWrite>(&self, addr: u32) {
+        log::error!(
+            "out-of-bounds {}-byte write at {addr:#x} (caller {})",
+            std::mem::size_of::<T>(),
+            std::panic::Location::caller()
+        );
+    }
+
     #[track_caller]
     #[inline]
     fn check_access(&self, addr: u32) {
@@ -98,6 +125,7 @@ impl<'a> Memory<'a> {
     }
 
     #[track_caller]
+    #[inline]
     pub fn try_read<T: MemRead>(&self, addr: u32) -> Option<T> {
         self.check_access(addr);
         let start = addr as usize;
@@ -107,22 +135,16 @@ impl<'a> Memory<'a> {
     }
 
     #[track_caller]
+    #[inline]
     pub fn read<T: MemRead>(&self, addr: u32) -> T {
         match self.try_read(addr) {
             Some(val) => val,
-            None => {
-                log::error!(
-                    "out-of-bounds {}-byte read at {addr:#x} (caller {})",
-                    std::mem::size_of::<T>(),
-                    std::panic::Location::caller()
-                );
-                let zeros = vec![0u8; std::mem::size_of::<T>()];
-                T::read_from_bytes(&zeros).unwrap()
-            }
+            None => self.read_oob(addr),
         }
     }
 
     #[track_caller]
+    #[inline]
     pub fn try_write<T: MemWrite>(&mut self, addr: u32, val: T) -> bool {
         self.check_access(addr);
         let start = addr as usize;
@@ -135,13 +157,7 @@ impl<'a> Memory<'a> {
         };
         let ok = val.write_to(bytes).is_ok();
         if ok && self.watch != 0 && start <= self.watch as usize && (self.watch as usize) < end {
-            log::warn!(
-                "watch {:#x}: {}-byte write of {:02x?} (caller {})",
-                self.watch,
-                size,
-                &self.bytes[start..end],
-                std::panic::Location::caller()
-            );
+            self.watch_log(start, end);
         }
         if ok
             && self.watch_val != 0
@@ -158,14 +174,49 @@ impl<'a> Memory<'a> {
         ok
     }
 
+    /// Cold `THESEUS_WATCH_MEM` hit path.
+    #[cold]
+    #[inline(never)]
     #[track_caller]
+    fn watch_log(&self, start: usize, end: usize) {
+        log::warn!(
+            "watch {:#x}: {}-byte write of {:02x?} (caller {})",
+            self.watch,
+            end - start,
+            &self.bytes[start..end],
+            std::panic::Location::caller()
+        );
+    }
+
+    /// Cold out-of-bounds `[]` read path: log and return the dummy sink.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn index_oob(&self, addr: u32) -> &u8 {
+        log::error!(
+            "out-of-bounds byte read at {addr:#x} (caller {})",
+            std::panic::Location::caller()
+        );
+        &self.dummy[0]
+    }
+
+    /// Cold out-of-bounds `[]` write path: log and return the dummy sink.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn index_mut_oob(&mut self, addr: u32) -> &mut u8 {
+        log::error!(
+            "out-of-bounds byte write at {addr:#x} (caller {})",
+            std::panic::Location::caller()
+        );
+        &mut self.dummy[0]
+    }
+
+    #[track_caller]
+    #[inline]
     pub fn write<T: MemWrite>(&mut self, addr: u32, val: T) {
         if !self.try_write(addr, val) {
-            log::error!(
-                "out-of-bounds {}-byte write at {addr:#x} (caller {})",
-                std::mem::size_of::<T>(),
-                std::panic::Location::caller()
-            );
+            self.write_oob::<T>(addr);
         }
     }
 
@@ -266,35 +317,27 @@ impl<'a> std::ops::Index<u32> for Memory<'a> {
     type Output = u8;
 
     #[track_caller]
+    #[inline]
     fn index(&self, addr: u32) -> &Self::Output {
         self.check_access(addr);
         let start = addr as usize;
-        if let Some(byte) = self.bytes.get(start) {
-            byte
-        } else {
-            log::error!(
-                "out-of-bounds byte read at {addr:#x} (caller {})",
-                std::panic::Location::caller()
-            );
-            &self.dummy[0]
+        match self.bytes.get(start) {
+            Some(byte) => byte,
+            None => self.index_oob(addr),
         }
     }
 }
 
 impl<'a> std::ops::IndexMut<u32> for Memory<'a> {
     #[track_caller]
+    #[inline]
     fn index_mut(&mut self, addr: u32) -> &mut Self::Output {
         self.check_access(addr);
         let start = addr as usize;
-        if self.bytes.get(start).is_some() {
-            &mut self.bytes[start]
-        } else {
-            log::error!(
-                "out-of-bounds byte write at {addr:#x} (caller {})",
-                std::panic::Location::caller()
-            );
-            &mut self.dummy[0]
+        if self.bytes.get(start).is_none() {
+            return self.index_mut_oob(addr);
         }
+        &mut self.bytes[start]
     }
 }
 

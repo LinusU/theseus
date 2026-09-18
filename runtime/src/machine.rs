@@ -61,10 +61,12 @@ pub struct BlockCache {
 impl BlockCache {
     const SIZE: usize = 64;
 
+    #[inline]
     fn slot(addr: u32) -> usize {
         addr as usize & (Self::SIZE - 1)
     }
 
+    #[inline]
     fn get(&self, addr: u32) -> Option<ContFn> {
         match self.slots[Self::slot(addr)].get() {
             Some((cached, func)) if cached == addr => Some(func),
@@ -72,6 +74,7 @@ impl BlockCache {
         }
     }
 
+    #[inline]
     fn insert(&self, addr: u32, func: ContFn) {
         self.slots[Self::slot(addr)].set(Some((addr, func)));
     }
@@ -98,24 +101,38 @@ pub struct Context {
 
 impl Context {
     /// Given an address (jump target), look up the Cont registered for it.
+    #[inline]
     pub fn indirect16(&self, addr: SegOfs) -> Cont {
         self.indirect(addr.abs())
     }
 
     /// Given an address (jump target), look up the Cont registered for it.
+    #[inline]
     pub fn indirect32(&self, addr: u32) -> Cont {
         self.indirect(addr)
     }
 
     /// Given an address (jump target), look up the Cont registered for it.
+    /// The hot path is a direct-mapped cache probe; misses and the null check
+    /// bounce to a cold out-of-line path.
+    #[inline]
     pub fn indirect(&self, addr: u32) -> Cont {
+        if addr != 0
+            && let Some(func) = self.cache.get(addr)
+        {
+            return Cont(func);
+        }
+        self.indirect_slow(addr)
+    }
+
+    /// Cache-miss / null / unknown-target path for `indirect`.
+    #[cold]
+    #[inline(never)]
+    fn indirect_slow(&self, addr: u32) -> Cont {
         if addr == 0 {
             self.dump();
             log::error!("jmp to null ptr");
             return Cont(crate::halt);
-        }
-        if let Some(func) = self.cache.get(addr) {
-            return Cont(func);
         }
         // TODO: this would be faster as a perfect hash if we really cared.
         let Ok(index) = self.blocks.binary_search_by_key(&addr, |(addr, _)| *addr) else {
