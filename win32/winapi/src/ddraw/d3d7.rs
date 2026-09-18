@@ -47,6 +47,9 @@ pub(crate) struct EnvKnobs {
     /// THESEUS_NO_PRODUCER=1 expands draws on the emulation thread instead
     /// of the producer thread (submit stays deferred either way).
     no_producer: bool,
+    /// THESEUS_NO_STEAL=1 restores the pure-yield backpressure wait — the
+    /// emulation thread no longer expands queued jobs while stalled.
+    no_steal: bool,
     /// THESEUS_SRC_DUMP=<path>/_AT=<n> dump the nth 640x480 blit source.
     pub(crate) src_dump: Option<String>,
     pub(crate) src_dump_at: u64,
@@ -81,6 +84,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     no_stream: std::env::var("THESEUS_NO_STREAM").is_ok(),
     no_defer: std::env::var("THESEUS_NO_DEFER").is_ok(),
     no_producer: std::env::var("THESEUS_NO_PRODUCER").is_ok(),
+    no_steal: std::env::var("THESEUS_NO_STEAL").is_ok(),
     flush_prof: std::env::var("THESEUS_FLUSH_PROF").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
     par_threads: std::env::var("THESEUS_PAR_RASTER")
@@ -6150,11 +6154,15 @@ fn rasterize(
     // it bounds the vertex snapshot by the largest index actually used.
     // Both scratch buffers come from the retired-PendingDraw pool and are
     // returned by expand_draw, so a steady-state draw allocates nothing.
-    let (mut verts, mut verts_raw) = PD_VECS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop()
-        .unwrap_or_default();
+    let (mut verts, mut verts_raw) = PD_STASH.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.is_empty() {
+            let mut g = PD_VECS.lock().unwrap_or_else(|e| e.into_inner());
+            let lo = g.len() - g.len().min(9);
+            s.extend(g.drain(lo..));
+        }
+        s.pop().unwrap_or_default()
+    });
     verts.clear();
     verts_raw.clear();
     if lpwIndices != 0 && dwIndexCount >= 2 {
@@ -6259,6 +6267,12 @@ fn rasterize(
     }
     // Backpressure: a pipeline that falls far behind would let the
     // pending backlog grow without bound — wait for it to catch up.
+    // Rather than pure-yielding, steal an unexpanded job and expand it
+    // here: `expand_draw` reads only the job's snapshot, the READY post
+    // mirrors the expander pool's, and the submitter drains in seq
+    // order — so finishing the oldest queued job shortens this wait
+    // directly. When EXPAND_Q is empty the remaining gap is submitter
+    // work only the producer can do, so fall back to yielding.
     if PEND_SEQ
         .load(Ordering::Relaxed)
         .saturating_sub(PEND_DONE.load(Ordering::Acquire))
@@ -6266,7 +6280,38 @@ fn rasterize(
     {
         let target = PEND_SEQ.load(Ordering::Relaxed) - (PENDING_CAP - 1);
         while PEND_DONE.load(Ordering::Acquire) < target {
-            std::thread::yield_now();
+            if ENV_KNOBS.no_steal {
+                std::thread::yield_now();
+                continue;
+            }
+            // Steal a small batch under one lock and post under another —
+            // per-job lock/notify pairs would convoy against the
+            // submitter this wait is trying to feed.
+            let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::new();
+            {
+                let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
+                while batch.len() < 8 {
+                    let Some(j) = q.pop_front() else { break };
+                    batch.push(j);
+                }
+            }
+            if batch.is_empty() {
+                std::thread::yield_now();
+                continue;
+            }
+            // Expand outside the lock — holding READY across expansion
+            // would stall the submitter for the whole batch's work.
+            let done: Vec<(u64, ReadyJob)> = batch
+                .into_iter()
+                .map(|(seq, pd)| (seq, expand_pd(pd)))
+                .collect();
+            {
+                let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+                for (seq, job) in done {
+                    r.map.insert(seq, job);
+                }
+            }
+            READY_CV.notify_one();
         }
     }
     dispatch_job(&ctx.memory, ProdJob::Draw(Box::new(pd)));
@@ -6352,6 +6397,15 @@ static READY_CV: Condvar = Condvar::new();
 /// its snapshot. Bounded — retired pairs past the cap just drop.
 static PD_VECS: Mutex<Vec<(Vec<u32>, Vec<u8>)>> = Mutex::new(Vec::new());
 
+thread_local! {
+    /// Emulation-side stash of recycled `(verts_idx, verts_raw)` pairs,
+    /// bulk-refilled under one PD_VECS lock — the expander pool returns
+    /// pairs from other threads, so a per-draw lock on the shared pool
+    /// contended (~3% of the emulation thread in profile).
+    static PD_STASH: std::cell::RefCell<Vec<(Vec<u32>, Vec<u8>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Snapshot draws awaiting expansion. Each entry carries its dispatch
 /// seq so the out-of-order completions can be reordered before submit.
 static EXPAND_Q: Mutex<std::collections::VecDeque<(u64, Box<PendingDraw>)>> =
@@ -6420,28 +6474,7 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                             }
                         }
                         for (seq, pd) in batch {
-                            let job =
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    expand_draw(*pd)
-                                })) {
-                                    Ok(c) => ReadyJob::Draw(c),
-                                    Err(_) => {
-                                        log::error!("raster expander: draw panicked");
-                                        // A dropped draw's seq must still reach the
-                                        // submitter or the seq-ordered drain wedges
-                                        // forever; Barrier is the no-op placeholder.
-                                        ReadyJob::Barrier
-                                    }
-                                };
-                            // Per-job posting keeps seq gaps tight — the
-                            // submitter blocks on the smallest missing seq,
-                            // so batching the insert would stall it for the
-                            // whole batch's expansion time.
-                            {
-                                let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-                                r.map.insert(seq, job);
-                            }
-                            READY_CV.notify_one();
+                            expand_and_post(seq, pd);
                         }
                     }
                 })
@@ -6494,6 +6527,32 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
             })
             .expect("raster submitter spawn");
     });
+}
+
+/// Expand one pending draw, converting a panic into a placeholder —
+/// a dropped draw's seq must still reach the submitter or the
+/// seq-ordered drain wedges forever; Barrier is the no-op placeholder.
+fn expand_pd(pd: Box<PendingDraw>) -> ReadyJob {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expand_draw(*pd))) {
+        Ok(c) => ReadyJob::Draw(c),
+        Err(_) => {
+            log::error!("raster expander: draw panicked");
+            ReadyJob::Barrier
+        }
+    }
+}
+
+/// Expand one pending draw and post it into the READY reorder map —
+/// shared by the expander pool and the emulation thread's backpressure
+/// steal. Per-job posting keeps seq gaps tight: the submitter blocks on
+/// the smallest missing seq, so batching inserts would stall it for a
+/// whole batch's expansion time.
+fn expand_and_post(seq: u64, pd: Box<PendingDraw>) {
+    {
+        let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+        r.map.insert(seq, expand_pd(pd));
+    }
+    READY_CV.notify_one();
 }
 
 /// Dispatch a job into the pipeline in submission order. The seq is

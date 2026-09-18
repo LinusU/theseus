@@ -157,6 +157,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 backpressure steal + PD_VECS local stash: What: (a) when
+  the draw pipeline sits >=PENDING_CAP behind, the emulation thread
+  pops a batch of <=8 unexpanded jobs off EXPAND_Q and posts them to
+  READY itself — the stall does expansion work instead of pure
+  yield_now; submission order is unchanged (READY reorders by seq).
+  (b) the per-draw PD_VECS global lock (a ~3% mutex-wait line) became
+  a thread-local stash bulk-refilled ~1/9 as often. Repro: London roam
+  90s x3 interleaved -> RPL mean steal 221480 vs THESEUS_NO_STEAL
+  216600 (+2.2%); in-race sample shows swtch_pri yield ~4.9% -> ~3%.
+  Change: `win32/winapi/src/ddraw/d3d7.rs` (`expand_pd`/`expand_and_post`
+  split, `PD_STASH`, `THESEUS_NO_STEAL` diag knob). Check: `check.sh:
+  OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`; 275
+  tests pass. Next: guest tail still ~70% of main; rasterize's
+  dispatch_job channel + verts_raw snapshot copy remain on the submit
+  side.
 - 2026-09-18 busy stage ring: skip enqueue, never drain: What: a busy
   `frame % 6` stage at flip used to force a synchronous
   `flush_raster_at` — ~150 drains/s in the menus at ~2-4ms each — and
