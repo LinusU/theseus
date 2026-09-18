@@ -152,6 +152,19 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 defer tri bucketing to the actual enqueue: What:
+  `submit_cmd`'s merge arm rebuilt `bucket_tris` over the whole
+  accumulated tri list on every merge (~54% of draws merge, so a
+  pending cmd paid O(tris x classes) per merge plus a fresh Vec each
+  time); the buckets are only read at drain, so `rasterize` now emits
+  empty `cls_tris`/`cls_off` and `push_cmd` builds them once. Repro:
+  London roam 90 s -> 44520 flips vs baseline 47640/100 s (~494/s vs
+  ~476/s normalized, small gain within noise; strictly less work);
+  59 ddraw tests pass incl. bit-for-bit pool drain, menu frame dump
+  renders. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh:
+  OK (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  drain ~35%, submit ~25%, guest ~40% — `bucket_tris`' remaining cost
+  and the Vec churn in submit are candidates for a u32 pool.
 - 2026-09-18 same-state draw merging at submit: What: `submit_cmd`
   holds the newest draw in a thread-local `PENDING_DRAW` and merges the
   next draw into it when `RastTargets` and the z/rt bindings compare

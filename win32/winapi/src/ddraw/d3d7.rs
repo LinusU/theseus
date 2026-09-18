@@ -5975,7 +5975,9 @@ fn rasterize(
         );
     }
     let (cmd_min_y, cmd_max_y) = row_range(&tris, &seg_verts, t.rt_height);
-    let (cls_tris, cls_off) = bucket_tris(&tris);
+    // The residue-class buckets stay empty until `push_cmd`: a draw that
+    // merges into the pending command would otherwise rebuild them over
+    // the whole accumulated tri list on every merge.
     // The transient buffers are done — return them for the next draw.
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
 
@@ -5991,8 +5993,8 @@ fn rasterize(
         stride,
         tris,
         seg_verts,
-        cls_tris,
-        cls_off,
+        cls_tris: Vec::new(),
+        cls_off: [0; 33],
         fill: None,
         min_y: cmd_min_y,
         max_y: cmd_max_y,
@@ -6084,7 +6086,6 @@ fn submit_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
             p.max_y = p.max_y.max(cmd.max_y);
             p.tris.append(&mut cmd.tris);
             p.seg_verts.append(&mut cmd.seg_verts);
-            (p.cls_tris, p.cls_off) = bucket_tris(&p.tris);
             // Hand the drained buffers back to the pools.
             recycle_verts(&mut cmd);
             PENDING_DRAW.with(|d| *d.borrow_mut() = p_opt);
@@ -6105,7 +6106,12 @@ fn submit_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
 /// lock-free: write the slot, then publish via a `qlen` release store.
 /// THESEUS_NO_STREAM leaves workers parked until a flush, which is the
 /// old drain-at-flush batching.
-fn push_cmd(mem: &mut Memory, cmd: DrawCmd) {
+fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
+    // Bucketing is deferred to the actual enqueue so a command that
+    // spent time in the pending slot pays for it exactly once.
+    if cmd.fill.is_none() {
+        (cmd.cls_tris, cmd.cls_off) = bucket_tris(&cmd.tris);
+    }
     let pool = raster_pool();
     let mut i = pool.qlen.load(Ordering::Relaxed);
     if i >= QUEUE_CAP {
