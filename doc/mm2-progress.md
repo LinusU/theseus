@@ -1134,6 +1134,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 tc: inter-block flag liveness + a soundness fix: What:
+  `flag_dead_marks` now seeds from a fixpoint over the gathered block
+  graph (successors reconstructed from each terminator's flow_control;
+  ret/indirect/extern/int exits and unknown successor addrs stay
+  all-live; calls get {callee, ret-continuation}). 25,573 flag-free
+  ops, up from 22,746. The first inter-block run froze in-race —
+  the kill set used iced's `rflags_modified`, which counts *undefined*
+  bits: `shl` "modifies" AF but the runtime helper never writes it, so
+  `add; shl; lahf` wrongly elided the add's AF. The bug was latent in
+  the two committed elision milestones too. Fix: kill set =
+  `modified & !undefined`, zeroed for shift/rotate counts that can be
+  zero (helpers early-return without touching flags) and rep-prefixed
+  writers (ecx==0 iterates nothing). New test
+  `dead_flag_marks_use_successor_liveness` covers a jmp target that
+  reads flags vs one that doesn't. Repro: same London roam -> ~98
+  flips/s, no hang (previous inter-block run froze at RPL 42720).
+  Change: `tc/src/codegen/mod.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test tc, translate, build mm2, whitespace)`. Next: flag
+  elision is done — remaining flagged ops are readers or provably-live
+  writers. Main-thread time is ~60% long-tail guest exec; per-block
+  dispatch overhead is the only broad lever left (Cont-return +
+  indirect-call bookkeeping per ~4-instr block).
 - 2026-09-18 raster pool: drop the per-claim Vec alloc: What:
   `run_class` allocated `Vec<*const DrawCmd>` on every class claim —
   ~32 claims/flush × ~100 flushes/frame. A `[*const DrawCmd;

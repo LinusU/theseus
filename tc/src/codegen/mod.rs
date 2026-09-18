@@ -339,6 +339,161 @@ impl<'a> CodeGen<'a> {
     }
 }
 
+/// The six arithmetic flags tracked for dead-flag elision.
+const TRACKED_FLAGS: u32 = iced_x86::RflagsBits::CF
+    | iced_x86::RflagsBits::PF
+    | iced_x86::RflagsBits::AF
+    | iced_x86::RflagsBits::ZF
+    | iced_x86::RflagsBits::SF
+    | iced_x86::RflagsBits::OF;
+
+/// Flag bits an instruction's generated code is guaranteed to write.
+/// iced's `rflags_modified` counts *undefined* bits too — the runtime
+/// helpers only set the architecturally-written/cleared/set ones (e.g.
+/// `shl` writes CF,SF,OF,ZF,PF but leaves AF alone), so undefined bits
+/// must not kill liveness: `add; shl; lahf` would otherwise drop the
+/// add's AF write that lahf still reads. Two more cases where the
+/// emitted code may write nothing: shift/rotate counts of zero (the
+/// helpers early-return) and rep-prefixed cmps/scas with ecx==0.
+fn flag_writes(instr: &Instr) -> u32 {
+    use iced_x86::Mnemonic::*;
+    let w = instr.iced.rflags_modified() & !instr.iced.rflags_undefined() & TRACKED_FLAGS;
+    if w == 0 {
+        return 0;
+    }
+    // Count operand index: shld/shrd carry it in op2, the rest in op1.
+    let count_at = match instr.iced.mnemonic() {
+        Shld | Shrd => 2,
+        Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => 1,
+        _ => u32::MAX,
+    };
+    if count_at != u32::MAX {
+        let const_nonzero = matches!(
+            instr.iced.op_kind(count_at),
+            iced_x86::OpKind::Immediate8 if instr.iced.immediate8() != 0
+        );
+        if !const_nonzero {
+            return 0;
+        }
+    }
+    if instr.iced.has_rep_prefix() || instr.iced.has_repe_prefix() || instr.iced.has_repne_prefix()
+    {
+        return 0;
+    }
+    w
+}
+
+/// Flags live at each block's exit: a backward fixpoint over the gathered
+/// block graph. A terminator with statically-unknown successors (return,
+/// indirect branch/call, extern-hinted call, interrupt) makes the exit
+/// all-live, as does a successor with no gathered `Instrs` block.
+/// Segment-addressed modules are skipped: a near-branch target is a
+/// segment-local offset, not the `blocks` map's absolute key.
+fn flag_live_exit(blocks: &HashMap<u32, Block>, seg: bool) -> HashMap<u32, u32> {
+    let mut live_exit = HashMap::new();
+    if seg {
+        return live_exit;
+    }
+    use iced_x86::{FlowControl::*, OpKind};
+    struct Sum {
+        /// Flag bits read before any write within the block.
+        uses: u32,
+        /// Flag bits written anywhere in the block.
+        defs: u32,
+        /// Exit conservatively all-live (unknown successors).
+        all_exit: bool,
+        succs: Vec<u32>,
+    }
+    let mut sums: HashMap<u32, Sum> = HashMap::with_capacity(blocks.len());
+    for (addr, b) in blocks {
+        let BlockType::Instrs(instrs) = &b.ty else {
+            continue;
+        };
+        let (mut uses, mut defs) = (0, 0);
+        for i in instrs {
+            uses |= i.iced.rflags_read() & TRACKED_FLAGS & !defs;
+            defs |= flag_writes(i);
+        }
+        let Some(last) = instrs.last() else { continue };
+        let (mut all_exit, mut succs) = (false, Vec::new());
+        match last.iced.flow_control() {
+            Next => succs.push(last.next_ip().to_addr()),
+            ConditionalBranch => {
+                succs.push(last.next_ip().to_addr());
+                succs.push(last.iced.near_branch_target() as u32);
+            }
+            UnconditionalBranch
+                if matches!(
+                    last.iced.op0_kind(),
+                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                ) =>
+            {
+                succs.push(last.iced.near_branch_target() as u32)
+            }
+            Call => {
+                // Flags at the call feed both the callee body and the
+                // return continuation; the union is conservative (the
+                // callee may overwrite bits the continuation needs).
+                if last.hint.is_some() {
+                    all_exit = true;
+                } else if matches!(last.iced.op0_kind(), OpKind::NearBranch32) {
+                    succs.push(last.iced.near_branch_target() as u32);
+                    succs.push(last.next_ip().to_addr());
+                } else {
+                    all_exit = true;
+                }
+            }
+            _ => all_exit = true,
+        }
+        sums.insert(
+            *addr,
+            Sum {
+                uses,
+                defs,
+                all_exit,
+                succs,
+            },
+        );
+    }
+    // Monotone upward fixpoint: every `Instrs` block starts at 0; unknown
+    // successors contribute all-live. Bounded by six bits per block.
+    let mut live_in: HashMap<u32, u32> = sums.keys().map(|&k| (k, 0)).collect();
+    let mut changed = true;
+    for _ in 0..64 {
+        if !changed {
+            break;
+        }
+        changed = false;
+        for (addr, s) in &sums {
+            let out = if s.all_exit {
+                TRACKED_FLAGS
+            } else {
+                let mut o = 0;
+                for &t in &s.succs {
+                    match live_in.get(&t) {
+                        Some(v) => o |= *v,
+                        None => {
+                            o = TRACKED_FLAGS;
+                            break;
+                        }
+                    }
+                }
+                o
+            };
+            let inp = s.uses | (out & !s.defs);
+            if live_in.get(addr).copied() != Some(inp) {
+                live_in.insert(*addr, inp);
+                changed = true;
+            }
+            if live_exit.get(addr).copied() != Some(out) {
+                live_exit.insert(*addr, out);
+                changed = true;
+            }
+        }
+    }
+    live_exit
+}
+
 pub struct CodeGen<'a> {
     module: &'a Module,
     mem: &'a Memory,
@@ -348,10 +503,13 @@ pub struct CodeGen<'a> {
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
     /// True while emitting an instruction whose arithmetic flag writes are
-    /// provably dead — overwritten before any read within the block.
-    /// Emission sites with a flag-free form check this to skip the flag
-    /// computation; everything else emits the eager form unchanged.
+    /// provably dead — overwritten before any read within the block or its
+    /// statically-known successors. Emission sites with a flag-free form
+    /// check this to skip the flag computation; everything else emits the
+    /// eager form unchanged.
     flags_dead: bool,
+    /// Flags live at each block's exit, from `flag_live_exit`.
+    live_exit: HashMap<u32, u32>,
     /// Output buffer.
     buf: String,
 }
@@ -365,6 +523,7 @@ impl<'a> CodeGen<'a> {
             trace,
             unknown: Default::default(),
             flags_dead: false,
+            live_exit: flag_live_exit(&state.blocks, state.module.segment_addressed()),
             buf: Default::default(),
         }
     }
@@ -412,23 +571,17 @@ impl<'a> CodeGen<'a> {
 
     /// Per-instruction dead-flags marks for a block: instruction i's
     /// arithmetic-flag writes are provably unread when every flag bit it
-    /// modifies is overwritten before any flag read, all within the block.
-    /// Successors may read anything, so flags are all-live at block end.
-    /// Ops that read flags (adc/sbb/cmpxchg/...) are never marked: their
-    /// emitted code reads `ctx.cpu.flags` even when its writes are dead.
-    fn flag_dead_marks(instrs: &[Instr]) -> Vec<bool> {
-        use iced_x86::RflagsBits;
-        const TRACKED: u32 = RflagsBits::CF
-            | RflagsBits::PF
-            | RflagsBits::AF
-            | RflagsBits::ZF
-            | RflagsBits::SF
-            | RflagsBits::OF;
-        let mut live = TRACKED;
+    /// modifies is overwritten before any flag read, within the block or
+    /// its statically-known successors (`exit_live`, from the inter-block
+    /// fixpoint; TRACKED_FLAGS when unknown). Ops that read flags
+    /// (adc/sbb/cmpxchg/...) are never marked: their emitted code reads
+    /// `ctx.cpu.flags` even when its writes are dead.
+    fn flag_dead_marks(instrs: &[Instr], exit_live: u32) -> Vec<bool> {
+        let mut live = exit_live & TRACKED_FLAGS;
         let mut dead = vec![false; instrs.len()];
         for (i, instr) in instrs.iter().enumerate().rev() {
-            let w = instr.iced.rflags_modified() & TRACKED;
-            let r = instr.iced.rflags_read() & TRACKED;
+            let w = flag_writes(instr);
+            let r = instr.iced.rflags_read() & TRACKED_FLAGS;
             dead[i] = r == 0 && w != 0 && (w & live) == 0;
             live = (live & !w) | r;
         }
@@ -443,7 +596,13 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                let flag_dead = Self::flag_dead_marks(instrs);
+                let flag_dead = Self::flag_dead_marks(
+                    instrs,
+                    self.live_exit
+                        .get(&instrs[0].ip.to_addr())
+                        .copied()
+                        .unwrap_or(TRACKED_FLAGS),
+                );
                 for (instr, &dead) in instrs.iter().zip(&flag_dead) {
                     self.flags_dead = dead;
                     if self.trace {
@@ -3495,7 +3654,7 @@ mod tests {
                 hint: None,
             })
             .collect();
-        let dead = super::CodeGen::flag_dead_marks(&instrs);
+        let dead = super::CodeGen::flag_dead_marks(&instrs, super::TRACKED_FLAGS);
         assert_eq!(dead, [true, false, false]);
 
         let state = crate::State {
@@ -3541,6 +3700,57 @@ mod tests {
             "want dead cmp as wrapping_sub in {:?}",
             codegen.buf
         );
+    }
+
+    #[test]
+    fn dead_flag_marks_use_successor_liveness() {
+        // A: add eax,1; jmp B. When B (and everything it reaches) reads no
+        // flags, A's add emits the flag-free form; when B's entry reads
+        // flags, the add stays flagged.
+        let mk = |addr: u32, bytes: &[u8]| {
+            let instrs =
+                iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                    .iter()
+                    .map(|iced| crate::Instr {
+                        ip: crate::IP::Flat(iced.ip32()),
+                        iced,
+                        hint: None,
+                    })
+                    .collect();
+            crate::Block {
+                name: None,
+                ty: crate::BlockType::Instrs(instrs),
+            }
+        };
+        // add eax,1 @0x1000; jmp 0x2000 (rel = 0x2000 - 0x1008)
+        let a: &[u8] = &[0x83, 0xc0, 0x01, 0xe9, 0xf8, 0x0f, 0x00, 0x00];
+        // B @0x2000: mov ebx,1; jmp 0x2000 — reads no flags.
+        let b_nop: &[u8] = &[0xbb, 0x01, 0x00, 0x00, 0x00, 0xe9, 0xf6, 0xff, 0xff, 0xff];
+        // B' @0x2000: jbe 0x2000 (self-loop); 0x2002: nop; jmp 0x2000 — B'
+        // reads CF|ZF, so A's add is live.
+        let b_jbe: &[u8] = &[0x76, 0xfe];
+        let d: &[u8] = &[0x90, 0xe9, 0xf8, 0xff, 0xff, 0xff];
+        for (b, want) in [
+            (b_nop, "wrapping_add(0x1u32)"),
+            (b_jbe, "add(ctx.cpu.regs.eax, 0x1u32, &mut ctx.cpu.flags)"),
+        ] {
+            let mut blocks = std::collections::HashMap::new();
+            blocks.insert(0x1000, mk(0x1000, a));
+            blocks.insert(0x2000, mk(0x2000, b));
+            blocks.insert(0x2002, mk(0x2002, d));
+            let state = crate::State {
+                module: crate::Module::Windows(crate::WindowsModule::default()),
+                blocks,
+                ..Default::default()
+            };
+            let mut codegen = super::CodeGen::new(&state, false);
+            codegen.gen_block(&state.blocks[&0x1000]);
+            assert!(
+                codegen.buf.contains(want),
+                "want {want:?} in {:?}",
+                codegen.buf
+            );
+        }
     }
 
     #[test]
