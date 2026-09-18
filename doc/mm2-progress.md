@@ -152,6 +152,24 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 same-state draw merging at submit: What: `submit_cmd`
+  holds the newest draw in a thread-local `PENDING_DRAW` and merges the
+  next draw into it when `RastTargets` and the z/rt bindings compare
+  equal (~54% of in-race draws merge — probe counted 821425/1534000);
+  `close_pending` runs inside `flush_raster` and before non-draw
+  commands, so every observer still sees submission order. Merged tris
+  append in order, `cls_tris` is rebucketed, min/max_y unioned, emptied
+  buffers recycle into the pools. Repro: London roam 80 s idle machine
+  -> in-race ~130-136 flips/s; flip drains ~285 cmds (~1.5-1.7e9
+  ns/5s, down ~15%) vs ~670 cmds before; frame dump 4237 colors.
+  `merged_draws_render_in_submission_order_around_fills` proves a
+  merged queue renders the serial sequence bit-for-bit. `Memory::
+  try_write`'s THESEUS_WATCH_VAL block moved behind a #[cold] boundary
+  so the hot path stays inlineable (noise-level, kept for hygiene).
+  Change: `win32/winapi/src/ddraw/d3d7.rs`, `runtime/src/memory.rs`.
+  Check: `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build
+  mm2, whitespace)`. Next: drain ~30%, submit ~12%, guest ~45%; the
+  remaining large lever is generated-code call/memory overhead.
 - 2026-09-18 per-cmd tri buckets by residue class: What: `DrawCmd`
   gains `cls_tris`/`cls_off` from `bucket_tris` (built at enqueue from
   each tri's exact `class_mask`); a claimed class walks only its bucket

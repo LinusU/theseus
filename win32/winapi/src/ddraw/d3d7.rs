@@ -243,6 +243,7 @@ pub struct D3DVIEWPORT7 {
     zerocopy::IntoBytes,
     zerocopy::Immutable,
     zerocopy::KnownLayout,
+    PartialEq,
 )]
 pub struct D3DMATERIAL7 {
     pub diffuse: [f32; 4],
@@ -1380,8 +1381,8 @@ pub mod IDirect3DDevice7 {
                 }
             }
             let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
-            push_cmd(
-                ctx,
+            submit_cmd(
+                &mut ctx.memory,
                 DrawCmd {
                     this,
                     prim: 0,
@@ -2664,7 +2665,7 @@ fn project_clip(v: &ClipVertex, vp: &(f32, f32, f32, f32, f32, f32, bool)) -> Op
 /// direction are transformed to view space once per draw; colors keep
 /// their three color channels (the fourth, unused by the lighting
 /// model, is dropped).
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 struct LitLight {
     kind: u32,
     diffuse: [f32; 3],
@@ -2693,6 +2694,7 @@ struct LitLight {
 /// draws carry baked vertex color that must pass through untouched.
 /// The light list is a fixed array — MM2 enables at most three — so a
 /// hot-path draw does not allocate per call.
+#[derive(Default, PartialEq)]
 struct Lighting {
     ambient: [f32; 4],
     material: D3DMATERIAL7,
@@ -4858,7 +4860,7 @@ fn draw_strided(
 /// The resolved draw-call inputs the pixel loops need: render target and
 /// z-buffer addresses, bound texture, filter and blend state, transform
 /// and lighting. One snapshot lives in each queued `DrawCmd`.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct RastTargets {
     rt_surface: u32,
     rt_addr: u32,
@@ -5020,6 +5022,13 @@ thread_local! {
     /// back when `flush_raster` reclaims it.
     static TRI_VERT_POOL: RefCell<Vec<Vec<TriSetup>>> = const { RefCell::new(Vec::new()) };
     static SEG_VERT_POOL: RefCell<Vec<Vec<[RhwVertex; 2]>>> = const { RefCell::new(Vec::new()) };
+    /// The newest queued draw, held back one submission so a following
+    /// draw with identical render state can merge into it instead of
+    /// paying the per-command queue cost (~54% of in-race draws merge).
+    /// Every drain point must close it via `close_pending` first — the
+    /// pending command's hazard spans are registered when it's built,
+    /// so visibility checks see it even while it sits here.
+    static PENDING_DRAW: RefCell<Option<DrawCmd>> = const { RefCell::new(None) };
 }
 
 /// Bound on how many buffers each pool keeps — a flush usually drains a
@@ -6035,7 +6044,60 @@ fn rasterize(
             }
         }
     }
-    push_cmd(ctx, cmd);
+    submit_cmd(&mut ctx.memory, cmd);
+}
+
+/// Bound on a merged command's tri count — bounds `bucket_tris` rebuilds
+/// and keeps one command from becoming a serial bottleneck per class.
+const MERGE_TRI_CAP: usize = 1024;
+
+/// Push the held-back draw into the queue if one is waiting. Called by
+/// every surface-observation point (inside `flush_raster`) and before a
+/// non-draw command so queue order stays submission order.
+fn close_pending(mem: &mut Memory) {
+    let p = PENDING_DRAW.with(|d| d.borrow_mut().take());
+    if let Some(cmd) = p {
+        push_cmd(mem, cmd);
+    }
+}
+
+/// Route a finished command into the queue: draws with identical
+/// render targets and z-buffer bindings merge into the pending command
+/// (their spans were registered at build, so hazard checks already see
+/// them); anything else closes the pending draw and is pushed directly.
+fn submit_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
+    if cmd.fill.is_none() {
+        // The pending slot is taken out (not borrowed) while pushing so
+        // a queue-cap flush inside push_cmd can reenter close_pending.
+        let mut p_opt = PENDING_DRAW.with(|d| d.borrow_mut().take());
+        if let Some(p) = p_opt.as_mut()
+            && p.fill.is_none()
+            && p.tris.len() + cmd.tris.len() <= MERGE_TRI_CAP
+            && p.t == cmd.t
+            && p.zbuf_addr == cmd.zbuf_addr
+            && p.stride == cmd.stride
+            && p.zstride == cmd.zstride
+            && p.zbuf_mask == cmd.zbuf_mask
+        {
+            p.vcount += cmd.vcount;
+            p.min_y = p.min_y.min(cmd.min_y);
+            p.max_y = p.max_y.max(cmd.max_y);
+            p.tris.append(&mut cmd.tris);
+            p.seg_verts.append(&mut cmd.seg_verts);
+            (p.cls_tris, p.cls_off) = bucket_tris(&p.tris);
+            // Hand the drained buffers back to the pools.
+            recycle_verts(&mut cmd);
+            PENDING_DRAW.with(|d| *d.borrow_mut() = p_opt);
+            return;
+        }
+        if let Some(p) = p_opt.take() {
+            push_cmd(mem, p);
+        }
+        PENDING_DRAW.with(|d| *d.borrow_mut() = Some(cmd));
+    } else {
+        close_pending(mem);
+        push_cmd(mem, cmd);
+    }
 }
 
 /// Append `cmd` to the deferred raster queue and wake a worker so it
@@ -6043,19 +6105,19 @@ fn rasterize(
 /// lock-free: write the slot, then publish via a `qlen` release store.
 /// THESEUS_NO_STREAM leaves workers parked until a flush, which is the
 /// old drain-at-flush batching.
-fn push_cmd(ctx: &mut Context, cmd: DrawCmd) {
+fn push_cmd(mem: &mut Memory, cmd: DrawCmd) {
     let pool = raster_pool();
     let mut i = pool.qlen.load(Ordering::Relaxed);
     if i >= QUEUE_CAP {
         // Over-capacity just means an early flush — drains and resets.
-        flush_raster(&mut ctx.memory);
+        flush_raster(mem);
         i = pool.qlen.load(Ordering::Relaxed);
     }
     pool.slots[i].store(Box::into_raw(Box::new(cmd)) as usize, Ordering::Relaxed);
-    let bytes = ctx.memory.bytes.as_ptr() as usize;
+    let bytes = mem.bytes.as_ptr() as usize;
     if pool.bytes.load(Ordering::Relaxed) != bytes {
         pool.bytes.store(bytes, Ordering::Relaxed);
-        pool.nbytes.store(ctx.memory.bytes.len(), Ordering::Relaxed);
+        pool.nbytes.store(mem.bytes.len(), Ordering::Relaxed);
     }
     pool.qlen.store(i + 1, Ordering::Release);
     if !ENV_KNOBS.no_stream {
@@ -6544,6 +6606,9 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
 }
 
 pub(crate) fn flush_raster(mem: &mut Memory) {
+    // The held-back pending draw is part of the queue logically —
+    // anything that observes the queue must see it first.
+    close_pending(mem);
     let m = PixMem::new(mem.bytes);
     let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS) as i32;
     if k <= 1 {
@@ -8832,6 +8897,134 @@ mod tests {
                 .collect();
             panic!("pool drain differs: first diffs at {diffs:x?}");
         }
+    }
+
+    #[test]
+    fn merged_draws_render_in_submission_order_around_fills() {
+        // submit_cmd merges a draw into the pending command when the
+        // render state matches and closes the pending one before a fill
+        // or a different-state draw — the merged queue must render the
+        // same image as the serial sequence draw,draw,fill,draw.
+        const ZBUF: u32 = 0x10_0000;
+        const RT: u32 = 0x18_0000;
+        const RW: u32 = 320;
+        const RH: u32 = 240;
+        let mk_targets = |tex: u32| {
+            let mut t = raster_targets();
+            t.rt_addr = RT;
+            t.rt_width = RW;
+            t.rt_height = RH;
+            t.tex_addr = tex;
+            t.zbuf_addr = ZBUF;
+            t.zbuf_width = RW;
+            t.zbuf_height = RH;
+            t.zbuf_bpp = 2;
+            t.zbuf_mask = 0xffff;
+            t.zenable = 1;
+            t.zwrite = 1;
+            t.zfunc = 4;
+            t
+        };
+        let mk_cmd = |tex: u32, y0: f32, y1: f32| {
+            let t = mk_targets(tex);
+            let v = |x: f32, y: f32| RhwVertex {
+                x,
+                y,
+                z: 0.5,
+                w: 1.0,
+                diffuse: 0xff22_ee99,
+                specular: 0,
+                u: 0.0,
+                v: 0.0,
+                u_w: 0.0,
+                v_w: 0.0,
+            };
+            let tris: Vec<TriSetup> = [[v(10.0, y0), v(300.0, y0), v(300.0, y1)]]
+                .iter()
+                .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
+                .collect();
+            let (min_y, max_y) = row_range(&tris, &[], RH);
+            let (cls_tris, cls_off) = bucket_tris(&tris);
+            DrawCmd {
+                this: 0,
+                prim: 4,
+                fvf: 0x1c4,
+                vcount: 3,
+                t: Box::new(t),
+                zbuf_addr: ZBUF,
+                zbuf_mask: 0xffff,
+                zstride: RW * 2,
+                stride: RW * 2,
+                tris,
+                seg_verts: Vec::new(),
+                cls_tris,
+                cls_off,
+                fill: None,
+                min_y,
+                max_y,
+                pixels_written: AtomicU32::new(0),
+                last_color: AtomicU32::new(0),
+                probe_hit: AtomicBool::new(false),
+                probe_miss: AtomicBool::new(false),
+            }
+        };
+        let fill_cmd = || DrawCmd {
+            this: 0,
+            prim: 0,
+            fvf: 0,
+            vcount: 0,
+            t: Box::default(),
+            zbuf_addr: 0,
+            zbuf_mask: 0,
+            zstride: 0,
+            stride: 0,
+            tris: Vec::new(),
+            seg_verts: Vec::new(),
+            cls_tris: Vec::new(),
+            cls_off: [0; 33],
+            fill: Some(vec![FillJob {
+                addr: ZBUF,
+                pitch: RW * 2,
+                row_bytes: RW * 2,
+                rows: RH,
+                mode: FillMode::Pat {
+                    pat: [0x41; 8],
+                    plen: 2,
+                },
+            }]),
+            min_y: 0,
+            max_y: RH as i32,
+            pixels_written: AtomicU32::new(0),
+            last_color: AtomicU32::new(0),
+            probe_hit: AtomicBool::new(false),
+            probe_miss: AtomicBool::new(false),
+        };
+        let mut mem_a = Memory::leak_new(0x20_0000);
+        let mut mem_b = Memory::leak_new(0x20_0000);
+        for i in (0..0x20_0000u32).step_by(4) {
+            mem_a.write::<u32>(i, 0x5151_5151);
+            mem_b.write::<u32>(i, 0x5151_5151);
+        }
+        // Serial reference: A, B, fill, C — where B differs only in rows
+        // from A (merges) and C has a different texture (does not).
+        let c1 = mk_cmd(0, 0.0, 60.0);
+        let c2 = mk_cmd(0, 120.0, 180.0);
+        let fc = fill_cmd();
+        let c3 = mk_cmd(0x2_0000, 200.0, 230.0);
+        for c in [c1, c2, fc, c3] {
+            render_band_sel(&c, PixMem::new(&mem_b.bytes[..]), -1, true);
+        }
+        // Queued path: B merges into pending A; the fill closes and
+        // follows it; C keeps a different state and stays separate.
+        submit_cmd(&mut mem_a, mk_cmd(0, 0.0, 60.0));
+        submit_cmd(&mut mem_a, mk_cmd(0, 120.0, 180.0));
+        submit_cmd(&mut mem_a, fill_cmd());
+        submit_cmd(&mut mem_a, mk_cmd(0x2_0000, 200.0, 230.0));
+        flush_raster(&mut mem_a);
+        assert!(
+            mem_a.bytes[..] == mem_b.bytes[..],
+            "merged queue output differs from the serial sequence"
+        );
     }
 
     #[test]

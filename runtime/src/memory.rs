@@ -159,11 +159,19 @@ impl<'a> Memory<'a> {
         if ok && self.watch != 0 && start <= self.watch as usize && (self.watch as usize) < end {
             self.watch_log(start, end);
         }
-        if ok
-            && self.watch_val != 0
-            && size == 4
-            && u32::from_le_bytes(self.bytes[start..end].try_into().unwrap()) == self.watch_val
-        {
+        if ok && self.watch_val != 0 && size == 4 {
+            self.watch_val_log(start, end);
+        }
+        ok
+    }
+
+    /// Cold `THESEUS_WATCH_VAL` hit path, kept out of line so `try_write`
+    /// stays small enough to inline at every generated store site.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn watch_val_log(&self, start: usize, end: usize) {
+        if u32::from_le_bytes(self.bytes[start..end].try_into().unwrap()) == self.watch_val {
             log::warn!(
                 "watchval {:#x} written to {:#x} (caller {})",
                 self.watch_val,
@@ -171,7 +179,6 @@ impl<'a> Memory<'a> {
                 std::panic::Location::caller()
             );
         }
-        ok
     }
 
     /// Cold `THESEUS_WATCH_MEM` hit path.
