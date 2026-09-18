@@ -347,6 +347,11 @@ pub struct CodeGen<'a> {
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
+    /// True while emitting an instruction whose arithmetic flag writes are
+    /// provably dead — overwritten before any read within the block.
+    /// Emission sites with a flag-free form check this to skip the flag
+    /// computation; everything else emits the eager form unchanged.
+    flags_dead: bool,
     /// Output buffer.
     buf: String,
 }
@@ -359,6 +364,7 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             trace,
             unknown: Default::default(),
+            flags_dead: false,
             buf: Default::default(),
         }
     }
@@ -404,6 +410,31 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Per-instruction dead-flags marks for a block: instruction i's
+    /// arithmetic-flag writes are provably unread when every flag bit it
+    /// modifies is overwritten before any flag read, all within the block.
+    /// Successors may read anything, so flags are all-live at block end.
+    /// Ops that read flags (adc/sbb/cmpxchg/...) are never marked: their
+    /// emitted code reads `ctx.cpu.flags` even when its writes are dead.
+    fn flag_dead_marks(instrs: &[Instr]) -> Vec<bool> {
+        use iced_x86::RflagsBits;
+        const TRACKED: u32 = RflagsBits::CF
+            | RflagsBits::PF
+            | RflagsBits::AF
+            | RflagsBits::ZF
+            | RflagsBits::SF
+            | RflagsBits::OF;
+        let mut live = TRACKED;
+        let mut dead = vec![false; instrs.len()];
+        for (i, instr) in instrs.iter().enumerate().rev() {
+            let w = instr.iced.rflags_modified() & TRACKED;
+            let r = instr.iced.rflags_read() & TRACKED;
+            dead[i] = r == 0 && w != 0 && (w & live) == 0;
+            live = (live & !w) | r;
+        }
+        dead
+    }
+
     fn gen_block(&mut self, block: &Block) {
         match &block.ty {
             BlockType::Instrs(instrs) => {
@@ -412,7 +443,9 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                for instr in instrs {
+                let flag_dead = Self::flag_dead_marks(instrs);
+                for (instr, &dead) in instrs.iter().zip(&flag_dead) {
+                    self.flags_dead = dead;
                     if self.trace {
                         match self.module {
                             Module::DOS(_) => {
@@ -3445,6 +3478,69 @@ mod tests {
                 codegen.buf
             );
         }
+    }
+
+    #[test]
+    fn dead_flag_writes_emit_plain_ops() {
+        // add eax,1; add ecx,2; jz $ — the first add's flags are shadowed by
+        // the second before jz reads ZF, so only it is marked dead.
+        let bytes = [0x83u8, 0xc0, 0x01, 0x83, 0xc1, 0x02, 0x74, 0x00];
+        let mut decoder =
+            iced_x86::Decoder::with_ip(32, &bytes, 0x1000, iced_x86::DecoderOptions::NONE);
+        let instrs: Vec<crate::Instr> = decoder
+            .iter()
+            .map(|iced| crate::Instr {
+                ip: crate::IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        let dead = super::CodeGen::flag_dead_marks(&instrs);
+        assert_eq!(dead, [true, false, false]);
+
+        let state = crate::State {
+            module: crate::Module::Windows(crate::WindowsModule::default()),
+            ..Default::default()
+        };
+        let mut codegen = super::CodeGen::new(&state, false);
+        codegen.flags_dead = true;
+        codegen.gen_instr(&instrs[0]).unwrap();
+        assert!(
+            codegen.buf.contains("wrapping_add(0x1u32)"),
+            "want flag-free add in {:?}",
+            codegen.buf
+        );
+        codegen.buf.clear();
+        codegen.flags_dead = false;
+        codegen.gen_instr(&instrs[1]).unwrap();
+        assert!(
+            codegen
+                .buf
+                .contains("add(ctx.cpu.regs.ecx, 0x2u32, &mut ctx.cpu.flags)"),
+            "want flagged add in {:?}",
+            codegen.buf
+        );
+
+        // cmp whose flags are dead still evaluates both operands but drops
+        // the flag computation.
+        codegen.buf.clear();
+        codegen.flags_dead = true;
+        let bytes = [0x39u8, 0xd8]; // cmp eax,ebx
+        let mut decoder =
+            iced_x86::Decoder::with_ip(32, &bytes, 0x1000, iced_x86::DecoderOptions::NONE);
+        let cmp = crate::Instr {
+            ip: crate::IP::Flat(0x1000),
+            iced: decoder.decode(),
+            hint: None,
+        };
+        codegen.gen_instr(&cmp).unwrap();
+        assert!(
+            codegen
+                .buf
+                .contains("let _ = (ctx.cpu.regs.eax).wrapping_sub(ctx.cpu.regs.ebx);"),
+            "want dead cmp as wrapping_sub in {:?}",
+            codegen.buf
+        );
     }
 
     #[test]

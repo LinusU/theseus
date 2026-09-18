@@ -1134,6 +1134,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 tc: block-local dead-flag elision: What: every generated
+  add/sub/and/or/xor/inc/dec/neg/cmp/test computed all six EFLAGS bits
+  (~30 instrs) even when a later op overwrote them unread. gen_block
+  now runs a backward liveness pass over iced's rflags_modified/read
+  masks (conservatively all-live at block exit; flag-readers like
+  adc/sbb are never marked) and emission sites with trivial flag-free
+  forms emit the plain Rust op — ~20k elisions across the generated
+  code, operand-evaluation side effects preserved for dead cmp/test.
+  Repro: same London roam -> in-race ~94 flips/s (noise band ~90-96);
+  frame dump verified visually correct. New test
+  dead_flag_writes_emit_plain_ops pins marks+emission. Failed
+  experiment along the way: #[inline] on ctx.je/push32/pop32/ret32/
+  call32/indirect measured neutral (~88-90.6) while doubling fast
+  build time to ~2m — reverted, not kept. Change:
+  `tc/src/codegen/{mod,math,misc}.rs`. Check: `check.sh: OK (fmt 3
+  files, clippy+test tc, translate, build mm2, whitespace)`. Next:
+  inter-block flag liveness over the gathered block graph could elide
+  the block-tail writes too; shifts/multiplies still eager.
 - 2026-09-18 per-draw FVF offset hoist: What: `read_clip_vertex`
   recomputed `fvf_offsets` and `light_vertex` recomputed the normal
   offset for every vertex — both are draw-invariant, so `rasterize`

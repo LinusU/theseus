@@ -57,14 +57,22 @@ impl<'a> CodeGen<'a> {
             Cmp => {
                 let op0 = self.get_op(instr, 0);
                 let op1 = self.get_op(instr, 1);
-                self.line(format!("sub({op0}, {op1}, &mut ctx.cpu.flags);"));
+                if self.flags_dead {
+                    // Flags provably unread: keep operand evaluation (the
+                    // memory read side effects) and drop the flag math.
+                    self.line(format!("let _ = ({op0}).wrapping_sub({op1});"));
+                } else {
+                    self.line(format!("sub({op0}, {op1}, &mut ctx.cpu.flags);"));
+                }
             }
             Test => {
-                self.line(format!(
-                    "and({}, {}, &mut ctx.cpu.flags);",
-                    self.get_op(instr, 0),
-                    self.get_op(instr, 1)
-                ));
+                let op0 = self.get_op(instr, 0);
+                let op1 = self.get_op(instr, 1);
+                if self.flags_dead {
+                    self.line(format!("let _ = ({op0}) & ({op1});"));
+                } else {
+                    self.line(format!("and({op0}, {op1}, &mut ctx.cpu.flags);"));
+                }
             }
 
             Lea => {

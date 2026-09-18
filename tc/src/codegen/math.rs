@@ -27,11 +27,22 @@ impl<'a> CodeGen<'a> {
                 };
                 let op0 = self.get_op(instr, 0);
                 let op1 = self.get_op(instr, 1);
-                self.line(self.set_op(
-                    instr,
-                    0,
-                    format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)"),
-                ));
+                // When this op's flag writes are provably dead the plain
+                // Rust operator is enough — the helpers only differ in the
+                // flag computation.
+                let expr = if self.flags_dead {
+                    match func.as_str() {
+                        "add" => format!("({op0}).wrapping_add({op1})"),
+                        "sub" => format!("({op0}).wrapping_sub({op1})"),
+                        "and" => format!("({op0}) & ({op1})"),
+                        "or" => format!("({op0}) | ({op1})"),
+                        "xor" => format!("({op0}) ^ ({op1})"),
+                        _ => format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)"),
+                    }
+                } else {
+                    format!("{func}({op0}, {op1}, &mut ctx.cpu.flags)")
+                };
+                self.line(self.set_op(instr, 0, expr));
             }
 
             Adc => {
@@ -203,18 +214,30 @@ impl<'a> CodeGen<'a> {
             Neg => self.line(self.set_op(
                 instr,
                 0,
-                format!("neg({}, &mut ctx.cpu.flags)", self.get_op(instr, 0)),
+                if self.flags_dead {
+                    format!("({}).wrapping_neg()", self.get_op(instr, 0))
+                } else {
+                    format!("neg({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
+                },
             )),
 
             Dec => self.line(self.set_op(
                 instr,
                 0,
-                format!("dec({}, &mut ctx.cpu.flags)", self.get_op(instr, 0)),
+                if self.flags_dead {
+                    format!("({}).wrapping_sub(1)", self.get_op(instr, 0))
+                } else {
+                    format!("dec({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
+                },
             )),
             Inc => self.line(self.set_op(
                 instr,
                 0,
-                format!("inc({}, &mut ctx.cpu.flags)", self.get_op(instr, 0)),
+                if self.flags_dead {
+                    format!("({}).wrapping_add(1)", self.get_op(instr, 0))
+                } else {
+                    format!("inc({}, &mut ctx.cpu.flags)", self.get_op(instr, 0))
+                },
             )),
 
             _ => return false,
