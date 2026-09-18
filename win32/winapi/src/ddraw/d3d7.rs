@@ -6543,8 +6543,11 @@ const MERGE_TRI_CAP: usize = 1024;
 fn close_pending(mem: &mut Memory) {
     let p = PENDING_DRAW.with(|d| d.borrow_mut().take());
     if let Some(cmd) = p {
-        PENDING_ACTIVE.store(false, Ordering::Relaxed);
+        // Clear ACTIVE only after the push publishes: the flush_raster
+        // fast path tests qlen==0 && !PENDING_ACTIVE — clearing first
+        // would open a window where a mid-push draw looks invisible.
         push_cmd(mem, cmd);
+        PENDING_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -7264,6 +7267,20 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
 }
 
 pub(crate) fn flush_raster(mem: &mut Memory) {
+    // Fast path: no producer job in flight and nothing queued means the
+    // queue already reflects every submitted draw — the whole
+    // barrier/drain round-trip is a no-op. Blt/Lock hazard flushes fire
+    // thousands of times a second; without this they each pay a
+    // producer_barrier wait (a mid-expand draw) for nothing.
+    // DONE==SEQ is stable once true (the producer only raises DONE, and
+    // the emulation thread — the only ProdJob sender — is in this call),
+    // and it implies PENDING_ACTIVE can't be set by a finished job.
+    if PEND_DONE.load(Ordering::Acquire) == PEND_SEQ.load(Ordering::Acquire)
+        && raster_pool().qlen.load(Ordering::Acquire) == 0
+        && !PENDING_ACTIVE.load(Ordering::Acquire)
+    {
+        return;
+    }
     // Draws still expanding on the producer are part of the queue
     // logically — anything that observes the queue must see them first.
     producer_barrier();

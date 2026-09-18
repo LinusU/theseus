@@ -1892,3 +1892,29 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
   main-thread remainder is guest code + flip drain; next lever is
   runtime dispatch (`call32_x86`/`ret32` shadow stack).
+- 2026-09-18 flush fast path + pending-draw ordering: What:
+  `flush_raster` now returns without `producer_barrier` when nothing is
+  in flight (`PEND_DONE==PEND_SEQ`), the queue is empty, and no pending
+  draw is held — the ~5.6k/s BltFast/Lock hazard flushes against an
+  idle pipeline skip the barrier round-trip. Required ordering fix:
+  `close_pending` now clears `PENDING_ACTIVE` only *after* `push_cmd`
+  publishes (it previously cleared first — a reader could see
+  `qlen==0 && !ACTIVE` mid-push). Ruled out by measurement this pass:
+  NEON texel decode replacing the 1 MB `TEXEL_DECODE` LUT (microbench
+  103.3 vs 102.7 ms/iter — the LUT stays cache-resident), QoS pin to
+  performance cores (51k vs 52k — no E-core starvation), `ret32` shadow
+  stack (`indirect` <1% of samples). Profiling note: `run_rows` is
+  ~45% of all CPU and already lane-masked/chunk-early-out/raw-load
+  optimized; main ≈ 60% guest + ~30% flip drain tail. Methodology fix:
+  `VAR=x cmd &` puts a subshell PID in `$!` — `kill $!` orphans the
+  real mm2; use `pkill -x mm2`. Strays at ~170% CPU each polluted
+  several earlier benchmarks. Repro: London roam 90 s ->
+  `RPL[52920]/[51120]/[51240]` ≈51.7k vs 52k clean baseline — neutral
+  in-race (the queue is rarely empty mid-burst), but the fast path
+  covers menu/idle phases and the ordering fix is a real correctness
+  improvement. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`; 275 winapi tests pass. Next: the remaining
+  ~30%-of-main flip drain tail needs deferred present (queue a
+  stage-copy job, present one frame late) — real but a large, risky
+  ring-reclaim redesign; alternatively accept the plateau.
