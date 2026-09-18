@@ -60,13 +60,18 @@ pub struct BlockCache {
 
 impl BlockCache {
     // 64 slots thrash on MM2's vtable-heavy call sites (indirect_slow was
-    // ~1.3% of a race-phase profile); 1024 keeps the probe to a few
-    // instructions while holding far more working targets.
-    const SIZE: usize = 1024;
+    // ~1.3% of a race-phase profile); ~935 distinct targets make 1024
+    // ~91% full — conflict misses dominate. 2048 halves the load factor
+    // while keeping the probe to a few instructions.
+    const SIZE: usize = 2048;
 
     #[inline]
     fn slot(addr: u32) -> usize {
-        addr as usize & (Self::SIZE - 1)
+        // Code addresses are >=4-aligned, so `addr & (SIZE-1)` would
+        // leave the low two bits of every bucket index always zero —
+        // only a quarter of the table would ever be used. Shift the
+        // dead bits off first so all SIZE slots can hit.
+        (addr as usize >> 2) & (Self::SIZE - 1)
     }
 
     #[inline]

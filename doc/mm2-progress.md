@@ -181,6 +181,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   build mm2, whitespace)`. Next: reg-field reloads after guest
   stores (same aliasing problem, would need hoisted regs),
   `indirect` slot hashing, cpu_loop on ret edges.
+- 2026-09-18 BlockCache: dead low bits + 2048 slots: What:
+  `slot()` hashed `addr & (SIZE-1)`, but code addresses are
+  >=4-aligned so the low two bits were always zero — a quarter of
+  the table never used. Now `(addr>>2) & (SIZE-1)`; SIZE 1024->2048
+  since ~935 distinct indirect targets made the old table ~91% full
+  (conflict misses dominate at that load). Repro: idle-menu flip
+  rate 3900-4400/s vs 4440-4880/s — inside run noise (expected
+  effect ~0.5% of indirect_slow's ~1%); kept on principle, not on
+  measured delta. 282840 flips / 30s smoke clean. Change:
+  `runtime/src/machine.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test runtime, build mm2, whitespace)`. Next: reg-field
+  reloads after guest stores; `cpu_loop` trampoline on ret edges;
+  `dispatch_job` per-draw channel cost.
 - 2026-09-18 memory: cold self-less diagnostics unblock field caching:
   What: `null_ptr`/`read_oob`/`write_oob` took `&self`/`&mut self`, so
   the opaque calls could (in LLVM's view) write the `bytes`/`len`
