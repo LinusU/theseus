@@ -1498,7 +1498,7 @@ pub mod IDirect3DDevice7 {
                     prim: 0,
                     fvf: 0,
                     vcount: 0,
-                    t: Box::default(),
+                    t: RastTargets::default(),
                     zbuf_addr: 0,
                     zbuf_mask: 0,
                     zstride: 0,
@@ -5162,7 +5162,7 @@ struct DrawCmd {
     prim: u32,
     fvf: u32,
     vcount: u32,
-    t: Box<RastTargets>,
+    t: RastTargets,
     zbuf_addr: u32,
     zbuf_mask: u32,
     zstride: u32,
@@ -6161,7 +6161,7 @@ fn rasterize(
         prim: dptPrimitiveType,
         fvf: dwVertexTypeDesc,
         vcount: dwVertexCount,
-        t: Box::new(t),
+        t,
         zbuf_addr,
         zbuf_mask,
         zstride,
@@ -6276,6 +6276,15 @@ fn submit_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
     }
 }
 
+// Reclaimed `DrawCmd` boxes — the queue allocates and frees one per
+// draw; reusing the box skips the allocator. Both ends run on the
+// emulation thread, so a thread-local suffices.
+thread_local! {
+    static CMD_BOX_POOL: std::cell::RefCell<Vec<*mut DrawCmd>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
 /// Append `cmd` to the deferred raster queue and wake a worker so it
 /// streams while the guest keeps executing — the append itself is
 /// lock-free: write the slot, then publish via a `qlen` release store.
@@ -6295,7 +6304,17 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
         flush_raster(mem);
         i = pool.qlen.load(Ordering::Relaxed);
     }
-    pool.slots[i].store(Box::into_raw(Box::new(cmd)) as usize, Ordering::Relaxed);
+    let b = match CMD_BOX_POOL.with(|p| p.borrow_mut().pop()) {
+        // SAFETY: pooled boxes came from `Box::into_raw` below; reuse
+        // overwrites the drained contents before publishing.
+        Some(p) => {
+            let mut b = unsafe { Box::from_raw(p) };
+            *b = cmd;
+            b
+        }
+        None => Box::new(cmd),
+    };
+    pool.slots[i].store(Box::into_raw(b) as usize, Ordering::Relaxed);
     let bytes = mem.bytes.as_ptr() as usize;
     if pool.bytes.load(Ordering::Relaxed) != bytes {
         pool.bytes.store(bytes, Ordering::Relaxed);
@@ -6822,6 +6841,12 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
             let mut b = unsafe { Box::from_raw(p) };
             finish_draw(&b);
             recycle_verts(&mut b);
+            CMD_BOX_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < QUEUE_CAP {
+                    pool.push(Box::into_raw(b));
+                }
+            });
         }
         return;
     }
@@ -6905,6 +6930,13 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         let mut b = unsafe { Box::from_raw(p) };
         finish_draw(&b);
         recycle_verts(&mut b);
+        // Return the drained box to the pool for the next draw.
+        CMD_BOX_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < QUEUE_CAP {
+                pool.push(Box::into_raw(b));
+            }
+        });
     }
 }
 
@@ -7098,7 +7130,7 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         render_fill(jobs, m, slot);
         return;
     }
-    let t = &*cmd.t;
+    let t = &cmd.t;
     // Whole-command residue test: if this class owns no scanline inside
     // the draw's row range, nothing below can write a pixel — skipping
     // here keeps the walk over every queued command cheap even when a
@@ -8525,7 +8557,7 @@ mod tests {
             prim: 4,
             fvf: 0x1c4,
             vcount: 3,
-            t: Box::new(t),
+            t,
             zbuf_addr: 0,
             zbuf_mask: 0,
             zstride: 0,
@@ -8637,7 +8669,7 @@ mod tests {
             prim: 4,
             fvf: 0x1c4,
             vcount: 3,
-            t: Box::new(t),
+            t,
             zbuf_addr: ZBUF,
             zbuf_mask: 0xffff,
             zstride: RW * 2,
@@ -8794,7 +8826,7 @@ mod tests {
                 prim: 4,
                 fvf: 0x1c4,
                 vcount: 3,
-                t: Box::new(t),
+                t,
                 zbuf_addr: zb,
                 zbuf_mask: zmask,
                 zstride: RW * 2,
@@ -8976,7 +9008,7 @@ mod tests {
                     prim: 0,
                     fvf: 0,
                     vcount: 0,
-                    t: Box::default(),
+                    t: RastTargets::default(),
                     zbuf_addr: 0,
                     zbuf_mask: 0,
                     zstride: 0,
@@ -9081,7 +9113,7 @@ mod tests {
                 prim: 4,
                 fvf: 0x1c4,
                 vcount: 3,
-                t: Box::new(t),
+                t,
                 zbuf_addr: zb,
                 zbuf_mask: 0xffff,
                 zstride: RW * 2,
@@ -9187,7 +9219,7 @@ mod tests {
                 prim: 4,
                 fvf: 0x1c4,
                 vcount: 3,
-                t: Box::new(t),
+                t,
                 zbuf_addr: ZBUF,
                 zbuf_mask: 0xffff,
                 zstride: RW * 2,
@@ -9210,7 +9242,7 @@ mod tests {
             prim: 0,
             fvf: 0,
             vcount: 0,
-            t: Box::default(),
+            t: RastTargets::default(),
             zbuf_addr: 0,
             zbuf_mask: 0,
             zstride: 0,

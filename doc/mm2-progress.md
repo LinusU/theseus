@@ -152,6 +152,16 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 inline `RastTargets` + pooled `DrawCmd` boxes: What:
+  `DrawCmd.t` is now an inline `RastTargets` (already Default+PartialEq)
+  — killing the per-draw ~300B box — and the `DrawCmd` box itself comes
+  from a thread-local pool drained at flush (`CMD_BOX_POOL`), so a draw
+  costs zero heap traffic. Repro: London roam 90 s -> 45720/45600 flips
+  (band ~40-54k). 59 ddraw tests pass incl. bit-for-bit. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: kernel is down to
+  bit-exactness-bound math; remaining fat is submit-side `rasterize`
+  field assembly and `tri_setup` (~2%).
 - 2026-09-18 NEON-vs-scalar pixel counters under FLUSH_PROF: What:
   `neon_px`/`scalar_px` atomics (gated on `THESEUS_FLUSH_PROF`, reported
   in the flushprof line) measure which path emits pixels. Repro:
