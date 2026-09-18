@@ -1,45 +1,45 @@
 pub trait Int:
     num_traits::PrimInt + num_traits::ops::overflowing::OverflowingSub + num_traits::WrappingAdd
 {
-    fn bits() -> usize;
+    /// Bit width of the integer type. An associated const rather than a
+    /// method: a concrete `fn bits()` in the runtime crate compiles to an
+    /// out-of-line call when instantiated from generated code.
+    const BITS: usize;
+
     fn low_byte(&self) -> u8;
 
     fn high_bit(&self) -> Self {
-        *self >> (Self::bits() - 1)
+        *self >> (Self::BITS - 1)
     }
 }
 
 impl Int for u64 {
-    fn bits() -> usize {
-        64
-    }
+    const BITS: usize = 64;
+    #[inline]
     fn low_byte(&self) -> u8 {
         *self as u8
     }
 }
 
 impl Int for u32 {
-    fn bits() -> usize {
-        32
-    }
+    const BITS: usize = 32;
+    #[inline]
     fn low_byte(&self) -> u8 {
         *self as u8
     }
 }
 
 impl Int for u16 {
-    fn bits() -> usize {
-        16
-    }
+    const BITS: usize = 16;
+    #[inline]
     fn low_byte(&self) -> u8 {
         *self as u8
     }
 }
 
 impl Int for u8 {
-    fn bits() -> usize {
-        8
-    }
+    const BITS: usize = 8;
+    #[inline]
     fn low_byte(&self) -> u8 {
         *self
     }

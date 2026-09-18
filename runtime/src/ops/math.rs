@@ -52,7 +52,7 @@ pub fn bsr<I: Int>(x: I, flags: &mut Flags) -> Option<I> {
         return None;
     }
     flags.remove(Flags::ZF);
-    Some(I::from(I::bits() as u32 - 1 - x.leading_zeros()).unwrap())
+    Some(I::from(I::BITS as u32 - 1 - x.leading_zeros()).unwrap())
 }
 
 pub fn addc<I: Int>(x: I, y: I, z: I, flags: &mut Flags) -> I {
@@ -139,7 +139,7 @@ pub fn xor<I: Int>(x: I, y: I, flags: &mut Flags) -> I {
 /// e.g. x as u32 for the 16-bit mul, so there is enough space in the result.
 pub fn mul<I: Int>(x: I, y: I, flags: &mut Flags) -> I {
     let res = x.mul(y);
-    let tophalf = res.shr(I::bits() / 2);
+    let tophalf = res.shr(I::BITS / 2);
     flags.set(Flags::OF, !tophalf.is_zero());
     flags.set(Flags::CF, !tophalf.is_zero());
     res

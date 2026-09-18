@@ -1349,3 +1349,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   7 files, clippy+test runtime tc, translate, build mm2, whitespace)`.
   Next: `#[inline]`/const for the `Int` helpers, `Memory::read/write`
   fast path, `push32/pop32`, `FPU::*` — the out-of-line leaf calls.
+- 2026-09-18 `Int::BITS` const + inlined `Int` leaf helpers: What:
+  generated flag ops (`sub`/`add`/`and`/`or`/`xor`/`neg`/`sbb`,
+  shifts, `bt*`, `mul`, `bsr`) monomorphize into the mm2 crate, but
+  their inner `Int::bits()`/`low_byte()` calls hit concrete `u8/u16/
+  u32/u64` impls in the runtime crate — out-of-line `bl`s, ~2 per
+  flag-writing instruction. `bits()` is now the associated const
+  `Int::BITS` (resolved at monomorphization — `x >> (BITS-1)`
+  compiles to `lsr #31`), and `low_byte`/`high_bit` are `#[inline]`.
+  `nm` on the new binary shows zero `Int::bits`/`low_byte` symbols;
+  a `cmp`+`jcc` block shrank ~40% and its flag math is now pure
+  `eor`/`lsr`/`csel` chains. Repro (London roam, 160s wall, RPL
+  split at `GAMETYPE: roam`): baseline 52680 total (race phase
+  9960) -> 53760 total (race 10680, +7.2% in-race vs baseline).
+  Change: `runtime/src/ops/{int,bit,math,shift}.rs`. Check:
+  `check.sh: OK (fmt 11 files, clippy+test runtime, build mm2,
+  whitespace)` (same gate run as the following entry; the two were
+  verified together).

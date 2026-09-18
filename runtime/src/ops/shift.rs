@@ -2,8 +2,8 @@ use super::int::Int;
 use crate::Flags;
 
 pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut Flags) -> I {
-    let bits = I::bits() as u8;
-    assert!(I::bits() < 64);
+    let bits = I::BITS as u8;
+    assert!(I::BITS < 64);
     let y = y % 32;
     if y == 0 {
         return x;
@@ -25,7 +25,7 @@ pub fn shl<I: Int + num_traits::WrappingShl>(x: I, y: u8, flags: &mut Flags) -> 
     // same as the CF flag (that is, the top two bits of the original operand were the same) [...]"
     flags.set(
         Flags::OF,
-        x.shr(I::bits() - 1).is_one() ^ (x.shr(I::bits() - 2) & I::one()).is_one(),
+        x.shr(I::BITS - 1).is_one() ^ (x.shr(I::BITS - 2) & I::one()).is_one(),
     );
     flags.set(Flags::ZF, val.is_zero());
     flags.set(Flags::PF, val.low_byte().count_ones().is_multiple_of(2));
@@ -101,18 +101,18 @@ pub fn shrd(x: u32, y: u32, count: u8, flags: &mut Flags) -> u32 {
 }
 
 pub fn shr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
-    assert!(I::bits() < 64);
+    assert!(I::BITS < 64);
     let y = y % 32;
     if y == 0 {
         return x; // Don't affect flags.
     }
 
-    let val = if y < I::bits() as u8 {
+    let val = if y < I::BITS as u8 {
         x >> y as usize
     } else {
         I::zero()
     };
-    let cf = if y <= I::bits() as u8 {
+    let cf = if y <= I::BITS as u8 {
         ((x >> (y - 1) as usize) & I::one()).is_one()
     } else {
         false
@@ -128,7 +128,7 @@ pub fn shr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
 }
 
 pub fn sar<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
-    assert!(I::bits() < 64);
+    assert!(I::BITS < 64);
     let y = y % 32;
     if y == 0 {
         return x;
@@ -137,7 +137,7 @@ pub fn sar<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     // Past the operand width the register is already all sign bits, so each
     // further shift drops a sign bit: CF = the original sign, not zero like
     // the zero-filled shl/shr paths.
-    let cf = if y <= I::bits() as u8 {
+    let cf = if y <= I::BITS as u8 {
         x.shr(y as usize - 1).bitand(I::one()).is_one()
     } else {
         x.high_bit().is_one()
@@ -146,7 +146,7 @@ pub fn sar<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     // Note: OF only defined for 1-bit rotates.
     flags.set(Flags::OF, false);
     // There's a random "u32" type in the num-traits signed_shr signature, so cast here.
-    let result = if y < I::bits() as u8 {
+    let result = if y < I::BITS as u8 {
         x.signed_shr(y as u32)
     } else if x.high_bit().is_one() {
         !I::zero()
@@ -168,7 +168,7 @@ pub fn rol<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     if masked == 0 {
         return x;
     }
-    let result = x.rotate_left((masked % I::bits()) as u32);
+    let result = x.rotate_left((masked % I::BITS) as u32);
     let carry = (result & I::one()).is_one();
     flags.set(Flags::CF, carry);
     // Note: OF only defined for 1-bit rotates.
@@ -183,27 +183,27 @@ pub fn ror<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     if masked == 0 {
         return x;
     }
-    let result = x.rotate_right((masked % I::bits()) as u32);
+    let result = x.rotate_right((masked % I::BITS) as u32);
     flags.set(Flags::CF, result.high_bit().is_one());
     // Note: OF only defined for 1-bit rotates.
     if masked == 1 {
         flags.set(
             Flags::OF,
-            result.high_bit().is_one() ^ ((result >> (I::bits() - 2)) & I::one()).is_one(),
+            result.high_bit().is_one() ^ ((result >> (I::BITS - 2)) & I::one()).is_one(),
         );
     }
     result
 }
 
 pub fn rcl<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
-    assert!(I::bits() < 64);
+    assert!(I::BITS < 64);
     let y = y % 32;
-    let count = y as usize % (I::bits() + 1);
+    let count = y as usize % (I::BITS + 1);
     if count == 0 {
         return x;
     }
 
-    let width = I::bits() + 1;
+    let width = I::BITS + 1;
     let mask = (1u64 << width) - 1;
     let x = (x.to_u64().unwrap() << 1) | u64::from(flags.contains(Flags::CF));
     let x = ((x << count) | (x >> (width - count))) & mask;
@@ -223,7 +223,7 @@ pub fn rcl<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
 }
 
 pub fn rcr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
-    assert!(I::bits() < 64);
+    assert!(I::BITS < 64);
     let y = y % 32;
     // For RCR the SDM evaluates OF before the rotate runs: it is
     // MSB(original operand) XOR the pre-rotate CF, and only for a masked
@@ -234,12 +234,12 @@ pub fn rcr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     } else {
         None
     };
-    let count = y as usize % (I::bits() + 1);
+    let count = y as usize % (I::BITS + 1);
     if count == 0 {
         return x;
     }
 
-    let bits = I::bits();
+    let bits = I::BITS;
     let width = bits + 1;
     let mask = (1u64 << width) - 1;
     let result_mask = (1u64 << bits) - 1;

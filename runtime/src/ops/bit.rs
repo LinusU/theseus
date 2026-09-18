@@ -2,7 +2,7 @@ use super::int::Int;
 use crate::Flags;
 
 fn test_bit<I: Int>(x: I, bit: u32, flags: &mut Flags) -> I {
-    let shift = bit as usize & (I::bits() - 1);
+    let shift = bit as usize & (I::BITS - 1);
     let value = (x >> shift) & I::one();
     flags.set(Flags::CF, value == I::one());
     value
@@ -14,17 +14,17 @@ pub fn bt<I: Int>(x: I, bit: u32, flags: &mut Flags) {
 
 pub fn bts<I: Int>(x: I, bit: u32, flags: &mut Flags) -> I {
     test_bit(x, bit, flags);
-    x | (I::one() << (bit as usize & (I::bits() - 1)))
+    x | (I::one() << (bit as usize & (I::BITS - 1)))
 }
 
 pub fn btr<I: Int>(x: I, bit: u32, flags: &mut Flags) -> I {
     test_bit(x, bit, flags);
-    x & !(I::one() << (bit as usize & (I::bits() - 1)))
+    x & !(I::one() << (bit as usize & (I::BITS - 1)))
 }
 
 pub fn btc<I: Int>(x: I, bit: u32, flags: &mut Flags) -> I {
     test_bit(x, bit, flags);
-    x ^ (I::one() << (bit as usize & (I::bits() - 1)))
+    x ^ (I::one() << (bit as usize & (I::BITS - 1)))
 }
 
 /// ARPL compares the RPL (low two bits) of two segment selectors. When the
