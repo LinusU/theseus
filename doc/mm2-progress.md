@@ -1845,3 +1845,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   thread (~46% of it); the remaining lever is either pushing submit
   itself through the producer (ordering + `drew_since_clear` need care)
   or the guest-side ~43% dispatch cost.
+- 2026-09-18 change-gated `RAST_EPOCH` bumps + boxed channel sends:
+  What: `set_render_state`/`set_tss`/`SetTransform`/`MultiplyTransform`/
+  `SetMaterial`/`SetLight`/`LightEnable` now bump the draw-snapshot epoch
+  only when the value actually changes — MM2 rewrites the same render
+  states every draw, and an unconditional bump rebuilt every cached
+  `RastTargets` between them. `PendingDraw`/`DrawCmd` channel sends are
+  boxed so each hand-off is a pointer, not a ~1.4 KB memcpy. Repro:
+  London roam 90 s -> `RPL[52560]/[51960]/[52680]` (avg 52.4k) vs 50.5k
+  pre-gating — +4%. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh` pending; 275 winapi tests pass. Next: submit machinery
+  (`drain_completed`/`submit_cmd`/`push_cmd`/`bucket_tris`) is still on
+  the emulation thread; the alternatives left are full-producer submit
+  or the ~43% guest dispatch cost.

@@ -553,6 +553,13 @@ impl Device {
 
     #[inline]
     fn set_render_state(&mut self, s: u32, v: u32) {
+        // Only a real change invalidates draw snapshots — MM2 rewrites the
+        // same states every draw, and an unconditional bump would rebuild
+        // every RastTargets cache entry between them.
+        let cur = self.render_state(s);
+        if cur == v {
+            return;
+        }
         bump_rast_epoch();
         if (s as usize) < Self::RS_LEN {
             self.render_states[s as usize] = v;
@@ -578,6 +585,11 @@ impl Device {
 
     #[inline]
     fn set_tss(&mut self, stage: u32, s: u32, v: u32) {
+        // Same change-gating as set_render_state: an identical write keeps
+        // the draw-snapshot cache warm.
+        if self.tss(stage, s) == Some(v) {
+            return;
+        }
         bump_rast_epoch();
         if (stage as usize) < Self::TSS_STAGE_LEN && (s as usize) < Self::TSS_STATE_LEN {
             // A MAX-valued write would alias the unset sentinel, so it is
@@ -1579,8 +1591,12 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        let slot = transform_slot(dwState);
+        if device.transforms.get(&slot) == Some(&matrix) {
+            return DD::OK;
+        }
         bump_rast_epoch();
-        device.transforms.insert(transform_slot(dwState), matrix);
+        device.transforms.insert(slot, matrix);
         DD::OK
     }
 
@@ -1635,10 +1651,12 @@ pub mod IDirect3DDevice7 {
         if let Some(m) = device.transforms.get(&transform_slot(dwState)) {
             cur = *m;
         }
+        let out = mat_mul(cur, rhs);
+        if device.transforms.get(&transform_slot(dwState)) == Some(&out) {
+            return DD::OK;
+        }
         bump_rast_epoch();
-        device
-            .transforms
-            .insert(transform_slot(dwState), mat_mul(cur, rhs));
+        device.transforms.insert(transform_slot(dwState), out);
         DD::OK
     }
 
@@ -1676,6 +1694,9 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        if device.material == Some(material) {
+            return DD::OK;
+        }
         bump_rast_epoch();
         device.material = Some(material);
         DD::OK
@@ -1719,6 +1740,9 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        if device.lights.get(&dwLightIndex) == Some(&light) {
+            return DD::OK;
+        }
         bump_rast_epoch();
         device.lights.insert(dwLightIndex, light);
         DD::OK
@@ -2348,8 +2372,12 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
+        let enabled = bEnable != 0;
+        if device.lights_enabled.get(&dwLightIndex) == Some(&enabled) {
+            return DD::OK;
+        }
         bump_rast_epoch();
-        device.lights_enabled.insert(dwLightIndex, bEnable != 0);
+        device.lights_enabled.insert(dwLightIndex, enabled);
         DD::OK
     }
 
@@ -6152,13 +6180,13 @@ fn rasterize(
         producer_barrier(&mut ctx.memory);
     }
     PEND_SEQ.fetch_add(1, Ordering::Release);
-    match p.jobs.send(pd) {
+    match p.jobs.send(Box::new(pd)) {
         Ok(()) => drain_completed(&mut ctx.memory),
         Err(e) => {
             // The producer thread died — expand inline rather than drop
             // the draw (the sequence number must not count it).
             PEND_SEQ.fetch_sub(1, Ordering::Release);
-            submit_cmd(&mut ctx.memory, expand_draw(e.0));
+            submit_cmd(&mut ctx.memory, expand_draw(*e.0));
         }
     }
 }
@@ -6189,12 +6217,14 @@ struct PendingDraw {
 
 /// The producer end of the deferred-submit pipeline.
 struct Producer {
-    /// Snapshots awaiting expansion, in submission order.
-    jobs: std::sync::mpsc::Sender<PendingDraw>,
+    /// Snapshots awaiting expansion, in submission order. Boxed: a
+    /// PendingDraw is ~1.4 KB (it embeds the whole RastTargets), and the
+    /// channel would otherwise memcpy it into the ring slot per draw.
+    jobs: std::sync::mpsc::Sender<Box<PendingDraw>>,
     /// Expanded commands, in submission order — drained by
     /// `drain_completed` on the emulation thread. `Receiver` isn't Sync,
     /// so the static wraps it in a mutex; the drain side never contends.
-    done: Mutex<std::sync::mpsc::Receiver<DrawCmd>>,
+    done: Mutex<std::sync::mpsc::Receiver<Box<DrawCmd>>>,
 }
 
 /// Jobs handed to the producer / jobs it has expanded and posted. The
@@ -6210,16 +6240,17 @@ const PENDING_CAP: u64 = 1024;
 
 fn producer() -> &'static Producer {
     PRODUCER.get_or_init(|| {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<PendingDraw>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<DrawCmd>();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<Box<PendingDraw>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Box<DrawCmd>>();
         std::thread::Builder::new()
             .name("rast-producer".into())
             .spawn(move || {
                 while let Ok(pd) = job_rx.recv() {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expand_draw(pd)))
-                    {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        expand_draw(*pd)
+                    })) {
                         Ok(cmd) => {
-                            if done_tx.send(cmd).is_err() {
+                            if done_tx.send(Box::new(cmd)).is_err() {
                                 return;
                             }
                         }
@@ -6245,12 +6276,12 @@ fn drain_completed(mem: &mut Memory) {
     let Some(p) = PRODUCER.get() else { return };
     // Collect before submitting: `submit_cmd` can reach `flush_raster`
     // (queue overflow → back here) — the lock must not be held across it.
-    let cmds: Vec<DrawCmd> = {
+    let cmds: Vec<Box<DrawCmd>> = {
         let rx = p.done.lock().unwrap_or_else(|e| e.into_inner());
         rx.try_iter().collect()
     };
     for cmd in cmds {
-        submit_cmd(mem, cmd);
+        submit_cmd(mem, *cmd);
     }
 }
 
