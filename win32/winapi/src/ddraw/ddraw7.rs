@@ -1134,7 +1134,9 @@ pub mod IDirectDrawSurface7 {
         lpSrcRect: Ptr<RECT>,
         dwTrans: u32,
     ) -> DD {
-        crate::ddraw::d3d7::flush_raster_at(&mut ctx.memory, "bltfast");
+        // No upfront flush: `blit_copy` defers plain blits into the
+        // raster queue (ordered by class), and flushes only the paths
+        // that still touch pixels synchronously.
         let result = crate::ddraw::ddraw::blt_fast(
             ctx,
             this,

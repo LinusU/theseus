@@ -1848,7 +1848,6 @@ pub fn blit_copy(
     // staged path still handles stretching, color keys, and overlapping
     // regions (the stage is a snapshot; copy_within would smear them).
     if src_fmt.same_layout(&dst_fmt)
-        && color_key.is_none()
         && dst_color_key.is_none()
         && (want.right - want.left).max(0) as usize == row_bytes / src_fmt.bpp
         && (want.bottom - want.top).max(0) as usize == row_count
@@ -1875,31 +1874,62 @@ pub fn blit_copy(
         let src_hi = src_lo + (copy_rows as u32 - 1) * sstride + copy_bytes as u32;
         let dst_hi = dst_lo + (copy_rows as u32 - 1) * pitch + copy_bytes as u32;
         if src_hi <= dst_lo || dst_hi <= src_lo {
-            let mem = &mut ctx.memory.bytes;
-            if sstride == copy_bytes as u32 && pitch == copy_bytes as u32 {
-                // Rows are back-to-back on both sides — the whole rect is
-                // one contiguous copy (e.g. a full-screen composite).
-                let total = copy_bytes * copy_rows;
-                let (s, d) = (src_lo as usize, dst_lo as usize);
-                if s + total > mem.len() || d + total > mem.len() {
-                    return DD::ERR_INVALIDPARAMS;
-                }
-                mem.copy_within(s..s + total, d);
-            } else {
-                for i in 0..copy_rows as u32 {
-                    let s = (src_lo + i * sstride) as usize;
-                    let d = (dst_lo + i * pitch) as usize;
-                    if s + copy_bytes > mem.len() || d + copy_bytes > mem.len() {
+            // A same-format blit to a non-primary surface rides the
+            // deferred raster queue as a row-copy job — per-class order
+            // places it exactly between the draws queued before and
+            // after this call, so the emulation thread keeps running
+            // instead of draining the queue here. Window surfaces stay
+            // synchronous: `present` must see the pixels right away.
+            if !matches!(dst.target, Target::Window(_))
+                && crate::ddraw::d3d7::defer_blit(
+                    &mut ctx.memory,
+                    src_lo,
+                    sstride,
+                    dst_lo,
+                    pitch,
+                    rect.top as u32,
+                    copy_bytes as u32,
+                    copy_rows as u32,
+                    bpp,
+                    color_key.map(|k| (k.low, k.high)),
+                )
+            {
+                return DD::OK;
+            }
+            if color_key.is_none() {
+                crate::ddraw::d3d7::flush_raster_at(&mut ctx.memory, "blt");
+                let mem = &mut ctx.memory.bytes;
+                if sstride == copy_bytes as u32 && pitch == copy_bytes as u32 {
+                    // Rows are back-to-back on both sides — the whole rect is
+                    // one contiguous copy (e.g. a full-screen composite).
+                    let total = copy_bytes * copy_rows;
+                    let (s, d) = (src_lo as usize, dst_lo as usize);
+                    if s + total > mem.len() || d + total > mem.len() {
                         return DD::ERR_INVALIDPARAMS;
                     }
-                    mem.copy_within(s..s + copy_bytes, d);
+                    mem.copy_within(s..s + total, d);
+                } else {
+                    for i in 0..copy_rows as u32 {
+                        let s = (src_lo + i * sstride) as usize;
+                        let d = (dst_lo + i * pitch) as usize;
+                        if s + copy_bytes > mem.len() || d + copy_bytes > mem.len() {
+                            return DD::ERR_INVALIDPARAMS;
+                        }
+                        mem.copy_within(s..s + copy_bytes, d);
+                    }
                 }
+                dst.present(&mut ctx.memory);
+                return DD::OK;
             }
-            dst.present(&mut ctx.memory);
-            return DD::OK;
+            // Keyed blits that can't defer fall to the staged snapshot.
         }
         // Overlapping regions fall through to the staged snapshot.
     }
+
+    // The staged path reads and writes guest pixels synchronously —
+    // queued raster work must land first. (BltFast's caller no longer
+    // flushes up front; the deferred plain path skips this entirely.)
+    crate::ddraw::d3d7::flush_raster_at(&mut ctx.memory, "blt");
 
     let mut rows = Vec::with_capacity(row_bytes * row_count);
     for y in srect.top..srect.bottom {

@@ -768,3 +768,25 @@ Suspects worth a look when the backlog is otherwise blocked:
   variant (`x_c(ctx, regs..)` args) is the only untested form of this
   idea; otherwise the main thread is genuinely guest-bound — look at
   dispatch/shadow-stack or accept guest compute as the floor.
+- 2026-09-18 deferred BltFast through the raster queue: What: blit
+  copies (~48k/s, 97% src-color-keyed, all dst=render-target) no longer
+  drain the raster queue per call. `BltFast`'s upfront
+  `flush_raster_at` is gone; `blit_copy`'s plain same-format path (now
+  admitting a src color key) enqueues a `FillMode::Copy` row-copy job
+  via new `defer_blit`, keyed to absolute destination rows by new
+  `FillJob.row0` so it class-aligns with draws. `ProdJob::Cmd`/
+  `ReadyJob::Fill` carry (write,read) span pairs; `submit_fill`
+  hazards new reads vs queued writes and new writes vs queued texture
+  reads, then merges consecutive fills into the pending cmd under
+  `MERGE_FILL_CAP` (cross-term disjointness only — overlapping dst
+  writes are class-aligned). Window targets, dst-keyed, stretched, and
+  overlapping blits still flush+copy synchronously. Repro: same-window
+  A/B (London roam 120s, headless, RPL probe): baseline RPL[64080]
+  in-race 53280 vs deferred RPL[143040] in-race 132240 — ~2.2x total
+  flip throughput; flushstats show `blt` flushes dropped ~242k->~0 per
+  window (was ~0.75s/5s stall). Change: `win32/winapi/src/ddraw/
+  d3d7.rs`, `ddraw.rs`, `ddraw7.rs`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`; 275 tests pass.
+  Next: `flip` fallback drains (~750x/5s) when the deferred-present
+  stage ring falls behind the deeper queue; guest call32_x86 remains
+  the main-thread majority.

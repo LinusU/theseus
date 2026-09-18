@@ -1518,6 +1518,7 @@ pub mod IDirect3DDevice7 {
                     pitch: surf.width * surf.bytes_per_pixel,
                     row_bytes: surf.width * surf.bytes_per_pixel,
                     rows: surf.height,
+                    row0: 0,
                     mode: *mode,
                 });
             }
@@ -1558,10 +1559,13 @@ pub mod IDirect3DDevice7 {
             if !ENV_KNOBS.no_producer {
                 // Dispatch order is submission order — draws expanding
                 // ahead of this job are submitted first by the submitter.
-                dispatch_job(&ctx.memory, ProdJob::Cmd(Box::new(cmd), spans));
+                dispatch_job(
+                    &ctx.memory,
+                    ProdJob::Cmd(Box::new(cmd), (spans, Vec::new())),
+                );
                 return DD::OK;
             }
-            submit_fill(&mut ctx.memory, cmd, spans);
+            submit_fill(&mut ctx.memory, cmd, (spans, Vec::new()));
             return DD::OK;
         }
         // Immediate path — the queued draws must land before the fill
@@ -5198,6 +5202,10 @@ struct FillJob {
     pitch: u32,
     row_bytes: u32,
     rows: u32,
+    /// Absolute destination row index of covered row 0 — the class key
+    /// is `(row0 + y) % PLAN_MOD` so partial-surface writes align with
+    /// draws, which bucket rows by absolute residue.
+    row0: u32,
     mode: FillMode,
 }
 
@@ -5208,6 +5216,17 @@ enum FillMode {
     /// `(cur & !mask) | val` per `bpp`-byte element — a depth fill that
     /// preserves non-depth fields (e.g. a stencil byte).
     Masked { val: u32, mask: u32, bpp: u32 },
+    /// Row copy from a same-format source — the deferred surface blit.
+    /// `key` is an inclusive src pixel-value range to skip (the
+    /// DDBLTFAST_SRCCOLORKEY transparent color); pixels in range leave
+    /// the destination untouched. Class order preserves blit-vs-draw
+    /// ordering exactly like a fill.
+    Copy {
+        src: u32,
+        src_pitch: u32,
+        bpp: u32,
+        key: Option<(u32, u32)>,
+    },
 }
 
 /// A deferred present: a queued command that copies the back buffer's
@@ -5389,6 +5408,12 @@ thread_local! {
     /// pending command's hazard spans are registered when it's built,
     /// so visibility checks see it even while it sits here.
     static PENDING_DRAW: RefCell<Option<DrawCmd>> = const { RefCell::new(None) };
+    /// Accumulated (write, read) spans of the pending fill command —
+    /// lets a merging fill check disjointness without rescanning the
+    /// job list. Consulted only while PENDING_DRAW holds a fill; spans
+    /// dedupe on insert so the lists stay surface-count-sized.
+    static PENDING_FILL_SPANS: RefCell<CmdSpans> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// Bound on how many buffers each pool keeps — a flush usually drains a
@@ -6122,7 +6147,15 @@ fn rasterize(
     // made; the rare skip-path returns just lose the buffers.
     // The index stream expands at call time: it reads guest memory, and
     // it bounds the vertex snapshot by the largest index actually used.
-    let mut verts: Vec<u32> = Vec::new();
+    // Both scratch buffers come from the retired-PendingDraw pool and are
+    // returned by expand_draw, so a steady-state draw allocates nothing.
+    let (mut verts, mut verts_raw) = PD_VECS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default();
+    verts.clear();
+    verts_raw.clear();
     if lpwIndices != 0 && dwIndexCount >= 2 {
         let Some(index_bytes) = dwIndexCount.checked_mul(2) else {
             return;
@@ -6185,12 +6218,12 @@ fn rasterize(
     // The referenced vertex bytes are snapshotted at call time — the
     // guest may overwrite its buffers as soon as this call returns, and
     // the producer-side expansion must see the call-time values.
-    let verts_raw = ctx
+    let raw = ctx
         .memory
         .bytes
         .get(lpvVertices as usize..lpvVertices as usize + vert_bytes as usize)
-        .unwrap_or(&[])
-        .to_vec();
+        .unwrap_or(&[]);
+    verts_raw.extend_from_slice(raw);
     let pd = PendingDraw {
         prim: dptPrimitiveType,
         fvf: dwVertexTypeDesc,
@@ -6270,23 +6303,27 @@ enum ProdJob {
     /// pool thread; hazard check, pending merge, and the queue append
     /// run on the submitter once every earlier seq has submitted.
     Draw(Box<PendingDraw>),
-    /// A non-draw command (a deferred Clear fill). The write spans were
-    /// computed on the emulation thread; the hazard check runs on the
-    /// submitter so it sees the spans of every draw submitted before
-    /// this one.
-    Cmd(Box<DrawCmd>, Vec<std::ops::Range<u32>>),
+    /// A non-draw command (a deferred Clear fill or surface blit). The
+    /// write and read spans were computed on the emulation thread; the
+    /// hazard check runs on the submitter so it sees the spans of every
+    /// draw submitted before this one.
+    Cmd(Box<DrawCmd>, CmdSpans),
     /// Close the held-back pending draw so the caller can observe a
     /// fully-submitted queue. Counted like any other job.
     Barrier,
 }
+
+/// (write spans, read spans) for a queued command — registered with the
+/// raster hazard lists at push time.
+type CmdSpans = (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>);
 
 /// A job whose expansion is finished (or never needed any) waiting for
 /// its turn in submission order on the submitter thread.
 enum ReadyJob {
     /// `expand_draw` output — goes through `submit_draw`'s merge.
     Draw(DrawCmd),
-    /// A Clear fill — goes through `submit_fill`.
-    Fill(DrawCmd, Vec<std::ops::Range<u32>>),
+    /// A Clear fill or deferred blit — goes through `submit_fill`.
+    Fill(DrawCmd, CmdSpans),
     /// `close_pending` on the submitter.
     Barrier,
 }
@@ -6307,6 +6344,12 @@ static READY: Mutex<ReadyMap> = Mutex::new(ReadyMap {
     map: std::collections::BTreeMap::new(),
 });
 static READY_CV: Condvar = Condvar::new();
+
+/// Recycled `(verts_idx, verts_raw)` buffers from retired PendingDraws.
+/// The emulation thread pops a pair per draw and the expander returns it
+/// once expansion is done, so a steady-state draw does no heap traffic for
+/// its snapshot. Bounded — retired pairs past the cap just drop.
+static PD_VECS: Mutex<Vec<(Vec<u32>, Vec<u8>)>> = Mutex::new(Vec::new());
 
 /// Snapshot draws awaiting expansion. Each entry carries its dispatch
 /// seq so the out-of-order completions can be reordered before submit.
@@ -6467,9 +6510,9 @@ fn dispatch_job(mem: &Memory, job: ProdJob) -> u64 {
             EXPAND_CV.notify_one();
         }
         ProdJob::Cmd(cmd, spans) => {
-            let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-            r.map.insert(seq, ReadyJob::Fill(*cmd, spans));
-            drop(r);
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            ready.map.insert(seq, ReadyJob::Fill(*cmd, spans));
+            drop(ready);
             READY_CV.notify_one();
         }
         ProdJob::Barrier => {
@@ -6682,6 +6725,18 @@ fn expand_draw(pd: PendingDraw) -> DrawCmd {
     // the whole accumulated tri list on every merge.
     // The transient buffers are done — return them for the next draw.
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
+    // The snapshot pair is consumed — recycle it for the next rasterize
+    // call so steady-state draws stop allocating. 32 pairs covers the
+    // in-flight backlog without letting the pool pin whole vertex buffers.
+    let mut verts_idx = pd.verts_idx;
+    verts_idx.clear();
+    verts_raw.clear();
+    {
+        let mut pool = PD_VECS.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 32 {
+            pool.push((verts_idx, verts_raw));
+        }
+    }
 
     DrawCmd {
         prim: pd.prim,
@@ -6713,6 +6768,11 @@ fn expand_draw(pd: PendingDraw) -> DrawCmd {
 /// and keeps one command from becoming a serial bottleneck per class.
 const MERGE_TRI_CAP: usize = 1024;
 
+/// Bound on a merged fill command's job count — BltFast bursts merge into
+/// one queued command instead of one slot per blit, and the cap keeps a
+/// single command's row walk bounded.
+const MERGE_FILL_CAP: usize = 512;
+
 /// Push the held-back draw into the queue if one is waiting. Called by
 /// every surface-observation point (inside `flush_raster`) and before a
 /// non-draw command so queue order stays submission order.
@@ -6731,7 +6791,7 @@ fn close_pending(mem: &mut Memory) {
 /// write their render target and sample their texture; fills only
 /// write. Registered at push time so the shared lists always describe
 /// exactly the queued batch.
-fn cmd_spans(cmd: &DrawCmd) -> (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>) {
+fn cmd_spans(cmd: &DrawCmd) -> CmdSpans {
     if cmd.copy.is_some() {
         // The deferred-present copy needs no span registration: its
         // ordering against both earlier and later writers of the back
@@ -6744,7 +6804,17 @@ fn cmd_spans(cmd: &DrawCmd) -> (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u
             jobs.iter()
                 .map(|j| j.addr..j.addr.saturating_add(j.rows * j.pitch))
                 .collect(),
-            Vec::new(),
+            // Copy-mode jobs (deferred blits) read a second surface —
+            // registered so a later queued writer of that span flushes
+            // rather than racing the read across residue classes.
+            jobs.iter()
+                .filter_map(|j| match j.mode {
+                    FillMode::Copy { src, src_pitch, .. } => {
+                        Some(src..src.saturating_add(j.rows * src_pitch))
+                    }
+                    _ => None,
+                })
+                .collect(),
         )
     } else {
         let rt = tex_span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
@@ -6814,24 +6884,99 @@ fn submit_draw(mem: &mut Memory, mut cmd: DrawCmd) {
     PENDING_DRAW.with(|d| *d.borrow_mut() = Some(cmd));
 }
 
-/// Route a deferred Clear fill into the queue: the pending draw lands
-/// first (it was submitted earlier), then the fill's write spans check
-/// against queued texture reads — a conflict flushes so the fill can't
-/// overwrite pixels a queued draw still samples.
-fn submit_fill(mem: &mut Memory, cmd: DrawCmd, spans: Vec<std::ops::Range<u32>>) {
+/// Route a deferred Clear fill or surface blit into the queue: the
+/// pending draw lands first (it was submitted earlier), then the job's
+/// write spans check against queued texture reads and its read spans
+/// against queued writes — a conflict flushes so the job can't overwrite
+/// pixels a queued draw still samples or read pixels a queued draw is
+/// still due to write (a deferred blit's source reads are not
+/// class-aligned with another command's writes to them).
+fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
+    let (w_spans, r_spans) = &spans;
     debug_assert!(cmd.fill.is_some() || cmd.copy.is_some());
-    close_pending(mem);
+    // A held-back non-fill command pushes first so its spans register
+    // ahead of the hazard check — the check must see every command that
+    // precedes this one. A pending FILL stays back: fills merge below.
+    let mut p_opt = PENDING_DRAW.with(|d| d.borrow_mut().take());
+    if !p_opt.as_ref().is_some_and(|p| p.fill.is_some())
+        && let Some(p) = p_opt.take()
+    {
+        push_cmd(mem, p);
+    }
     let overlap =
         |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
     let hazard = {
-        let q_texs = d3d_state()
+        let st = d3d_state();
+        let q_rts = st.raster_rt_spans.lock().unwrap_or_else(|e| e.into_inner());
+        let q_texs = st
             .raster_tex_spans
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        spans.iter().any(|s| q_texs.iter().any(|t| overlap(s, t)))
+        w_spans.iter().any(|s| q_texs.iter().any(|t| overlap(s, t)))
+            || r_spans.iter().any(|s| q_rts.iter().any(|t| overlap(s, t)))
     };
     if hazard {
+        if let Some(p) = p_opt.take() {
+            push_cmd(mem, p);
+        }
         flush_raster(mem);
+        push_cmd(mem, cmd);
+        return;
+    }
+    if let Some(cf) = cmd.fill.as_mut() {
+        // Consecutive fills merge into the held-back pending fill — the
+        // game's BltFast bursts would otherwise put one queue slot each
+        // ahead of the frame's deferred present and stall every drain.
+        // In-order job lists preserve pixel order exactly, and the
+        // hazard check above cleared the merge against every earlier
+        // queued command, so merging needs no queue-span re-check.
+        let mut merged = false;
+        if let Some(p) = p_opt.as_mut()
+            && let Some(pf) = p.fill.as_mut()
+        {
+            // Jobs in one command run in order only within a single
+            // residue class; a copy job's src rows key on its own row0,
+            // so a merged blit reading rows an earlier job wrote (or
+            // writing rows it reads) can race across classes. Writes to
+            // the same rows are class-aligned and order fine — only the
+            // cross terms must stay disjoint.
+            let disjoint = PENDING_FILL_SPANS.with(|s| {
+                let s = s.borrow();
+                w_spans.iter().all(|x| s.1.iter().all(|t| !overlap(x, t)))
+                    && r_spans.iter().all(|x| s.0.iter().all(|t| !overlap(x, t)))
+            });
+            if disjoint && pf.len() + cf.len() <= MERGE_FILL_CAP {
+                pf.append(cf);
+                PENDING_FILL_SPANS.with(|s| {
+                    let mut s = s.borrow_mut();
+                    for w in w_spans {
+                        if !s.0.contains(w) {
+                            s.0.push(w.clone());
+                        }
+                    }
+                    for r in r_spans {
+                        if !s.1.contains(r) {
+                            s.1.push(r.clone());
+                        }
+                    }
+                });
+                merged = true;
+            }
+        }
+        if merged {
+            PENDING_DRAW.with(|d| *d.borrow_mut() = p_opt);
+            return;
+        }
+        if let Some(p) = p_opt.take() {
+            push_cmd(mem, p);
+        }
+        PENDING_FILL_SPANS.with(|s| *s.borrow_mut() = spans);
+        PENDING_ACTIVE.store(true, Ordering::Relaxed);
+        PENDING_DRAW.with(|d| *d.borrow_mut() = Some(cmd));
+        return;
+    }
+    if let Some(p) = p_opt.take() {
+        push_cmd(mem, p);
     }
     push_cmd(mem, cmd);
 }
@@ -7603,7 +7748,78 @@ pub(crate) fn defer_flip_copy(
         probe_hit: AtomicBool::new(false),
         probe_miss: AtomicBool::new(false),
     };
-    submit_fill(mem, cmd, Vec::new());
+    submit_fill(mem, cmd, (Vec::new(), Vec::new()));
+    true
+}
+
+/// Queue a same-format surface blit as a class-partitioned row-copy job:
+/// per-class order places its writes after every earlier-queued command's
+/// writes to those rows and before every later one's, so the blit takes
+/// exactly the pipeline position a synchronous copy would — without
+/// draining the queue the way a direct `blit_copy` flush does. `row0` is
+/// the destination's absolute first covered row, the same residue key
+/// draws bucket by. Returns false when the deferred raster pipeline is
+/// off — the caller falls back to the synchronous copy.
+pub(crate) fn defer_blit(
+    mem: &mut Memory,
+    src: u32,
+    src_pitch: u32,
+    dst: u32,
+    dst_pitch: u32,
+    row0: u32,
+    row_bytes: u32,
+    rows: u32,
+    bpp: u32,
+    key: Option<(u32, u32)>,
+) -> bool {
+    if ENV_KNOBS.par_threads <= 1 || row_bytes == 0 || rows == 0 {
+        return false;
+    }
+    let cmd = DrawCmd {
+        prim: 0,
+        fvf: 0,
+        vcount: 0,
+        t: RastTargets::default(),
+        zbuf_addr: 0,
+        zbuf_mask: 0,
+        zstride: 0,
+        stride: 0,
+        tris: Vec::new(),
+        seg_verts: Vec::new(),
+        cls_tris: Vec::new(),
+        cls_off: [0; PLAN_MOD + 1],
+        fill: Some(vec![FillJob {
+            addr: dst,
+            pitch: dst_pitch,
+            row_bytes,
+            rows,
+            row0,
+            mode: FillMode::Copy {
+                src,
+                src_pitch,
+                bpp,
+                key,
+            },
+        }]),
+        copy: None,
+        min_y: 0,
+        max_y: rows as i32,
+        pixels_written: AtomicU32::new(0),
+        last_color: AtomicU32::new(0),
+        probe_hit: AtomicBool::new(false),
+        probe_miss: AtomicBool::new(false),
+    };
+    // Write span: a queued draw sampling these rows must land its reads
+    // first (submit_fill hazards it). Read span: a queued writer of the
+    // source must flush — the blit's row-class reads can't order against
+    // another command's writes to a different surface's rows.
+    let w = dst..dst.saturating_add(rows * dst_pitch);
+    let r = src..src.saturating_add(rows * src_pitch);
+    if ENV_KNOBS.no_producer {
+        submit_fill(mem, cmd, (vec![w], vec![r]));
+    } else {
+        dispatch_job(mem, ProdJob::Cmd(Box::new(cmd), (vec![w], vec![r])));
+    }
     true
 }
 
@@ -7905,6 +8121,9 @@ fn apply_fill(buf: &mut [u8], mode: FillMode) {
                 }
             }
         }
+        // Deferred blits render in `render_fill`, which needs both the
+        // source and destination rows — a lone dst buffer can't copy.
+        FillMode::Copy { .. } => {}
     }
 }
 
@@ -7957,15 +8176,54 @@ fn render_copy(cp: &CopyJob, m: PixMem, slot: i32) {
 /// the queued draws before and after it with no extra synchronization.
 fn render_fill(jobs: &[FillJob], m: PixMem, slot: i32) {
     for j in jobs {
+        // Class `slot` owns destination rows `(row0 + y) ≡ slot` — the
+        // same residue draws use for absolute rows — so partial-surface
+        // jobs interleave with queued draws by absolute row, not by the
+        // job's own row numbering.
         let (mut y, step) = if slot < 0 {
             (0, 1)
         } else {
-            (slot as u32, PLAN_MOD as u32)
+            (
+                (slot as u32 + PLAN_MOD as u32 - j.row0 % PLAN_MOD as u32) % PLAN_MOD as u32,
+                PLAN_MOD as u32,
+            )
         };
         while y < j.rows {
-            m.wr_range(j.addr + y * j.pitch, j.row_bytes as usize, |buf| {
-                apply_fill(buf, j.mode)
-            });
+            if let FillMode::Copy {
+                src,
+                src_pitch,
+                bpp,
+                key,
+            } = j.mode
+            {
+                let s = src.wrapping_add(y * src_pitch);
+                let n = j.row_bytes as usize;
+                if let Some(src) = m.b.get(s as usize..s as usize + n) {
+                    // SAFETY: AtomicU8 is layout-identical to u8; class
+                    // order makes this worker the only accessor of both
+                    // rows right now (src reads are also class-ordered).
+                    let src = unsafe { &*(src as *const [AtomicU8] as *const [u8]) };
+                    m.wr_range(j.addr + y * j.pitch, n, |d| match key {
+                        None => d.copy_from_slice(src),
+                        Some((lo, hi)) => {
+                            let bpp = bpp as usize;
+                            for (sp, dp) in src.chunks_exact(bpp).zip(d.chunks_exact_mut(bpp)) {
+                                let v = sp
+                                    .iter()
+                                    .enumerate()
+                                    .fold(0u32, |v, (i, b)| v | (*b as u32) << (i * 8));
+                                if !(lo..=hi).contains(&v) {
+                                    dp.copy_from_slice(sp);
+                                }
+                            }
+                        }
+                    });
+                }
+            } else {
+                m.wr_range(j.addr + y * j.pitch, j.row_bytes as usize, |buf| {
+                    apply_fill(buf, j.mode)
+                });
+            }
             y += step;
         }
     }
@@ -9966,6 +10224,7 @@ mod tests {
                             pitch: RW * 2,
                             row_bytes: RW * 2,
                             rows: RH,
+                            row0: 0,
                             mode: FillMode::Pat { pat, plen: 2 },
                         },
                         FillJob {
@@ -9973,6 +10232,7 @@ mod tests {
                             pitch: RW * 2,
                             row_bytes: RW * 2,
                             rows: RH,
+                            row0: 0,
                             mode: FillMode::Masked {
                                 val: zval,
                                 mask: 0x7fff,
@@ -10197,6 +10457,7 @@ mod tests {
                 pitch: RW * 2,
                 row_bytes: RW * 2,
                 rows: RH,
+                row0: 0,
                 mode: FillMode::Pat {
                     pat: [0x41; 8],
                     plen: 2,
@@ -10229,7 +10490,7 @@ mod tests {
         // follows it; C keeps a different state and stays separate.
         fn submit_cmd(mem: &mut Memory, cmd: DrawCmd) {
             if cmd.fill.is_some() {
-                let spans = cmd_spans(&cmd).0;
+                let spans = cmd_spans(&cmd);
                 submit_fill(mem, cmd, spans);
             } else {
                 submit_draw(mem, cmd);
@@ -10281,6 +10542,7 @@ mod tests {
                 pitch: 16,
                 row_bytes: 16,
                 rows: 100,
+                row0: 0,
                 mode: FillMode::Pat {
                     pat: [0x5A; 8],
                     plen: 2,
@@ -10291,6 +10553,7 @@ mod tests {
                 pitch: 8,
                 row_bytes: 8,
                 rows: 37,
+                row0: 0,
                 mode: FillMode::Masked {
                     val: 0xBEEF,
                     mask: 0xFFFF,
