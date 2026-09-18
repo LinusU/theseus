@@ -590,3 +590,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   main thread is now ~51% Flip (real drain ~28% + worker join ~17%)
   and ~8% draw-call submit; next lever is the drain tail's join wait
   or guest dispatch.
+- 2026-09-18 CLAIM_RUN 8->2: What: the flip drain's join wait is
+  bounded by the last claimed run — 8 cmds' residue-class slices left a
+  ~17%-of-main tail; claiming 2 shrinks it (claim CAS/reload overhead
+  stays trivial against ~µs-per-item raster work). A/B'd `CLAIM_RUN=1`
+  too — same result as 2, so kept 2 (less churn). Repro: London roam
+  95s -> `RPL[51840]`/`[52800]` with in-race ~5040/5760 flips vs
+  ~4320-4800 at `CLAIM_RUN=8` post-overlap and ~3120 at the pre-change
+  baseline. Change: `win32/winapi/src/ddraw/d3d7.rs` (one const).
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`; 275 tests pass. Next: join wait now ~10%-ish; main is
+  ~half Flip drain — remaining levers are drain-tail work stealing or
+  guest dispatch (`call32_x86` ~40%).

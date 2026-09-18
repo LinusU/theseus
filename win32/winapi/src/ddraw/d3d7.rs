@@ -6954,7 +6954,7 @@ fn claim_class(pool: &RasterPool, id: u8) -> Option<u32> {
 
 /// How many items a class owner claims per scan — bounds the pointer
 /// stash and the band-job response latency.
-const CLAIM_RUN: u32 = 8;
+const CLAIM_RUN: u32 = 2;
 
 /// Render every queued command's residue class `s` in submission order
 /// until caught up — commands that arrive mid-class are picked up too.
