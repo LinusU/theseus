@@ -4311,10 +4311,6 @@ pub(crate) mod neon {
                         vmovn_u64(vshlq_u64(zhi, zsh)),
                     );
 
-                    // `zin_a` feeds the per-lane z-write tail, reachable
-                    // even when every lane is eligible once the alpha
-                    // test below trims `pass` out of `full`.
-                    unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
                     if self.need_zcur {
                         // The four lanes are consecutive u16s: one 8-byte
                         // load replaces four bounds-checked reads. Lanes
@@ -4330,6 +4326,7 @@ pub(crate) mod neon {
                         } else if let Some(w) = m.rd16x4(zrow + px as u32 * 2) {
                             zcur_v = unsafe { vmovl_u16(vld1_u16(w.as_ptr())) };
                         } else {
+                            unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
                             let mut zcur = [0u32; 4];
                             for (i, zc) in zcur.iter_mut().enumerate() {
                                 if zin_a[i] != 0 {
@@ -4663,17 +4660,13 @@ pub(crate) mod neon {
 
                 // (zcur & !mask) | zfield for the write; scalar per lane.
                 let zfin = vorrq_u32(vandq_u32(zcur_v, vmvnq_u32(zmask32)), zf);
-                let mut zf_a = [0u32; 4];
-                let mut col_a = [0u16; 4];
-                unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
-                unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
-                unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                 let mut nw = 0u32;
                 let mut lc = *last;
                 // Interior chunks are all-pass: one 8-byte store per
                 // buffer replaces four bounds-checked writes. Windows
                 // that fall off the buffer end take the per-lane loop,
-                // which drops each out-of-range lane like `wr`.
+                // which drops each out-of-range lane like `wr`. The lane
+                // arrays materialize only inside those rare tails.
                 let full = vminvq_u32(pass) == u32::MAX;
                 if zwrite_on {
                     if full && vminvq_u32(zin) == u32::MAX {
@@ -4689,12 +4682,18 @@ pub(crate) mod neon {
                             let mut za = [0u16; 4];
                             unsafe { vst1_u16(za.as_mut_ptr(), vmovn_u32(zfin)) };
                             if !m.wr16x4(zrow + px as u32 * 2, za) {
+                                let mut zf_a = [0u32; 4];
+                                unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
                                 for (i, &zf) in zf_a.iter().enumerate() {
                                     depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf);
                                 }
                             }
                         }
                     } else {
+                        let mut zf_a = [0u32; 4];
+                        unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
+                        unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
+                        unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                         for i in 0..4 {
                             if pass_a[i] != 0 && zin_a[i] != 0 {
                                 depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf_a[i]);
@@ -4710,12 +4709,17 @@ pub(crate) mod neon {
                         };
                         true
                     } else {
+                        let mut col_a = [0u16; 4];
+                        unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
                         m.wr16x4(rtrow + px as u32 * 2, col_a)
                     };
                 if wide {
                     nw = 4;
-                    lc = col_a[3] as u32;
+                    lc = vget_lane_u16(col, 3) as u32;
                 } else {
+                    let mut col_a = [0u16; 4];
+                    unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
+                    unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                     for i in 0..4 {
                         if pass_a[i] == 0 {
                             continue;

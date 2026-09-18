@@ -152,6 +152,16 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 lazy lane arrays in the NEON store tail: What: the
+  `zin_a`/`zf_a`/`col_a`/`pass_a` vector-to-stack spills ran every chunk
+  but only the rare per-lane tails read them — they now materialize
+  inside the tails, and the all-pass color store reads lane 3 with
+  `vget_lane_u16` instead of a stack roundtrip. Repro: London roam 90 s
+  -> 52440/49920 flips (best so far; band ~43-52k). 59 ddraw tests pass
+  incl. bit-for-bit. Change: `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: remaining per-row cost is ~20 `vdupq` splats +
+  the early `pass_a` store; amortizing needs the row loop inside `run`.
 - 2026-09-18 row-scope memory bounds for the NEON gather windows:
   What: `zraw`/`rtraw` prove `row + px_hi*2 + 8 <= mem_len` once per row,
   so the per-chunk `rd16x4`/`wr16x4` bounds checks on the z-buffer row,
