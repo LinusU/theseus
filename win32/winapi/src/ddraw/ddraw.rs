@@ -1703,17 +1703,14 @@ pub fn blit_copy(
     // THESEUS_SRC_DUMP=<path> writes the Nth full-screen blit's raw source
     // pixels as a PPM (N from THESEUS_SRC_DUMP_AT), for comparing what the
     // game drew with what the screen shows.
-    if let Ok(path) = std::env::var("THESEUS_SRC_DUMP") {
+    if let Some(path) = crate::ddraw::d3d7::ENV_KNOBS.src_dump.as_deref() {
         let src = src_rc.borrow();
         if let (Some(addr), 2) = (src.pixels, src.bytes_per_pixel)
             && src.width == 640
             && src.height == 480
         {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let at: u64 = std::env::var("THESEUS_SRC_DUMP_AT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let at = crate::ddraw::d3d7::ENV_KNOBS.src_dump_at;
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             log::warn!("src blit[{n}]: src={src_ptr:#x} dst={dst_ptr:#x}");
             if n == at {
@@ -1726,7 +1723,7 @@ pub fn blit_copy(
                     out.push((((p >> 5) & 0x3f) << 2) as u8);
                     out.push(((p & 0x1f) << 3) as u8);
                 }
-                let _ = std::fs::write(&path, out);
+                let _ = std::fs::write(path, out);
             }
         }
     }
@@ -1794,13 +1791,24 @@ pub fn blit_copy(
         let dst_hi = dst_lo + (copy_rows as u32 - 1) * pitch + copy_bytes as u32;
         if src_hi <= dst_lo || dst_hi <= src_lo {
             let mem = &mut ctx.memory.bytes;
-            for i in 0..copy_rows as u32 {
-                let s = (src_lo + i * sstride) as usize;
-                let d = (dst_lo + i * pitch) as usize;
-                if s + copy_bytes > mem.len() || d + copy_bytes > mem.len() {
+            if sstride == copy_bytes as u32 && pitch == copy_bytes as u32 {
+                // Rows are back-to-back on both sides — the whole rect is
+                // one contiguous copy (e.g. a full-screen composite).
+                let total = copy_bytes * copy_rows;
+                let (s, d) = (src_lo as usize, dst_lo as usize);
+                if s + total > mem.len() || d + total > mem.len() {
                     return DD::ERR_INVALIDPARAMS;
                 }
-                mem.copy_within(s..s + copy_bytes, d);
+                mem.copy_within(s..s + total, d);
+            } else {
+                for i in 0..copy_rows as u32 {
+                    let s = (src_lo + i * sstride) as usize;
+                    let d = (dst_lo + i * pitch) as usize;
+                    if s + copy_bytes > mem.len() || d + copy_bytes > mem.len() {
+                        return DD::ERR_INVALIDPARAMS;
+                    }
+                    mem.copy_within(s..s + copy_bytes, d);
+                }
             }
             dst.present(&mut ctx.memory);
             return DD::OK;
@@ -2029,17 +2037,36 @@ fn write_blit(
         if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 {
             return DD::OK;
         }
+        let bpp = bpp as usize;
+        // sx steps by src_w/dst_w plus a Bresenham carry of the remainder
+        // — the same floor((dx-want.left)*src_w/dst_w) sequence the naive
+        // form computes, without a divide per pixel.
+        let (qx, rx) = (src_w as i64 / dst_w, src_w as i64 % dst_w);
+        let n0x = (rect.left as i64 - want.left as i64) * src_w as i64;
+        let sx0 = n0x / dst_w;
         for dy in rect.top..rect.bottom {
             let sy = ((dy as i64 - want.top as i64) * src_h as i64 / dst_h) as usize;
-            for dx in rect.left..rect.right {
-                let sx = ((dx as i64 - want.left as i64) * src_w as i64 / dst_w) as usize;
-                let start = sy * row_bytes + sx * bpp as usize;
-                let pixel = rows.get(start..).and_then(|b| b.get(..bpp as usize));
+            let d0 = (addr + dy as u32 * pitch + rect.left as u32 * bpp as u32) as usize;
+            let wide = (rect.right - rect.left).max(0) as usize * bpp;
+            let Some(dst_row) = memory.bytes.get_mut(d0..d0 + wide) else {
+                continue;
+            };
+            let mut sx = sx0 as usize;
+            let mut cx = (n0x % dst_w) as usize;
+            for dx_off in 0..(rect.right - rect.left).max(0) as usize {
+                let start = sy * row_bytes + sx * bpp;
+                sx += qx as usize;
+                cx += rx as usize;
+                if cx >= dst_w as usize {
+                    sx += 1;
+                    cx -= dst_w as usize;
+                }
+                let pixel = rows.get(start..).and_then(|b| b.get(..bpp));
                 let Some(pixel) = pixel else {
                     continue;
                 };
                 if let Some(key) = &color_key {
-                    let Some(value) = pixel_value(pixel, bpp) else {
+                    let Some(value) = pixel_value(pixel, bpp as u32) else {
                         log::warn!("colorkey blit at {bpp} bytes per pixel");
                         return DD::OK;
                     };
@@ -2047,11 +2074,16 @@ fn write_blit(
                         continue;
                     }
                 }
-                let at = addr + dy as u32 * pitch + dx as u32 * bpp;
-                if !dst_key_allows(memory, at, bpp, &dst_color_key) {
-                    continue;
+                let dp = &mut dst_row[dx_off * bpp..dx_off * bpp + bpp];
+                if let Some(key) = &dst_color_key {
+                    let Some(value) = pixel_value(dp, bpp as u32) else {
+                        continue;
+                    };
+                    if !key.matches(value) {
+                        continue;
+                    }
                 }
-                memory.write_bytes(at, pixel);
+                dp.copy_from_slice(pixel);
             }
         }
         return DD::OK;
@@ -2083,7 +2115,17 @@ fn write_blit(
         match (color_key, dst_color_key) {
             (None, None) => memory.write_bytes(dst_start, row),
             (src_key, dst_key) => {
-                for (x, pixel) in row.chunks_exact(bpp as usize).enumerate() {
+                // Write through one row slice instead of a per-pixel
+                // Memory::write — each write_bytes would pay the full
+                // access+bounds check for a 2-byte copy.
+                let d0 = dst_start as usize;
+                let Some(dst_row) = memory.bytes.get_mut(d0..d0 + copy_bytes) else {
+                    continue;
+                };
+                for (pixel, dp) in row
+                    .chunks_exact(bpp as usize)
+                    .zip(dst_row.chunks_exact_mut(bpp as usize))
+                {
                     if let Some(key) = &src_key {
                         let Some(value) = pixel_value(pixel, bpp) else {
                             log::warn!("colorkey blit at {bpp} bytes per pixel");
@@ -2093,28 +2135,20 @@ fn write_blit(
                             continue;
                         }
                     }
-                    let at = dst_start + x as u32 * bpp;
-                    if !dst_key_allows(memory, at, bpp, &dst_key) {
-                        continue;
+                    if let Some(key) = &dst_key {
+                        let Some(value) = pixel_value(dp, bpp) else {
+                            continue;
+                        };
+                        if !key.matches(value) {
+                            continue;
+                        }
                     }
-                    memory.write_bytes(at, pixel);
+                    dp.copy_from_slice(pixel);
                 }
             }
         }
     }
     DD::OK
-}
-
-/// A destination color key lets the blit write only where the existing
-/// pixel is inside the key range.
-fn dst_key_allows(memory: &Memory, at: u32, bpp: u32, dst_color_key: &Option<ColorKey>) -> bool {
-    let Some(key) = dst_color_key else {
-        return true;
-    };
-    let Some(pixel) = memory.bytes.get(at as usize..at as usize + bpp as usize) else {
-        return false;
-    };
-    pixel_value(pixel, bpp).is_some_and(|v| key.matches(v))
 }
 
 /// Write staged source rows into a destination surface of a different
@@ -2153,11 +2187,28 @@ fn write_blit_convert(
         return DD::OK;
     }
     let src_row_bytes = src_w * src.bpp;
+    // Same Bresenham stepping as write_blit's stretch path: sx follows
+    // floor((dx-want.left)*src_w/dst_w) without a per-pixel divide.
+    let (qx, rx) = (src_w as i64 / dst_w, src_w as i64 % dst_w);
+    let n0x = (rect.left as i64 - want.left as i64) * src_w as i64;
+    let sx0 = n0x / dst_w;
     for dy in rect.top..rect.bottom {
         let sy = ((dy as i64 - want.top as i64) * src_h as i64 / dst_h) as usize;
-        for dx in rect.left..rect.right {
-            let sx = ((dx as i64 - want.left as i64) * src_w as i64 / dst_w) as usize;
+        let d0 = (addr + dy as u32 * pitch + rect.left as u32 * dst.bpp as u32) as usize;
+        let wide = (rect.right - rect.left).max(0) as usize * dst.bpp;
+        let Some(dst_row) = memory.bytes.get_mut(d0..d0 + wide) else {
+            continue;
+        };
+        let mut sx = sx0 as usize;
+        let mut cx = (n0x % dst_w) as usize;
+        for dp in dst_row.chunks_exact_mut(dst.bpp) {
             let start = sy * src_row_bytes + sx * src.bpp;
+            sx += qx as usize;
+            cx += rx as usize;
+            if cx >= dst_w as usize {
+                sx += 1;
+                cx -= dst_w as usize;
+            }
             let Some(pixel) = rows.get(start..).and_then(|b| b.get(..src.bpp)) else {
                 continue;
             };
@@ -2170,9 +2221,13 @@ fn write_blit_convert(
                     continue;
                 }
             }
-            let at = addr + dy as u32 * pitch + dx as u32 * dst.bpp as u32;
-            if !dst_key_allows(memory, at, dst.bpp as u32, &dst_color_key) {
-                continue;
+            if let Some(key) = &dst_color_key {
+                let Some(value) = pixel_value(dp, dst.bpp as u32) else {
+                    continue;
+                };
+                if !key.matches(value) {
+                    continue;
+                }
             }
             let Some(rgba) = src.decode(pixel) else {
                 continue;
@@ -2180,7 +2235,7 @@ fn write_blit_convert(
             let Some(v) = dst.encode(rgba) else {
                 continue;
             };
-            memory.write_bytes(at, &v.to_le_bytes()[..dst.bpp]);
+            dp.copy_from_slice(&v.to_le_bytes()[..dst.bpp]);
         }
     }
     DD::OK

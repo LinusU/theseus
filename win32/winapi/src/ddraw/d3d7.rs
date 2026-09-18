@@ -40,6 +40,9 @@ pub(crate) struct EnvKnobs {
     /// Scanline-band workers for the deferred raster queue; <= 1 renders
     /// every draw inline exactly as before.
     pub(crate) par_threads: usize,
+    /// THESEUS_SRC_DUMP=<path>/_AT=<n> dump the nth 640x480 blit source.
+    pub(crate) src_dump: Option<String>,
+    pub(crate) src_dump_at: u64,
 }
 
 pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
@@ -68,6 +71,11 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
                 .unwrap_or(1)
                 .min(6)
         }),
+    src_dump: std::env::var("THESEUS_SRC_DUMP").ok(),
+    src_dump_at: std::env::var("THESEUS_SRC_DUMP_AT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0),
 });
 
 fn log_vertex_start(ctx: &mut Context, v: u32, vcount: u32, fvf: u32) {

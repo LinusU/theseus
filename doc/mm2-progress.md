@@ -1700,3 +1700,15 @@ Suspects worth a look when the backlog is otherwise blocked:
   remaining bulk — `render_band_sel`/`FastSpan::run` span work and
   `rasterize`'s per-draw HashMap state lookups; guest-side wins left
   are mostly register-locals-per-block, which is a big redesign.
+- 2026-09-18 blit slice writes + single-copy composite: What: a fresh
+  roam `sample` put ~76% of the main thread in `BltFast -> blit_copy`
+  (the game fires ~25k color-keyed sprite blits/s for HUD+minimap tiles).
+  The keyed/stretched/convert paths now write through one dst row slice
+  instead of a per-pixel `Memory::write_bytes`, the stretch paths step
+  `sx` by Bresenham carry instead of a divide per pixel, contiguous
+  same-format blits take a single `copy_within`, and `THESEUS_SRC_DUMP*`
+  reads moved to `ENV_KNOBS`. Repro: London roam 90 s -> 54120 flips vs
+  45480 baseline (+19%); frame dump verified intact. Change:
+  `win32/winapi/src/ddraw/ddraw.rs`, `d3d7.rs`. Check: `check.sh: OK
+  (fmt 2 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  re-sample — expect raster drain or guest tail to dominate now.
