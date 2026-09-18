@@ -152,6 +152,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 NEON interior-chunk fast path: What: when all four lanes
+  of a chunk are inside the span (`px+3 <= px_hi`) and inside the
+  z-buffer row, `lane_ok`/`zin`/`pass` skip the vector masking entirely
+  (`pass = zpass`); edge chunks keep the general path. First attempt
+  also skipped the `zin_a` store — caught by the bit-for-bit test:
+  alpha-test can still strip a lane into the per-lane z-write tail.
+  Repro: London roam 80 s headless, idle machine -> in-race ~124-132
+  flips/s (was ~110-118); flip drains ~770 cmds at ~3.2 ms (~40% of
+  in-race wall — submission now keeps more cmds queued). Frame dump at
+  55 s shows the same London night scene (5.3k distinct colors).
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK
+  (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  drain remains pixel-bound; per-cmd tri buckets by residue class are
+  untested on an idle machine (earlier run was polluted by an orphan
+  process). Guest emulation is now ~half the main thread.
 - 2026-09-18 deferred Clear + whole-chunk z-fail skip in the NEON
   kernel: What: (a) `IDirect3DDevice7::Clear` no longer flushes the
   raster queue — a rect-free Clear with par_threads>1 materializes

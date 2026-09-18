@@ -4140,7 +4140,14 @@ pub(crate) mod neon {
             // cheaper than paying the full scalar pixel path for 1-3
             // tail pixels.
             while px <= px_hi {
-                let lane_ok = vcleq_s32(vaddq_s32(vdupq_n_s32(px), iota_i), vdupq_n_s32(px_hi));
+                // Interior chunks (all four lanes inside the span) skip
+                // the lane-mask vector setup; edge chunks compute it.
+                let interior = px + 3 <= px_hi;
+                let lane_ok = if interior {
+                    vdupq_n_u32(u32::MAX)
+                } else {
+                    vcleq_s32(vaddq_s32(vdupq_n_s32(px), iota_i), vdupq_n_s32(px_hi))
+                };
                 let dxf = vaddq_f32(vdupq_n_f32((px - px_lo) as f32), iota);
                 let w0v = vaddq_f32(vdupq_n_f32(w0b), vmulq_f32(dxf, dw0dx_v));
                 let w1v = vaddq_f32(vdupq_n_f32(w1b), vmulq_f32(dxf, dw1dx_v));
@@ -4150,10 +4157,17 @@ pub(crate) mod neon {
                 let gamma = vmulq_f32(w2v, inv_area_v);
                 // Depth field for all lanes, then a per-lane eligibility
                 // and pass mask matching `z_in`/`z_passes`. With no live
-                // z the whole block collapses to an all-pass mask.
-                let pxv = vaddq_s32(vdupq_n_s32(px), iota_i);
+                // z the whole block collapses to an all-pass mask. An
+                // interior chunk fully inside the z-buffer row has every
+                // lane eligible — no mask math at all.
+                let all_zin = zrow_ok && interior && (px as u32 + 3) < t.zbuf_width;
                 let zin = if zrow_ok {
-                    vandq_u32(vcltq_u32(vreinterpretq_u32_s32(pxv), zw), lane_ok)
+                    if all_zin {
+                        lane_ok
+                    } else {
+                        let pxv = vaddq_s32(vdupq_n_s32(px), iota_i);
+                        vandq_u32(vcltq_u32(vreinterpretq_u32_s32(pxv), zw), lane_ok)
+                    }
                 } else {
                     vdupq_n_u32(0)
                 };
@@ -4174,6 +4188,9 @@ pub(crate) mod neon {
                         vmovn_u64(vshlq_u64(zhi, zsh)),
                     );
 
+                    // `zin_a` feeds the per-lane z-write tail, reachable
+                    // even when every lane is eligible once the alpha
+                    // test below trims `pass` out of `full`.
                     unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
                     if self.need_zcur {
                         // The four lanes are consecutive u16s: one 8-byte
@@ -4203,8 +4220,13 @@ pub(crate) mod neon {
                         7 => vcgeq_u32(zf, zcurm),
                         _ => vdupq_n_u32(u32::MAX),
                     };
-                    // Proceed where !z_in or the test passed.
-                    pass = vandq_u32(vorrq_u32(vmvnq_u32(zin), zpass), lane_ok);
+                    // Proceed where !z_in or the test passed; a fully
+                    // eligible interior chunk reduces the mask to zpass.
+                    pass = if all_zin {
+                        zpass
+                    } else {
+                        vandq_u32(vorrq_u32(vmvnq_u32(zin), zpass), lane_ok)
+                    };
                 }
 
                 // Whole-chunk exit: every lane failed the depth test (or
