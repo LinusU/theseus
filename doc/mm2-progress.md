@@ -750,3 +750,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   files, clippy+test winapi, build mm2, whitespace)`; 275 tests pass.
   Next: guest compute ~65% of main — register-locals/shadow-stack in
   generated dispatch remain the only big levers.
+- 2026-09-18 register-locals in generated blocks: REVERTED after
+  benchmarking. What: bound the 8 GPRs to block-local vars at entry and
+  synced at exits/helpers (push/pop/leave inlined on `esp`), on the theory
+  that ~30-40% of block instructions are `ctx.cpu.regs.*` traffic that
+  callee-clobbered fields force to reload. Repro (same-window A/B, London
+  roam 120s, `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
+  THESEUS_INJECT_VKEY="0x28@15000,0x0d@17500"
+  THESEUS_INJECT_CLICK="62,73@25000;535,447@43000;530,440@45000"`):
+  baseline RPL[63360] in-race 10440 vs locals RPL[63000] in-race 10080 —
+  ~-0.6% total, ~-3.5% in-race, i.e. flat-to-negative: the unconditional
+  8-store + 8-load edge sync costs what the interior saves, and LLVM was
+  already scheduling the field accesses well. Stashed as
+  `reglocals-flat-rejected`. Change: none kept (tc codegen reverted).
+  Check: `check.sh: OK (fmt 0 files, whitespace)` on the revert tree.
+  Next: the remaining edge-cost
+  variant (`x_c(ctx, regs..)` args) is the only untested form of this
+  idea; otherwise the main thread is genuinely guest-bound — look at
+  dispatch/shadow-stack or accept guest compute as the floor.
