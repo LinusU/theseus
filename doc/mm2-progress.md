@@ -1873,3 +1873,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   still runs on the emulation thread — the remaining raster lever is
   moving it onto the producer (ordering across the shared span lists
   and `drew_since_clear` needs care).
+- 2026-09-18 Producer-side queue submission: What: the producer thread
+  now owns the whole submit path — hazard checks, the pending-merge,
+  `push_cmd`, and span registration — so the emulation thread's draw
+  call is just snapshot + channel send; fills ride the same channel
+  (`ProdJob::Cmd`) preserving submission order. Shared span lists and
+  `drew_since_clear` moved to mutex-protected state; `SUBMIT_LOCK`
+  pairs [register spans + append] on the push side with
+  [verify-done + collect + clear] on the reclaim side so a producer
+  push can never land in a collected slot or lose its spans; the
+  pending draw flushes out the moment the job channel runs dry instead
+  of waiting for a barrier round-trip, and `PENDING_ACTIVE` lets the
+  barrier skip the round-trip when nothing is held. Repro: London roam
+  90 s -> `RPL[52560]/[52800]/[52320]` ≈52.6k (vs ~52.4k) — neutral on
+  RPL, but the emulation thread no longer does queue bookkeeping.
+  no-producer A/B: `RPL[51840]`, no panics. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
+  main-thread remainder is guest code + flip drain; next lever is
+  runtime dispatch (`call32_x86`/`ret32` shadow stack).

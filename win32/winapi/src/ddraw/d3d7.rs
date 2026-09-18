@@ -491,8 +491,6 @@ pub struct Device {
     clip_status: Option<D3DCLIPSTATUS>,
     clip_planes: SmallMap<u32, [f32; 4]>,
     in_scene: bool,
-    /// Pixels rasterized since the last full-target clear.
-    drew_since_clear: bool,
     /// Draw snapshots keyed by (bound stage-0 texture, render target),
     /// each valid while `RAST_EPOCH` is unchanged — every render-state,
     /// texture-stage, transform, viewport, material, light, and
@@ -534,7 +532,6 @@ impl Device {
             clip_status: None,
             clip_planes: SmallMap::default(),
             in_scene: false,
-            drew_since_clear: false,
             targets_cache: SmallMap::default(),
         }
     }
@@ -668,8 +665,10 @@ pub struct D3DState {
     /// raster queue, kept deduplicated so the render-to-texture overlap
     /// check at enqueue is O(unique spans) with no allocation instead of
     /// O(queued draws) with two Vec builds each. Cleared with the queue.
-    raster_rt_spans: RefCell<Vec<std::ops::Range<u32>>>,
-    raster_tex_spans: RefCell<Vec<std::ops::Range<u32>>>,
+    /// Mutex because the producer thread registers spans while the
+    /// emulation thread clears them at drain.
+    raster_rt_spans: Mutex<Vec<std::ops::Range<u32>>>,
+    raster_tex_spans: Mutex<Vec<std::ops::Range<u32>>>,
 }
 
 impl D3DState {
@@ -1249,7 +1248,10 @@ pub mod IDirect3DDevice7 {
             // clear must be allowed to fill even if the previous frame's
             // draws left drew_since_clear set (once latched, the skip path
             // could never reset it and every later clear was zbuf-only).
-            device.drew_since_clear = false;
+            DREW_SINCE_CLEAR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&this);
         }
         DD::OK
     }
@@ -1356,6 +1358,10 @@ pub mod IDirect3DDevice7 {
         if dwFlags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) == 0 {
             return DD::OK;
         }
+        // Draws still expanding on the producer mark `drew` during their
+        // submit — wait for them before reading the flag, or a Clear
+        // arriving right after a draw burst would miss them.
+        producer_barrier();
         let (surface_addr, skip_target) = {
             let devices = d3d_state().devices.borrow();
             let Some(device) = devices.get(&this) else {
@@ -1366,7 +1372,12 @@ pub mod IDirect3DDevice7 {
             // consistent reading is that this clear is meant to refresh just
             // the depth buffer for the HUD pass. Skip the color fill once
             // geometry has landed since the last clear.
-            let skip = device.in_scene && device.drew_since_clear && !ENV_KNOBS.no_clear_skip;
+            let skip = device.in_scene
+                && DREW_SINCE_CLEAR
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&this)
+                && !ENV_KNOBS.no_clear_skip;
             (device.render_target, skip)
         };
         log::debug!(
@@ -1463,9 +1474,10 @@ pub mod IDirect3DDevice7 {
             }
         }
         if dwFlags & D3DCLEAR_TARGET != 0 && !skip_target {
-            if let Some(device) = d3d_state().devices.borrow_mut().get_mut(&this) {
-                device.drew_since_clear = false;
-            }
+            DREW_SINCE_CLEAR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&this);
             let mode = match surf.borrow().bytes_per_pixel {
                 4 => {
                     let mut pat = [0u8; 8];
@@ -1513,63 +1525,54 @@ pub mod IDirect3DDevice7 {
             if jobs.is_empty() {
                 return DD::OK;
             }
-            // A queued draw sampling a span this fill overwrites must
-            // land its reads first — the same hazard rule as a draw's
-            // render target vs queued textures.
-            let overlap = |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| {
-                a.start < b.end && b.start < a.end
-            };
+            // The fill's write spans — a queued draw sampling one of
+            // them must land its reads first; that hazard check runs in
+            // `submit_fill`, on the producer when it's active so it sees
+            // every earlier-submitted draw.
             let spans: Vec<std::ops::Range<u32>> = jobs
                 .iter()
                 .map(|j| j.addr..j.addr.saturating_add(j.rows * j.pitch))
                 .collect();
-            let tex_hazard = {
-                let q_texs = d3d_state().raster_tex_spans.borrow();
-                spans.iter().any(|s| q_texs.iter().any(|t| overlap(s, t)))
+            let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
+            let cmd = DrawCmd {
+                this,
+                prim: 0,
+                fvf: 0,
+                vcount: 0,
+                t: RastTargets::default(),
+                zbuf_addr: 0,
+                zbuf_mask: 0,
+                zstride: 0,
+                stride: 0,
+                tris: Vec::new(),
+                seg_verts: Vec::new(),
+                cls_tris: Vec::new(),
+                cls_off: [0; PLAN_MOD + 1],
+                fill: Some(jobs),
+                min_y: 0,
+                max_y: max_rows as i32,
+                pixels_written: AtomicU32::new(0),
+                last_color: AtomicU32::new(0),
+                probe_hit: AtomicBool::new(false),
+                probe_miss: AtomicBool::new(false),
             };
-            if tex_hazard {
-                flush_raster(&mut ctx.memory);
-            }
-            {
-                // Registered as a write target so a later draw sampling
-                // the cleared span takes the hazard flush — its texels
-                // must come from the post-clear pixels.
-                let mut q_rts = d3d_state().raster_rt_spans.borrow_mut();
-                for s in &spans {
-                    if !q_rts.contains(s) {
-                        q_rts.push(s.clone());
+            if !ENV_KNOBS.no_producer {
+                // The channel keeps submission order — draws expanding
+                // ahead of this job are submitted first by the producer.
+                PEND_SEQ.fetch_add(1, Ordering::Release);
+                let p = producer(ctx.memory.bytes.as_ptr() as usize, ctx.memory.bytes.len());
+                match p.jobs.send(ProdJob::Cmd(Box::new(cmd), spans)) {
+                    Ok(()) => return DD::OK,
+                    Err(e) => {
+                        PEND_SEQ.fetch_sub(1, Ordering::Release);
+                        if let ProdJob::Cmd(cmd, spans) = e.0 {
+                            submit_fill(&mut ctx.memory, *cmd, spans);
+                        }
+                        return DD::OK;
                     }
                 }
             }
-            let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
-            // Draws still expanding on the producer must land in the
-            // queue before this fill so submission order is preserved.
-            producer_barrier(&mut ctx.memory);
-            submit_cmd(
-                &mut ctx.memory,
-                DrawCmd {
-                    this,
-                    prim: 0,
-                    fvf: 0,
-                    vcount: 0,
-                    t: RastTargets::default(),
-                    zbuf_addr: 0,
-                    zbuf_mask: 0,
-                    zstride: 0,
-                    stride: 0,
-                    tris: Vec::new(),
-                    seg_verts: Vec::new(),
-                    cls_tris: Vec::new(),
-                    cls_off: [0; PLAN_MOD + 1],
-                    fill: Some(jobs),
-                    min_y: 0,
-                    max_y: max_rows as i32,
-                    pixels_written: AtomicU32::new(0),
-                    last_color: AtomicU32::new(0),
-                    probe_hit: AtomicBool::new(false),
-                    probe_miss: AtomicBool::new(false),
-                },
-            );
+            submit_fill(&mut ctx.memory, cmd, spans);
             return DD::OK;
         }
         // Immediate path — the queued draws must land before the fill
@@ -6140,41 +6143,10 @@ fn rasterize(
         finish_draw(&cmd);
         return;
     }
-    // A draw can only join the queue when its texture doesn't overlap a
-    // queued render target and its render target doesn't overlap a queued
-    // texture — either direction would race a read against a write across
-    // band workers, and render-to-texture ordering must be preserved.
-    // The queue keeps deduplicated span lists so this check walks unique
-    // surfaces rather than every queued draw.
-    let new_rt = tex_span(pd.t.rt_addr, pd.t.rt_width, pd.t.rt_height, pd.t.rt_bpp);
-    let overlap =
-        |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
-    let hazard = {
-        let q_rts = d3d_state().raster_rt_spans.borrow();
-        let q_texs = d3d_state().raster_tex_spans.borrow();
-        tex_spans(pd.t.as_ref()).any(|s| q_rts.iter().any(|r| overlap(&s, r)))
-            || q_texs.iter().any(|s| overlap(s, &new_rt))
-    };
-    if hazard {
-        flush_raster(&mut ctx.memory);
-    }
-    {
-        let mut q_rts = d3d_state().raster_rt_spans.borrow_mut();
-        let mut q_texs = d3d_state().raster_tex_spans.borrow_mut();
-        if !q_rts.contains(&new_rt) {
-            q_rts.push(new_rt);
-        }
-        for s in tex_spans(pd.t.as_ref()) {
-            if !q_texs.contains(&s) {
-                q_texs.push(s);
-            }
-        }
-    }
     if ENV_KNOBS.no_producer {
-        submit_cmd(&mut ctx.memory, expand_draw(pd));
+        submit_draw(&mut ctx.memory, expand_draw(pd));
         return;
     }
-    let p = producer();
     // Backpressure: a producer that falls far behind would let the
     // pending backlog grow without bound — wait for it to catch up.
     if PEND_SEQ
@@ -6182,16 +6154,22 @@ fn rasterize(
         .saturating_sub(PEND_DONE.load(Ordering::Acquire))
         >= PENDING_CAP
     {
-        producer_barrier(&mut ctx.memory);
+        let target = PEND_SEQ.load(Ordering::Relaxed) - (PENDING_CAP - 1);
+        while PEND_DONE.load(Ordering::Acquire) < target {
+            std::thread::yield_now();
+        }
     }
     PEND_SEQ.fetch_add(1, Ordering::Release);
-    match p.jobs.send(Box::new(pd)) {
-        Ok(()) => drain_completed(&mut ctx.memory),
+    let p = producer(ctx.memory.bytes.as_ptr() as usize, ctx.memory.bytes.len());
+    match p.jobs.send(ProdJob::Draw(Box::new(pd))) {
+        Ok(()) => {}
         Err(e) => {
-            // The producer thread died — expand inline rather than drop
-            // the draw (the sequence number must not count it).
+            // The producer thread died — expand and submit inline rather
+            // than drop the draw (the sequence number must not count it).
             PEND_SEQ.fetch_sub(1, Ordering::Release);
-            submit_cmd(&mut ctx.memory, expand_draw(*e.0));
+            if let ProdJob::Draw(pd) = e.0 {
+                submit_draw(&mut ctx.memory, expand_draw(*pd));
+            }
         }
     }
 }
@@ -6223,45 +6201,97 @@ struct PendingDraw {
 }
 
 /// The producer end of the deferred-submit pipeline.
-struct Producer {
-    /// Snapshots awaiting expansion, in submission order. Boxed: a
-    /// PendingDraw is ~1.4 KB (it embeds the whole RastTargets), and the
-    /// channel would otherwise memcpy it into the ring slot per draw.
-    jobs: std::sync::mpsc::Sender<Box<PendingDraw>>,
-    /// Expanded commands, in submission order — drained by
-    /// `drain_completed` on the emulation thread. `Receiver` isn't Sync,
-    /// so the static wraps it in a mutex; the drain side never contends.
-    done: Mutex<std::sync::mpsc::Receiver<Box<DrawCmd>>>,
+/// What the producer thread can be asked to do, in submission order.
+enum ProdJob {
+    /// Expand a snapshotted draw and submit it — hazard check, pending
+    /// merge, and the queue append all run on the producer.
+    Draw(Box<PendingDraw>),
+    /// A non-draw command (a deferred Clear fill). The write spans were
+    /// computed on the emulation thread; the hazard check runs here so
+    /// it sees the spans of every draw submitted before this one.
+    Cmd(Box<DrawCmd>, Vec<std::ops::Range<u32>>),
+    /// Close the held-back pending draw so the caller can observe a
+    /// fully-submitted queue. Counted like any other job.
+    Barrier,
 }
 
-/// Jobs handed to the producer / jobs it has expanded and posted. The
-/// pair counts in-flight work for the `producer_barrier` drain point.
+struct Producer {
+    /// Jobs in submission order. Boxed: PendingDraw/DrawCmd are large
+    /// and the channel would otherwise memcpy them per draw.
+    jobs: std::sync::mpsc::Sender<ProdJob>,
+}
+
+/// Jobs handed to the producer / jobs it has fully submitted. The pair
+/// counts in-flight work for `producer_barrier` and backpressure.
 static PEND_SEQ: AtomicU64 = AtomicU64::new(0);
 static PEND_DONE: AtomicU64 = AtomicU64::new(0);
+/// Whether a pending draw is held back on whichever thread submits —
+/// lets `producer_barrier` skip the round-trip when nothing is pending.
+/// Written after the submit-side PENDING_DRAW mutation, before the
+/// producer reports the job done.
+static PENDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRODUCER: OnceLock<Producer> = OnceLock::new();
+
+thread_local! {
+    /// Set on the producer thread so a producer-side `flush_raster`
+    /// (hazard flush, queue overflow) doesn't wait on itself.
+    static IS_PRODUCER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Serializes queue appends and span-list registration against the
+/// `flush_raster` reclaim, which resets `qlen` and clears the span
+/// lists. The producer pushes while the emulation thread reclaims, so
+/// the pairing must be atomic or a push could land in a just-collected
+/// slot (lost draw) or lose its just-registered spans (missed hazard).
+static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Devices that submitted real geometry since the last color-clear —
+/// the producer-side replacement for `Device::drew_since_clear`, which
+/// only the emulation thread may touch (`devices` is a `RefCell`).
+static DREW_SINCE_CLEAR: LazyLock<Mutex<std::collections::HashSet<u32>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 /// Deep-enough pending backlog to absorb a draw burst; past it the
 /// emulation thread waits for expansion rather than letting the queue
 /// grow without bound. MM2 submits draws in bursts of a few hundred.
 const PENDING_CAP: u64 = 1024;
 
-fn producer() -> &'static Producer {
+fn producer(mem_bytes: usize, mem_len: usize) -> &'static Producer {
     PRODUCER.get_or_init(|| {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<Box<PendingDraw>>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<Box<DrawCmd>>();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<ProdJob>();
         std::thread::Builder::new()
             .name("rast-producer".into())
             .spawn(move || {
-                while let Ok(pd) = job_rx.recv() {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        expand_draw(*pd)
-                    })) {
-                        Ok(cmd) => {
-                            if done_tx.send(Box::new(cmd)).is_err() {
-                                return;
+                IS_PRODUCER.with(|c| c.set(true));
+                // A `Memory` view over the static guest image — the same
+                // aliasing the raster workers already use via PixMem.
+                let mut mem = Memory::from_bytes_slice(unsafe {
+                    std::slice::from_raw_parts_mut(mem_bytes as *mut u8, mem_len)
+                });
+                loop {
+                    // The pending draw is only held back while another
+                    // job is already queued (the merge partner might be
+                    // next). A dry channel means the stream paused —
+                    // push it out rather than leaving it pending until
+                    // the next barrier round-trips.
+                    let job = match job_rx.try_recv() {
+                        Ok(j) => j,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            close_pending(&mut mem);
+                            match job_rx.recv() {
+                                Ok(j) => j,
+                                Err(_) => return,
                             }
                         }
-                        Err(_) => log::error!("raster producer: expand_draw panicked"),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    };
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                        ProdJob::Draw(pd) => submit_draw(&mut mem, expand_draw(*pd)),
+                        ProdJob::Cmd(cmd, spans) => submit_fill(&mut mem, *cmd, spans),
+                        ProdJob::Barrier => close_pending(&mut mem),
+                    }));
+                    if r.is_err() {
+                        log::error!("raster producer: job panicked");
                     }
                     // Posted (or dropped on panic) — either way the job is
                     // no longer in flight.
@@ -6269,42 +6299,40 @@ fn producer() -> &'static Producer {
                 }
             })
             .expect("raster producer spawn");
-        Producer {
-            jobs: job_tx,
-            done: Mutex::new(done_rx),
-        }
+        Producer { jobs: job_tx }
     })
 }
 
-/// Push every expanded command the producer has posted into the raster
-/// queue, in submission order. Non-blocking; runs on the emulation
-/// thread, which owns `submit_cmd`'s queue machinery.
-fn drain_completed(mem: &mut Memory) {
-    let Some(p) = PRODUCER.get() else { return };
-    // Collect before submitting: `submit_cmd` can reach `flush_raster`
-    // (queue overflow → back here) — the lock must not be held across it.
-    let cmds: Vec<Box<DrawCmd>> = {
-        let rx = p.done.lock().unwrap_or_else(|e| e.into_inner());
-        rx.try_iter().collect()
-    };
-    for cmd in cmds {
-        submit_cmd(mem, *cmd);
-    }
-}
-
-/// Wait until every draw handed to the producer so far has been expanded
-/// and submitted. Called ahead of anything that must observe the queue —
-/// `flush_raster`, fills — so a still-expanding draw can't jump past the
-/// point that needs it queued.
-fn producer_barrier(mem: &mut Memory) {
-    if PRODUCER.get().is_none() {
+/// Wait until every job handed to the producer so far has been fully
+/// submitted — and, if a pending draw is held back, send a Barrier job
+/// so the producer pushes it before reporting. Afterwards everything
+/// ordered before this point is queued. Called ahead of anything that
+/// must observe the queue — `flush_raster`, the Clear `drew` read — so
+/// a still-expanding draw can't jump past the point that needs it
+/// queued.
+fn producer_barrier() {
+    if IS_PRODUCER.with(|c| c.get()) {
         return;
     }
+    let Some(p) = PRODUCER.get() else { return };
+    // First wait only covers expansion: pre-barrier jobs are all
+    // processed, so PENDING_ACTIVE is settled — a draw that becomes
+    // pending later belongs to a post-barrier job and stays held.
     let seq = PEND_SEQ.load(Ordering::Acquire);
     while PEND_DONE.load(Ordering::Acquire) < seq {
         std::thread::yield_now();
     }
-    drain_completed(mem);
+    if !PENDING_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let bseq = PEND_SEQ.fetch_add(1, Ordering::Release) + 1;
+    if p.jobs.send(ProdJob::Barrier).is_err() {
+        log::error!("raster producer: died mid-stream");
+        return;
+    }
+    while PEND_DONE.load(Ordering::Acquire) < bseq {
+        std::thread::yield_now();
+    }
 }
 
 /// Expand a snapshotted draw into a queueable command: decompose the
@@ -6515,70 +6543,138 @@ const MERGE_TRI_CAP: usize = 1024;
 fn close_pending(mem: &mut Memory) {
     let p = PENDING_DRAW.with(|d| d.borrow_mut().take());
     if let Some(cmd) = p {
+        PENDING_ACTIVE.store(false, Ordering::Relaxed);
         push_cmd(mem, cmd);
     }
 }
 
-/// Route a finished command into the queue: draws with identical
-/// render targets and z-buffer bindings merge into the pending command
-/// (their spans were registered at build, so hazard checks already see
-/// them); anything else closes the pending draw and is pushed directly.
-fn submit_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
-    if cmd.fill.is_none() {
-        // A submitted draw counts for the mid-scene Clear heuristic even
-        // while it sits in the queue — the next Clear reads the flag
-        // before this command has rendered.
-        if (!cmd.tris.is_empty() || !cmd.seg_verts.is_empty())
-            && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&cmd.this)
-        {
-            device.drew_since_clear = true;
-        }
-        // The pending slot is taken out (not borrowed) while pushing so
-        // a queue-cap flush inside push_cmd can reenter close_pending.
-        let mut p_opt = PENDING_DRAW.with(|d| d.borrow_mut().take());
-        if let Some(p) = p_opt.as_mut()
-            && p.fill.is_none()
-            && p.tris.len() + cmd.tris.len() <= MERGE_TRI_CAP
-            && p.t == cmd.t
-            && p.zbuf_addr == cmd.zbuf_addr
-            && p.stride == cmd.stride
-            && p.zstride == cmd.zstride
-            && p.zbuf_mask == cmd.zbuf_mask
-        {
-            p.vcount += cmd.vcount;
-            p.min_y = p.min_y.min(cmd.min_y);
-            p.max_y = p.max_y.max(cmd.max_y);
-            p.tris.append(&mut cmd.tris);
-            p.seg_verts.append(&mut cmd.seg_verts);
-            // Hand the drained buffers back to the pools.
-            recycle_verts(&mut cmd);
-            PENDING_DRAW.with(|d| *d.borrow_mut() = p_opt);
-            return;
-        }
-        if let Some(p) = p_opt.take() {
-            push_cmd(mem, p);
-        }
-        PENDING_DRAW.with(|d| *d.borrow_mut() = Some(cmd));
+/// The pixel spans a queued command touches: (written, read). Draws
+/// write their render target and sample their texture; fills only
+/// write. Registered at push time so the shared lists always describe
+/// exactly the queued batch.
+fn cmd_spans(cmd: &DrawCmd) -> (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>) {
+    if let Some(jobs) = &cmd.fill {
+        (
+            jobs.iter()
+                .map(|j| j.addr..j.addr.saturating_add(j.rows * j.pitch))
+                .collect(),
+            Vec::new(),
+        )
     } else {
-        close_pending(mem);
-        push_cmd(mem, cmd);
+        let rt = tex_span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
+        let rts = if rt.start == 0 { Vec::new() } else { vec![rt] };
+        (rts, tex_spans(&cmd.t).collect())
     }
+}
+
+/// True when `cmd` would race a queued command: its texture reads
+/// overlap a queued write, or its render target overlaps a queued
+/// texture read. A hazard means the new command must not share the
+/// queue with the conflicting one — the caller flushes first.
+fn queue_hazard(cmd: &DrawCmd) -> bool {
+    let overlap =
+        |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
+    let (w, t) = cmd_spans(cmd);
+    let q_rts = d3d_state()
+        .raster_rt_spans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let q_texs = d3d_state()
+        .raster_tex_spans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    t.iter().any(|s| q_rts.iter().any(|r| overlap(s, r)))
+        || w.iter().any(|s| q_texs.iter().any(|r| overlap(s, r)))
+}
+
+/// Route a finished draw into the queue: identical-state draws merge
+/// into the held-back pending slot; anything else pushes the pending
+/// draw first (registering its spans) so the hazard check sees every
+/// earlier-submitted command. Runs on the producer thread under the
+/// producer pipeline, or on the emulation thread when it is off.
+fn submit_draw(mem: &mut Memory, mut cmd: DrawCmd) {
+    debug_assert!(cmd.fill.is_none());
+    // A submitted draw counts for the mid-scene Clear heuristic even
+    // while it sits in the queue — the next Clear reads the flag
+    // before this command has rendered.
+    if !cmd.tris.is_empty() || !cmd.seg_verts.is_empty() {
+        DREW_SINCE_CLEAR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cmd.this);
+    }
+    // The pending slot is taken out (not borrowed) while pushing so a
+    // queue-cap flush inside push_cmd can reenter close_pending.
+    let mut p_opt = PENDING_DRAW.with(|d| d.borrow_mut().take());
+    if let Some(p) = p_opt.as_mut()
+        && p.fill.is_none()
+        && p.tris.len() + cmd.tris.len() <= MERGE_TRI_CAP
+        && p.t == cmd.t
+        && p.zbuf_addr == cmd.zbuf_addr
+        && p.stride == cmd.stride
+        && p.zstride == cmd.zstride
+        && p.zbuf_mask == cmd.zbuf_mask
+    {
+        // Merged draws share `t`, so they share spans — the merged
+        // command's hazard picture is unchanged.
+        p.vcount += cmd.vcount;
+        p.min_y = p.min_y.min(cmd.min_y);
+        p.max_y = p.max_y.max(cmd.max_y);
+        p.tris.append(&mut cmd.tris);
+        p.seg_verts.append(&mut cmd.seg_verts);
+        // Hand the drained buffers back to the pools.
+        recycle_verts(&mut cmd);
+        PENDING_DRAW.with(|d| *d.borrow_mut() = p_opt);
+        return;
+    }
+    if let Some(p) = p_opt.take() {
+        push_cmd(mem, p);
+    }
+    if queue_hazard(&cmd) {
+        flush_raster(mem);
+    }
+    PENDING_ACTIVE.store(true, Ordering::Relaxed);
+    PENDING_DRAW.with(|d| *d.borrow_mut() = Some(cmd));
+}
+
+/// Route a deferred Clear fill into the queue: the pending draw lands
+/// first (it was submitted earlier), then the fill's write spans check
+/// against queued texture reads — a conflict flushes so the fill can't
+/// overwrite pixels a queued draw still samples.
+fn submit_fill(mem: &mut Memory, cmd: DrawCmd, spans: Vec<std::ops::Range<u32>>) {
+    debug_assert!(cmd.fill.is_some());
+    close_pending(mem);
+    let overlap =
+        |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
+    let hazard = {
+        let q_texs = d3d_state()
+            .raster_tex_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        spans.iter().any(|s| q_texs.iter().any(|t| overlap(s, t)))
+    };
+    if hazard {
+        flush_raster(mem);
+    }
+    push_cmd(mem, cmd);
 }
 
 // Reclaimed `DrawCmd` boxes — the queue allocates and frees one per
-// draw; reusing the box skips the allocator. Both ends run on the
-// emulation thread, so a thread-local suffices.
+// draw; reusing the box skips the allocator. Push and reclaim both run
+// under SUBMIT_LOCK, so a thread-local suffices on whichever side runs.
 thread_local! {
     static CMD_BOX_POOL: std::cell::RefCell<Vec<*mut DrawCmd>> = const {
         std::cell::RefCell::new(Vec::new())
     };
 }
 
-/// Append `cmd` to the deferred raster queue and wake a worker so it
-/// streams while the guest keeps executing — the append itself is
-/// lock-free: write the slot, then publish via a `qlen` release store.
-/// THESEUS_NO_STREAM leaves workers parked until a flush, which is the
-/// old drain-at-flush batching.
+/// Append `cmd` to the deferred raster queue, registering its pixel
+/// spans, and wake a worker so it streams while the guest keeps
+/// executing. Span registration and the append share the SUBMIT_LOCK
+/// critical section with `flush_raster`'s reclaim, so a push can never
+/// lose its spans or land in a just-collected slot. THESEUS_NO_STREAM
+/// leaves workers parked until a flush — the old drain-at-flush
+/// batching.
 fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
     // Bucketing is deferred to the actual enqueue so a command that
     // spent time in the pending slot pays for it exactly once.
@@ -6587,12 +6683,37 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
         (cmd.cls_tris, cmd.cls_off) = bucket_tris(&cmd.tris, cls);
     }
     let pool = raster_pool();
-    let mut i = pool.qlen.load(Ordering::Relaxed);
-    if i >= QUEUE_CAP {
+    if pool.qlen.load(Ordering::Relaxed) >= QUEUE_CAP {
         // Over-capacity just means an early flush — drains and resets.
+        // Runs before the lock: the reclaim inside takes SUBMIT_LOCK.
         flush_raster(mem);
-        i = pool.qlen.load(Ordering::Relaxed);
     }
+    let _g = SUBMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Register the command's pixel spans with the queue — the
+    // render-to-texture overlap check walks these deduplicated lists.
+    {
+        let mut q_rts = d3d_state()
+            .raster_rt_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut q_texs = d3d_state()
+            .raster_tex_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (writes, reads) = cmd_spans(&cmd);
+        for s in writes {
+            if !q_rts.contains(&s) {
+                q_rts.push(s);
+            }
+        }
+        for s in reads {
+            if !q_texs.contains(&s) {
+                q_texs.push(s);
+            }
+        }
+    }
+    let i = pool.qlen.load(Ordering::Relaxed);
+    debug_assert!(i < QUEUE_CAP);
     let b = match CMD_BOX_POOL.with(|p| p.borrow_mut().pop()) {
         // SAFETY: pooled boxes came from `Box::into_raw` below; reuse
         // overwrites the drained contents before publishing.
@@ -7145,9 +7266,11 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
 pub(crate) fn flush_raster(mem: &mut Memory) {
     // Draws still expanding on the producer are part of the queue
     // logically — anything that observes the queue must see them first.
-    producer_barrier(mem);
+    producer_barrier();
     // The held-back pending draw is part of the queue logically —
-    // anything that observes the queue must see it first.
+    // anything that observes the queue must see it first. Under the
+    // producer pipeline the pending draw lives on the producer and the
+    // barrier already closed it; this is for the inline paths.
     close_pending(mem);
     // Blt/Lock hazard flushes fire ~20k times a second against an
     // almost-always-empty queue — the whole drain/reclaim path below is
@@ -7161,6 +7284,7 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     if k <= 1 {
         // The serial path enqueues nothing; drain defensively.
         let pool = raster_pool();
+        let _g = SUBMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let n = pool.qlen.load(Ordering::Relaxed);
         let cmds: Vec<*mut DrawCmd> = (0..n)
             .map(|i| pool.slots[i].load(Ordering::Relaxed) as *mut DrawCmd)
@@ -7175,8 +7299,17 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
             pool.cls_owner[s].store(0, Ordering::Relaxed);
         }
         pool.items_done.store(0, Ordering::Relaxed);
-        d3d_state().raster_rt_spans.borrow_mut().clear();
-        d3d_state().raster_tex_spans.borrow_mut().clear();
+        d3d_state()
+            .raster_rt_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        d3d_state()
+            .raster_tex_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        drop(_g);
         for &p in &cmds {
             render_band(unsafe { &*p }, m, -1);
         }
@@ -7210,24 +7343,33 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     let qlen_at_flush = (pool.qlen.load(Ordering::Acquire) * PLAN_MOD
         - pool.items_done.load(Ordering::Acquire))
         / PLAN_MOD;
-    // Work the queue as an extra claimant until it drains; new commands
-    // cannot arrive mid-flush (the guest thread is this thread).
-    loop {
+    // Work the queue as an extra claimant until it drains. The producer
+    // may still be appending commands submitted before the barrier, so
+    // the exit check re-verifies under SUBMIT_LOCK: a push sneaking in
+    // between `items_done` reaching the target and the reclaim would
+    // otherwise be collected unrendered.
+    let submit_guard = loop {
         while let Some(s) = claim_class(pool, MAIN_OWNER) {
             run_class(pool, MAIN_OWNER, s, m, None);
         }
-        let target = pool.qlen.load(Ordering::Acquire) * PLAN_MOD;
-        if pool.items_done.load(Ordering::Acquire) >= target {
-            break;
+        {
+            let g = SUBMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.items_done.load(Ordering::Acquire)
+                >= pool.qlen.load(Ordering::Acquire) * PLAN_MOD
+            {
+                break g;
+            }
         }
         // The check-and-wait runs under `dmu`, and the last folder
         // notifies under `dmu`, so the completion signal can't be lost.
         let g = pool.dmu.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.items_done.load(Ordering::Acquire) >= target {
-            break;
+        if pool.items_done.load(Ordering::Acquire) >= pool.qlen.load(Ordering::Acquire) * PLAN_MOD {
+            // Likely done — loop around to the locked re-verify.
+            drop(g);
+            continue;
         }
         drop(pool.done.wait(g).unwrap_or_else(|e| e.into_inner()));
-    }
+    };
     // THESEUS_FLUSH_PROF reports where drain time goes: the caller's
     // claim loop vs the join wait for the other workers.
     if let Some(t0) = t0 {
@@ -7260,6 +7402,8 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     // `qlen` clears before the epoch bump: a claimant snapshots `rast_seq`
     // then `qlen`, so a new epoch can never pair with the old length —
     // and its claim CAS fails once the cursor's epoch half moved.
+    // `submit_guard` keeps SUBMIT_LOCK held so a producer push can't
+    // interleave with the reset; it registers its spans after the clear.
     let n = pool.qlen.load(Ordering::Relaxed);
     let cmds: Vec<*mut DrawCmd> = (0..n)
         .map(|i| pool.slots[i].load(Ordering::Relaxed) as *mut DrawCmd)
@@ -7271,8 +7415,17 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         pool.cls_owner[s].store(0, Ordering::Relaxed);
     }
     pool.items_done.store(0, Ordering::Relaxed);
-    d3d_state().raster_rt_spans.borrow_mut().clear();
-    d3d_state().raster_tex_spans.borrow_mut().clear();
+    d3d_state()
+        .raster_rt_spans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    d3d_state()
+        .raster_tex_spans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    drop(submit_guard);
     for &p in &cmds {
         let mut b = unsafe { Box::from_raw(p) };
         finish_draw(&b);
@@ -9625,6 +9778,14 @@ mod tests {
         }
         // Queued path: B merges into pending A; the fill closes and
         // follows it; C keeps a different state and stays separate.
+        fn submit_cmd(mem: &mut Memory, cmd: DrawCmd) {
+            if cmd.fill.is_some() {
+                let spans = cmd_spans(&cmd).0;
+                submit_fill(mem, cmd, spans);
+            } else {
+                submit_draw(mem, cmd);
+            }
+        }
         submit_cmd(&mut mem_a, mk_cmd(0, 0.0, 60.0));
         submit_cmd(&mut mem_a, mk_cmd(0, 120.0, 180.0));
         submit_cmd(&mut mem_a, fill_cmd());
