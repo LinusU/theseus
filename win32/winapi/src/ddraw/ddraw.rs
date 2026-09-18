@@ -441,6 +441,18 @@ impl Surface {
             );
             return None;
         };
+        self.pixels_to_rgba(pixels, palette, out)
+    }
+
+    /// Convert a raw pixel buffer — guest-memory or a deferred-present
+    /// staging copy — to the RGBA the host wants, using `palette` for
+    /// palettized formats.
+    pub(crate) fn pixels_to_rgba<'a>(
+        &self,
+        pixels: &'a [u8],
+        palette: &Option<Rc<RefCell<Palette>>>,
+        out: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
         Some(match self.bytes_per_pixel {
             1 => {
                 let palette = palette.as_ref()?;
@@ -922,34 +934,70 @@ impl Surface {
             back.width,
             back.height,
         );
-        back.update_texture(mem, &self.palette);
-        // THESEUS_FLIP_DUMP=<path> writes the back buffer's raw guest pixels
-        // as a PPM once (on the Nth flip, N from THESEUS_FLIP_DUMP_AT),
-        // so we can compare against what the texture shows.
-        if let Ok(path) = std::env::var("THESEUS_FLIP_DUMP") {
-            let at: u64 = std::env::var("THESEUS_FLIP_DUMP_AT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if flip_n == at
-                && let (Some(addr), true) = (back.pixels, back.bytes_per_pixel == 2)
+        // Deferred present: queue a class-strided copy of the finished
+        // back buffer into a staging slot, then upload whichever stage
+        // completed — the raster queue keeps draining behind the guest
+        // instead of this thread waiting on it. A frame always lands one
+        // flip late on screen. Both slots busy means the raster fell ~2
+        // frames behind, so the flush+upload below stays the fallback.
+        let bpp = back.bytes_per_pixel;
+        let mut shown = false;
+        if let Some(addr) = back.pixels.filter(|_| matches!(bpp, 1 | 2 | 4)) {
+            let (w, h) = (back.width, back.height);
+            let row_bytes = w * bpp;
+            if crate::ddraw::d3d7::defer_flip_copy(mem, addr, row_bytes, row_bytes, h, flip_n)
+                && let Some((stage, _)) = crate::ddraw::d3d7::defer_take(row_bytes, h, flip_n)
             {
-                let (w, h) = (back.width, back.height);
-                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                for i in 0..(w * h) {
-                    let p = mem.read::<u16>(addr + i * 2);
-                    out.push((((p >> 11) & 0x1f) << 3) as u8);
-                    out.push((((p >> 5) & 0x3f) << 2) as u8);
-                    out.push(((p & 0x1f) << 3) as u8);
+                let buf = stage.buf.lock().unwrap_or_else(|e| e.into_inner());
+                let src: &[u8] = unsafe {
+                    &*(buf.as_slice() as *const [std::sync::atomic::AtomicU8] as *const [u8])
+                };
+                let mut scratch = std::mem::take(&mut back.rgba_scratch);
+                if let Some(pixels) = back.pixels_to_rgba(src, &self.palette, &mut scratch)
+                    && let Target::Texture(texture) = &mut back.target
+                {
+                    texture.set_pixels(pixels, w * 4);
+                    window.borrow_mut().host.render(texture);
+                    shown = true;
                 }
-                let _ = std::fs::write(&path, out);
+                back.rgba_scratch = scratch;
             }
         }
-        let Target::Texture(texture) = &mut back.target else {
-            return DD::ERR_INVALIDSURFACETYPE;
-        };
-        let mut window = window.borrow_mut();
-        window.host.render(texture);
+        if !shown {
+            // The frame's queued draws must land before the upload —
+            // either deferral is off or the stage ring fell behind.
+            crate::ddraw::d3d7::flush_raster_at(mem, "flip");
+            crate::ddraw::d3d7::defer_mark(flip_n);
+            back.update_texture(mem, &self.palette);
+            // THESEUS_FLIP_DUMP=<path> writes the back buffer's raw guest
+            // pixels as a PPM once (on the Nth flip, N from
+            // THESEUS_FLIP_DUMP_AT), so we can compare against what the
+            // texture shows.
+            if let Ok(path) = std::env::var("THESEUS_FLIP_DUMP") {
+                let at: u64 = std::env::var("THESEUS_FLIP_DUMP_AT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if flip_n == at
+                    && let (Some(addr), true) = (back.pixels, back.bytes_per_pixel == 2)
+                {
+                    let (w, h) = (back.width, back.height);
+                    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    for i in 0..(w * h) {
+                        let p = mem.read::<u16>(addr + i * 2);
+                        out.push((((p >> 11) & 0x1f) << 3) as u8);
+                        out.push((((p >> 5) & 0x3f) << 2) as u8);
+                        out.push(((p & 0x1f) << 3) as u8);
+                    }
+                    let _ = std::fs::write(&path, out);
+                }
+            }
+            let Target::Texture(texture) = &mut back.target else {
+                return DD::ERR_INVALIDSURFACETYPE;
+            };
+            let mut window = window.borrow_mut();
+            window.host.render(texture);
+        }
         DD::OK
     }
 }

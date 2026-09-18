@@ -34,6 +34,10 @@ pub(crate) struct EnvKnobs {
     line_debug: bool,
     /// THESEUS_NO_STREAM=1 falls back to drain-at-flush batching.
     no_stream: bool,
+    /// THESEUS_NO_DEFER=1 presents synchronously at every Flip — the
+    /// default defers by a frame through a queued stage copy so the
+    /// guest thread never waits on the drain.
+    no_defer: bool,
     /// THESEUS_FLUSH_PROF=1 enables the per-claim wall-clock timing that
     /// fills `band_ns`; the clock reads are skipped otherwise.
     flush_prof: bool,
@@ -75,6 +79,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     }),
     no_ztest: std::env::var("THESEUS_NO_ZTEST").is_ok(),
     no_stream: std::env::var("THESEUS_NO_STREAM").is_ok(),
+    no_defer: std::env::var("THESEUS_NO_DEFER").is_ok(),
     no_producer: std::env::var("THESEUS_NO_PRODUCER").is_ok(),
     flush_prof: std::env::var("THESEUS_FLUSH_PROF").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
@@ -1542,6 +1547,7 @@ pub mod IDirect3DDevice7 {
                 cls_tris: Vec::new(),
                 cls_off: [0; PLAN_MOD + 1],
                 fill: Some(jobs),
+                copy: None,
                 min_y: 0,
                 max_y: max_rows as i32,
                 pixels_written: AtomicU32::new(0),
@@ -5214,6 +5220,83 @@ enum FillMode {
     Masked { val: u32, mask: u32, bpp: u32 },
 }
 
+/// A deferred present: a queued command that copies the back buffer's
+/// pixels into a host-side `Stage`. Like a deferred Clear, each residue
+/// class copies only its own scanlines (`y ≡ slot`), so the queue's
+/// per-class submission order places the copy after every earlier
+/// command's writes to those rows and before every later command's —
+/// the stage holds a complete, untorn frame with no extra locking.
+pub(crate) struct CopyJob {
+    /// Guest pixel base of the back buffer at enqueue time.
+    addr: u32,
+    /// Guest bytes per scanline.
+    pitch: u32,
+    /// Pixel bytes per scanline written into the stage.
+    row_bytes: u32,
+    /// Scanline count.
+    rows: u32,
+    /// The flip sequence this copy presents as.
+    frame: u64,
+    stage: &'static Stage,
+}
+
+/// One deferred-frame staging buffer. Workers write `buf`
+/// class-strided; the emulation thread reads it only after `ready`
+/// publishes a frame (Release/Acquire on `done` orders the row writes).
+pub(crate) struct Stage {
+    /// Raw guest-format pixels, `rows * row_bytes` bytes.
+    pub(crate) buf: Mutex<Vec<AtomicU8>>,
+    /// Residue classes that finished their slice of the in-flight copy;
+    /// the copy is complete when this reaches PLAN_MOD (or 1 on the
+    /// serial path).
+    done: AtomicU32,
+    /// Flip number whose copy is filling `buf` right now — 0 when the
+    /// slot is free for the next enqueue.
+    busy: AtomicU64,
+    /// Flip number whose complete pixels `buf` currently holds.
+    ready: AtomicU64,
+    /// Geometry of the frame `ready` names — the presenter skips a
+    /// stage whose size no longer matches the live back buffer.
+    stage_rows: AtomicU32,
+    stage_row_bytes: AtomicU32,
+}
+
+/// Deferred-present staging ring. A slot still `busy` at enqueue means
+/// the raster fell ~STAGES.len() frames behind and the caller drains
+/// synchronously — deferral self-limits to a bounded pipeline depth and
+/// degrades to the old drain-at-flip path under backpressure. The copy
+/// command itself lands behind the whole outstanding backlog, so the
+/// ring needs a few frames of slack before `busy` can force a drain.
+static STAGES: LazyLock<[Stage; 4]> = LazyLock::new(|| {
+    std::array::from_fn(|_| Stage {
+        buf: Mutex::new(Vec::new()),
+        done: AtomicU32::new(0),
+        busy: AtomicU64::new(0),
+        ready: AtomicU64::new(0),
+        stage_rows: AtomicU32::new(0),
+        stage_row_bytes: AtomicU32::new(0),
+    })
+});
+
+/// The highest frame number already handed to the presenter.
+static DEFER_PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+/// THESEUS_FLUSH_STATS diagnostics: successful deferred enqueues vs
+/// busy-slot fallbacks, plus queue/channel depth at enqueue time.
+static DEFER_OK: AtomicU64 = AtomicU64::new(0);
+static DEFER_BUSY: AtomicU64 = AtomicU64::new(0);
+static DEFER_QLEN: AtomicU64 = AtomicU64::new(0);
+static DEFER_PEND: AtomicU64 = AtomicU64::new(0);
+
+/// Adaptive shutoff: when staged copies keep finishing too late to
+/// present (the producer channel is saturated), deferral only wastes a
+/// per-frame copy. After this many consecutive `defer_take` misses,
+/// suspend enqueueing for this many flips, then retry.
+static DEFER_MISS_STREAK: AtomicU64 = AtomicU64::new(0);
+static DEFER_OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+const DEFER_MISS_MAX: u64 = 8;
+const DEFER_OFF_LEN: u64 = 64;
+
 /// Group tri indices by residue class: `cls_tris[cls_off[s]..cls_off[s+1]]`
 /// lists the tris whose `class_mask` covers class s, in submission order.
 /// A claimed class then walks only its bucket instead of scanning the
@@ -5267,6 +5350,9 @@ struct DrawCmd {
     cls_off: [u32; PLAN_MOD + 1],
     /// Present instead of geometry for a deferred Clear.
     fill: Option<Vec<FillJob>>,
+    /// Present instead of geometry for a deferred-present back-buffer
+    /// copy — the class-strided snapshot a Flip presents one frame late.
+    copy: Option<CopyJob>,
     /// Screen-space row range over every vertex, clamped the same way the
     /// per-triangle test clamps — a residue class with no scanline inside
     /// skips the whole command without scanning its vertex list.
@@ -6515,6 +6601,7 @@ fn expand_draw(pd: PendingDraw) -> DrawCmd {
         cls_tris: Vec::new(),
         cls_off: [0; PLAN_MOD + 1],
         fill: None,
+        copy: None,
         min_y: cmd_min_y,
         max_y: cmd_max_y,
         pixels_written: AtomicU32::new(0),
@@ -6547,7 +6634,14 @@ fn close_pending(mem: &mut Memory) {
 /// write. Registered at push time so the shared lists always describe
 /// exactly the queued batch.
 fn cmd_spans(cmd: &DrawCmd) -> (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>) {
-    if let Some(jobs) = &cmd.fill {
+    if cmd.copy.is_some() {
+        // The deferred-present copy needs no span registration: its
+        // ordering against both earlier and later writers of the back
+        // buffer comes from per-class submission order, and registering
+        // the read would force every subsequent back-buffer draw to
+        // flush — defeating the deferral.
+        (Vec::new(), Vec::new())
+    } else if let Some(jobs) = &cmd.fill {
         (
             jobs.iter()
                 .map(|j| j.addr..j.addr.saturating_add(j.rows * j.pitch))
@@ -6627,7 +6721,7 @@ fn submit_draw(mem: &mut Memory, mut cmd: DrawCmd) {
 /// against queued texture reads — a conflict flushes so the fill can't
 /// overwrite pixels a queued draw still samples.
 fn submit_fill(mem: &mut Memory, cmd: DrawCmd, spans: Vec<std::ops::Range<u32>>) {
-    debug_assert!(cmd.fill.is_some());
+    debug_assert!(cmd.fill.is_some() || cmd.copy.is_some());
     close_pending(mem);
     let overlap =
         |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
@@ -6743,7 +6837,7 @@ fn tex_spans(t: &RastTargets) -> impl Iterator<Item = std::ops::Range<u32>> + '_
 /// Emit the per-draw diagnostics. `drew_since_clear` is latched at
 /// enqueue — a Clear can arrive while this draw is still queued.
 fn finish_draw(cmd: &DrawCmd) {
-    if cmd.fill.is_some() {
+    if cmd.fill.is_some() || cmd.copy.is_some() {
         return;
     }
     let px = cmd.pixels_written.load(Ordering::Relaxed);
@@ -7245,7 +7339,17 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
         })
         .collect();
     rows.sort();
-    log::warn!("flushstats {}", rows.join(" | "));
+    let ok = DEFER_OK.swap(0, Ordering::Relaxed);
+    log::warn!(
+        "flushstats {} | defer_ok={} defer_busy={} qlen={} pend={} enq_qlen={:.0} enq_pend={:.0}",
+        rows.join(" | "),
+        ok,
+        DEFER_BUSY.swap(0, Ordering::Relaxed),
+        raster_pool().qlen.load(Ordering::Relaxed),
+        PEND_SEQ.load(Ordering::Relaxed) - PEND_DONE.load(Ordering::Relaxed),
+        DEFER_QLEN.swap(0, Ordering::Relaxed) as f64 / ok.max(1) as f64,
+        DEFER_PEND.swap(0, Ordering::Relaxed) as f64 / ok.max(1) as f64,
+    );
 }
 
 pub(crate) fn flush_raster(mem: &mut Memory) {
@@ -7302,6 +7406,140 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         // the next pass drains whatever those jobs queued.
         producer_barrier();
     }
+}
+
+/// Deferred-present enqueue: queue a class-strided copy of the back
+/// buffer's pixels into a free stage slot. Returns false when deferral
+/// can't run this flip — no parallel workers, no streaming queue, or
+/// both stage slots still in flight (the raster is ~2 frames behind) —
+/// and the caller falls back to the synchronous drain-and-present path.
+/// The copy registers no hazard spans: its ordering against every
+/// earlier and later writer of the back buffer is the queue's per-class
+/// submission order.
+pub(crate) fn defer_flip_copy(
+    mem: &mut Memory,
+    addr: u32,
+    pitch: u32,
+    row_bytes: u32,
+    rows: u32,
+    frame: u64,
+) -> bool {
+    if ENV_KNOBS.no_defer
+        || ENV_KNOBS.no_stream
+        || ENV_KNOBS.par_threads <= 1
+        || frame < DEFER_OFF_UNTIL.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let stage = &STAGES[frame as usize % STAGES.len()];
+    if stage.busy.load(Ordering::Acquire) != 0 {
+        DEFER_BUSY.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    DEFER_OK.fetch_add(1, Ordering::Relaxed);
+    if std::env::var("THESEUS_FLUSH_STATS").is_ok() {
+        DEFER_QLEN.fetch_add(
+            raster_pool()
+                .qlen
+                .load(Ordering::Acquire)
+                .saturating_sub(raster_pool().items_done.load(Ordering::Acquire) / PLAN_MOD)
+                as u64,
+            Ordering::Relaxed,
+        );
+        DEFER_PEND.fetch_add(
+            PEND_SEQ.load(Ordering::Relaxed) - PEND_DONE.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+    {
+        let need = rows as usize * row_bytes as usize;
+        let mut buf = stage.buf.lock().unwrap_or_else(|e| e.into_inner());
+        if buf.len() < need {
+            buf.resize_with(need, || AtomicU8::new(0));
+        }
+    }
+    stage.done.store(0, Ordering::Relaxed);
+    stage.busy.store(frame, Ordering::Release);
+    let cmd = DrawCmd {
+        prim: 0,
+        fvf: 0,
+        vcount: 0,
+        t: RastTargets::default(),
+        zbuf_addr: 0,
+        zbuf_mask: 0,
+        zstride: 0,
+        stride: 0,
+        tris: Vec::new(),
+        seg_verts: Vec::new(),
+        cls_tris: Vec::new(),
+        cls_off: [0; PLAN_MOD + 1],
+        fill: None,
+        copy: Some(CopyJob {
+            addr,
+            pitch,
+            row_bytes,
+            rows,
+            frame,
+            stage,
+        }),
+        min_y: 0,
+        max_y: rows as i32,
+        pixels_written: AtomicU32::new(0),
+        last_color: AtomicU32::new(0),
+        probe_hit: AtomicBool::new(false),
+        probe_miss: AtomicBool::new(false),
+    };
+    if !ENV_KNOBS.no_producer {
+        PEND_SEQ.fetch_add(1, Ordering::Release);
+        let p = producer(mem.bytes.as_ptr() as usize, mem.bytes.len());
+        match p.jobs.send(ProdJob::Cmd(Box::new(cmd), Vec::new())) {
+            Ok(()) => return true,
+            Err(e) => {
+                PEND_SEQ.fetch_sub(1, Ordering::Release);
+                if let ProdJob::Cmd(cmd, spans) = e.0 {
+                    submit_fill(mem, *cmd, spans);
+                }
+                return true;
+            }
+        }
+    }
+    submit_fill(mem, cmd, Vec::new());
+    true
+}
+
+/// The newest fully-copied deferred stage not yet presented, if its
+/// geometry matches the live back buffer. Marks the frame presented on
+/// success — a stage skipped for a size mismatch stays presentable for
+/// a caller whose buffer still matches it. A miss after a successful
+/// `defer_flip_copy` counts toward the adaptive shutoff.
+pub(crate) fn defer_take(row_bytes: u32, rows: u32, frame: u64) -> Option<(&'static Stage, u64)> {
+    let presented = DEFER_PRESENTED.load(Ordering::Relaxed);
+    let mut best: Option<(&'static Stage, u64)> = None;
+    for s in STAGES.iter() {
+        let r = s.ready.load(Ordering::Acquire);
+        if r > presented
+            && s.stage_rows.load(Ordering::Relaxed) == rows
+            && s.stage_row_bytes.load(Ordering::Relaxed) == row_bytes
+            && best.is_none_or(|(_, b)| r > b)
+        {
+            best = Some((s, r));
+        }
+    }
+    if let Some((_, r)) = best {
+        DEFER_PRESENTED.store(r, Ordering::Relaxed);
+        DEFER_MISS_STREAK.store(0, Ordering::Relaxed);
+    } else if DEFER_MISS_STREAK.fetch_add(1, Ordering::Relaxed) + 1 >= DEFER_MISS_MAX {
+        DEFER_OFF_UNTIL.store(frame + DEFER_OFF_LEN, Ordering::Relaxed);
+        DEFER_MISS_STREAK.store(0, Ordering::Relaxed);
+    }
+    best
+}
+
+/// A synchronous present already showed this frame — staged copies of
+/// anything older must stay unpresented or the screen would regress to
+/// an earlier frame.
+pub(crate) fn defer_mark(frame: u64) {
+    DEFER_PRESENTED.fetch_max(frame, Ordering::Relaxed);
 }
 
 /// Drain every queued command — serial or parallel per the thread count —
@@ -7496,6 +7734,13 @@ fn drain_queued(mem: &mut Memory) {
 /// Return a completed draw's vertex buffers to the pools — capacity is
 /// kept, contents discarded. Runs on the emulation thread at flush.
 fn recycle_verts(b: &mut DrawCmd) {
+    if let Some(cp) = &b.copy {
+        // Reclaim only runs after the batch fully drained, so the copy
+        // finished — but if the command was somehow consumed unrun,
+        // clearing `busy` unblocks the stage slot for the next defer.
+        cp.stage.done.store(0, Ordering::Relaxed);
+        cp.stage.busy.store(0, Ordering::Relaxed);
+    }
     let tri = std::mem::take(&mut b.tris);
     if tri.capacity() != 0 && tri.capacity() <= POOL_ELEM_CAP {
         TRI_VERT_POOL.with(|p| {
@@ -7557,6 +7802,50 @@ fn apply_fill(buf: &mut [u8], mode: FillMode) {
                 }
             }
         }
+    }
+}
+
+/// Copy one class's scanline slice of a deferred-present snapshot into
+/// the stage buffer — the read side of `wr_range`'s split. The last
+/// class to finish publishes the frame; every earlier command's rows
+/// are already in guest memory (per-class order) and every later
+/// command's rows come after.
+fn render_copy(cp: &CopyJob, m: PixMem, slot: i32) {
+    let (mut y, step, visits) = if slot < 0 {
+        (0u32, 1u32, 1u32)
+    } else {
+        (slot as u32, PLAN_MOD as u32, PLAN_MOD as u32)
+    };
+    {
+        let buf = cp.stage.buf.lock().unwrap_or_else(|e| e.into_inner());
+        while y < cp.rows {
+            let src = cp.addr.wrapping_add(y * cp.pitch);
+            let n = cp.row_bytes as usize;
+            if let Some(s) = m.b.get(src as usize..src as usize + n)
+                && let Some(d) = buf.get(y as usize * n..y as usize * n + n)
+            {
+                // SAFETY: AtomicU8 is layout-identical to u8. Class
+                // order guarantees no other thread reads or writes this
+                // row right now: its writers are earlier commands in
+                // this class, its next writers are later commands in
+                // this class.
+                let s = unsafe { &*(s as *const [AtomicU8] as *const [u8]) };
+                // SAFETY: ditto — this class owns the destination row.
+                let d = unsafe { std::slice::from_raw_parts_mut(d.as_ptr() as *mut u8, d.len()) };
+                d.copy_from_slice(s);
+            }
+            y += step;
+        }
+    }
+    // The final visit publishes the frame: `done`'s Release store
+    // orders every class's row writes ahead of `ready`'s.
+    if cp.stage.done.fetch_add(1, Ordering::AcqRel) + 1 == visits {
+        cp.stage.stage_rows.store(cp.rows, Ordering::Relaxed);
+        cp.stage
+            .stage_row_bytes
+            .store(cp.row_bytes, Ordering::Relaxed);
+        cp.stage.ready.store(cp.frame, Ordering::Release);
+        cp.stage.busy.store(0, Ordering::Release);
     }
 }
 
@@ -7672,6 +7961,10 @@ static SCALAR_PX: AtomicU64 = AtomicU64::new(0);
 fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = simd;
+    if let Some(cp) = &cmd.copy {
+        render_copy(cp, m, slot);
+        return;
+    }
     if let Some(jobs) = &cmd.fill {
         render_fill(jobs, m, slot);
         return;
@@ -9114,6 +9407,7 @@ mod tests {
             cls_tris,
             cls_off,
             fill: None,
+            copy: None,
             min_y,
             max_y,
             pixels_written: AtomicU32::new(0),
@@ -9225,6 +9519,7 @@ mod tests {
             cls_tris,
             cls_off,
             fill: None,
+            copy: None,
             min_y,
             max_y,
             pixels_written: AtomicU32::new(0),
@@ -9381,6 +9676,7 @@ mod tests {
                 cls_tris,
                 cls_off,
                 fill: None,
+                copy: None,
                 min_y,
                 max_y,
                 pixels_written: AtomicU32::new(0),
@@ -9581,6 +9877,7 @@ mod tests {
                             },
                         },
                     ]),
+                    copy: None,
                     min_y: 0,
                     max_y: RH as i32,
                     pixels_written: AtomicU32::new(0),
@@ -9666,6 +9963,7 @@ mod tests {
                 cls_tris,
                 cls_off,
                 fill: None,
+                copy: None,
                 min_y,
                 max_y,
                 pixels_written: AtomicU32::new(0),
@@ -9769,6 +10067,7 @@ mod tests {
                 cls_tris,
                 cls_off,
                 fill: None,
+                copy: None,
                 min_y,
                 max_y,
                 pixels_written: AtomicU32::new(0),
@@ -9800,6 +10099,7 @@ mod tests {
                     plen: 2,
                 },
             }]),
+            copy: None,
             min_y: 0,
             max_y: RH as i32,
             pixels_written: AtomicU32::new(0),

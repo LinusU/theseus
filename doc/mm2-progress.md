@@ -679,3 +679,31 @@ Suspects worth a look when the backlog is otherwise blocked:
   (`git stash drop`). Check: `check.sh: OK (fmt 0 files,
   whitespace)`. Next: the outlined-leaf tail is now tiny; remaining
   levers stay deferred present or register-locals in generated blocks.
+- 2026-09-18 deferred present via queued stage copy: What: `Flip` no
+  longer drains the raster queue. It enqueues a `CopyJob` command that
+  snapshots the back buffer into a host `Stage` ring — each residue
+  class copies only its own scanlines (`y≡slot`), so the queue's
+  per-class order puts the copy after the frame's writes and before
+  the next frame's, tearing-free with no extra locking. The next flips
+  upload whichever stage completed (`defer_take`, newest-ready-wins)
+  and a fallback `flush_raster`+direct upload runs whenever no stage
+  is ready or a slot stayed `busy` ~4 frames — bounded, and it marks
+  `DEFER_PRESENTED` so stale stages can't regress the screen. An
+  adaptive shutoff (8 consecutive take-misses -> 64 flips off) covers
+  producer saturation. THESEUS_NO_DEFER disables. Repro:
+  `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
+  THESEUS_FLUSH_STATS=1 THESEUS_INJECT_VKEY=... ./target/fast/mm2
+  /tmp/mm2g` -> in-race `defer_ok≈640/5s, defer_busy=0` but every copy
+  landed ~5 frames late (`enq_pend≈630`: the producer channel is the
+  bottleneck on this loaded box), so take-misses forced the fallback
+  and the shutoff now keeps overhead ~nil. Menus show `flip: calls=0`
+  (fully deferred). Clean-machine win pending producer headroom.
+  Change: `win32/winapi/src/ddraw/d3d7.rs` (`CopyJob`/`Stage`/`STAGES`,
+  `render_copy`, `defer_flip_copy`/`defer_take`/`defer_mark`),
+  `ddraw.rs` (`pixels_to_rgba` split, deferred present in `flip`),
+  `ddraw7.rs` (unconditional pre-flip flush removed — `flip` owns it).
+  Check: `check.sh: OK (fmt 3 files, clippy+test winapi, build mm2,
+  whitespace)`; 275 tests pass. Next: in-race throughput is bounded by
+  the single-threaded producer's draw expansion (~46us/draw, ~5-frame
+  channel backlog) — parallel expansion with ordered push or a cheaper
+  `expand_draw` is the remaining structural lever.

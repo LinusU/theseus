@@ -1264,9 +1264,9 @@ pub mod IDirectDrawSurface7 {
         _lpDDSurfaceTargetOverride: u32,
         _dwFlags: u32,
     ) -> DD {
-        // The flip uploads the back buffer — drain the deferred raster
-        // queue so the frame's draws are complete first.
-        crate::ddraw::d3d7::flush_raster_at(&mut ctx.memory, "flip");
+        // The flip uploads the back buffer; `Surface::flip` either queues
+        // a deferred-present copy (the queue keeps streaming) or drains
+        // the raster queue first when the fallback path runs.
         let result = {
             let surfaces = state().surf.borrow_mut();
             let Some(surface) = surfaces.get(&this) else {
