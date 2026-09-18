@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 row-scope memory bounds for the NEON gather windows:
+  What: `zraw`/`rtraw` prove `row + px_hi*2 + 8 <= mem_len` once per row,
+  so the per-chunk `rd16x4`/`wr16x4` bounds checks on the z-buffer row,
+  the blend destination, and the color store become raw `vld1`/`vst1`
+  (also skipping the `za` store roundtrip — the z field vector stores
+  directly). Repro: London roam 90 s -> 47520/46200 flips (band
+  ~43-50k). Bit-for-bit pool drain and 59 ddraw tests pass. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: kernel is ~65% of
+  drain and now mostly intrinsic pixel math; remaining obvious items are
+  the ~20 per-row splats (needs row loop inside `run`, ~0.5%) and the
+  `run` tail's zf_a/pass_a stores feeding the rare per-lane fallbacks.
 - 2026-09-18 drop the write-only `recent` ring + fix SSE min/max tie:
   What: `Context.recent` was written per `cpu_loop` step and never read —
   removed (field, write, ~45 initializers). Also fixed a real correctness

@@ -4249,6 +4249,14 @@ pub(crate) mod neon {
                 && (py as u32) < t.zbuf_height
                 && (t.zwrite != 0 || t.zfunc < 8);
             let zwrite_on = t.zwrite != 0;
+            // Whole-window memory checks at row scope: the widest chunk
+            // access is an 8-byte vector at px*2, so `px_hi*2 + 8` covers
+            // every lane the loop can reach. When they hold, the per-chunk
+            // rd16x4/wr16x4 bounds checks collapse to raw ld1/st1.
+            let lim = self.m.b.len() as u64;
+            let bp = self.m.b.as_ptr() as *const u8;
+            let zraw = zrow_ok && zrow as u64 + px_hi as u64 * 2 + 8 <= lim;
+            let rtraw = rtrow as u64 + px_hi as u64 * 2 + 8 <= lim;
 
             let mut px = px_lo;
             // The last partial chunk runs with the excess lanes masked —
@@ -4312,7 +4320,14 @@ pub(crate) mod neon {
                         // load replaces four bounds-checked reads. Lanes
                         // with `zin == 0` read dead bytes that `pass`
                         // masks out below (they never compare or write).
-                        if let Some(w) = m.rd16x4(zrow + px as u32 * 2) {
+                        if zraw {
+                            // SAFETY: `zraw` proved px_hi*2+8 inside memory.
+                            zcur_v = unsafe {
+                                vmovl_u16(vld1_u16(
+                                    bp.add(zrow as usize + px as usize * 2) as *const u16
+                                ))
+                            };
+                        } else if let Some(w) = m.rd16x4(zrow + px as u32 * 2) {
                             zcur_v = unsafe { vmovl_u16(vld1_u16(w.as_ptr())) };
                         } else {
                             let mut zcur = [0u32; 4];
@@ -4590,17 +4605,22 @@ pub(crate) mod neon {
                 if t.alpha_blend != 0 {
                     // Four consecutive u16s, same as the zcur gather:
                     // failed lanes read dead bytes that `pass` discards.
-                    let dch = match m.rd16x4(rtrow + px as u32 * 2) {
-                        Some(w) => unsafe { vld1_u16(w.as_ptr()) },
-                        None => {
-                            let mut da = [0u16; 4];
-                            for (i, d) in da.iter_mut().enumerate() {
-                                if pass_a[i] != 0 {
-                                    *d =
-                                        depth_read(m, rtrow + (px + i as i32) as u32 * 2, 2) as u16;
+                    let dch = if rtraw {
+                        // SAFETY: `rtraw` proved px_hi*2+8 inside memory.
+                        unsafe { vld1_u16(bp.add(rtrow as usize + px as usize * 2) as *const u16) }
+                    } else {
+                        match m.rd16x4(rtrow + px as u32 * 2) {
+                            Some(w) => unsafe { vld1_u16(w.as_ptr()) },
+                            None => {
+                                let mut da = [0u16; 4];
+                                for (i, d) in da.iter_mut().enumerate() {
+                                    if pass_a[i] != 0 {
+                                        *d = depth_read(m, rtrow + (px + i as i32) as u32 * 2, 2)
+                                            as u16;
+                                    }
                                 }
+                                unsafe { vld1_u16(da.as_ptr()) }
                             }
-                            unsafe { vld1_u16(da.as_ptr()) }
                         }
                     };
                     let (sa_n, inv) = if t.src_blend == 5 {
@@ -4657,11 +4677,21 @@ pub(crate) mod neon {
                 let full = vminvq_u32(pass) == u32::MAX;
                 if zwrite_on {
                     if full && vminvq_u32(zin) == u32::MAX {
-                        let mut za = [0u16; 4];
-                        unsafe { vst1_u16(za.as_mut_ptr(), vmovn_u32(zfin)) };
-                        if !m.wr16x4(zrow + px as u32 * 2, za) {
-                            for (i, &zf) in zf_a.iter().enumerate() {
-                                depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf);
+                        if zraw {
+                            // SAFETY: `zraw` proved px_hi*2+8 inside memory.
+                            unsafe {
+                                vst1_u16(
+                                    bp.add(zrow as usize + px as usize * 2) as *mut u16,
+                                    vmovn_u32(zfin),
+                                )
+                            };
+                        } else {
+                            let mut za = [0u16; 4];
+                            unsafe { vst1_u16(za.as_mut_ptr(), vmovn_u32(zfin)) };
+                            if !m.wr16x4(zrow + px as u32 * 2, za) {
+                                for (i, &zf) in zf_a.iter().enumerate() {
+                                    depth_write(m, zrow + (px + i as i32) as u32 * 2, 2, zf);
+                                }
                             }
                         }
                     } else {
@@ -4672,7 +4702,17 @@ pub(crate) mod neon {
                         }
                     }
                 }
-                if full && m.wr16x4(rtrow + px as u32 * 2, col_a) {
+                let wide = full
+                    && if rtraw {
+                        // SAFETY: `rtraw` proved px_hi*2+8 inside memory.
+                        unsafe {
+                            vst1_u16(bp.add(rtrow as usize + px as usize * 2) as *mut u16, col)
+                        };
+                        true
+                    } else {
+                        m.wr16x4(rtrow + px as u32 * 2, col_a)
+                    };
+                if wide {
                     nw = 4;
                     lc = col_a[3] as u32;
                 } else {
