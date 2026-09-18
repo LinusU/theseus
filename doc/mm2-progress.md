@@ -619,3 +619,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   in-race; remaining non-work main time is a structural join tail —
   next levers would be PLAN_MOD=64 (halve per-class tail, widens
   class_mask to u64) or deferred present (large ring-reclaim redesign).
+- 2026-09-18 PLAN_MOD=64 measured, reverted: What: raised the
+  residue-class count to halve the per-class drain tail — required
+  `class_mask: u32->u64` and was measured slower: `THESEUS_FLUSH_PROF`
+  in-race flush avg ~6.0ms at qlen~210 vs ~4.0ms at qlen~105 on 32
+  classes, and ~8% fewer total flushes in the same 95s window. Doubled
+  bucket/claim/kernel-prologue overhead per cmd outweighs the finer
+  tail; same-class ordering can't be split anyway (cmds sharing rows
+  must render in order). Also note: a `u64` mask with `PLAN_MOD=32` is
+  WRONG — `rotate_left` wraps bits into classes ≥32 and panics
+  `bucket_tris`; mask width must equal PLAN_MOD. Repro: London roam
+  flushprof logs (`/tmp/mm2-fp64.log` vs `/tmp/mm2-fp32c.log`).
+  Change: none kept (reverted). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass on the
+  reverted state. Next: the drain tail is now dominated by genuinely
+  busy workers, not unclaimed work — remaining levers are deferred
+  present (risky ring redesign) or accepting the ~52k plateau.
