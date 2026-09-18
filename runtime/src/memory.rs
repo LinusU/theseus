@@ -80,6 +80,19 @@ impl<'a> Memory<'a> {
         }
     }
 
+    /// A view over an arbitrary byte buffer — used by paths that read a
+    /// call-time snapshot instead of live guest memory (e.g. deferred
+    /// raster expansion on a producer thread).
+    pub fn from_bytes_slice(bytes: &'a mut [u8]) -> Self {
+        Memory {
+            bytes,
+            null_page: false,
+            watch: 0,
+            watch_val: 0,
+            dummy: [0],
+        }
+    }
+
     #[track_caller]
     #[inline(never)]
     pub fn null_ptr(&self, addr: u32) {

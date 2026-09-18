@@ -40,6 +40,9 @@ pub(crate) struct EnvKnobs {
     /// Scanline-band workers for the deferred raster queue; <= 1 renders
     /// every draw inline exactly as before.
     pub(crate) par_threads: usize,
+    /// THESEUS_NO_PRODUCER=1 expands draws on the emulation thread instead
+    /// of the producer thread (submit stays deferred either way).
+    no_producer: bool,
     /// THESEUS_SRC_DUMP=<path>/_AT=<n> dump the nth 640x480 blit source.
     pub(crate) src_dump: Option<String>,
     pub(crate) src_dump_at: u64,
@@ -72,6 +75,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     }),
     no_ztest: std::env::var("THESEUS_NO_ZTEST").is_ok(),
     no_stream: std::env::var("THESEUS_NO_STREAM").is_ok(),
+    no_producer: std::env::var("THESEUS_NO_PRODUCER").is_ok(),
     flush_prof: std::env::var("THESEUS_FLUSH_PROF").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
     par_threads: std::env::var("THESEUS_PAR_RASTER")
@@ -1526,6 +1530,9 @@ pub mod IDirect3DDevice7 {
                 }
             }
             let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
+            // Draws still expanding on the producer must land in the
+            // queue before this fill so submission order is preserved.
+            producer_barrier(&mut ctx.memory);
             submit_cmd(
                 &mut ctx.memory,
                 DrawCmd {
@@ -3614,22 +3621,39 @@ fn blend_factor(blend: u32, s: f32, d: f32, sa: f32, da: f32) -> f32 {
 /// Blend `src` onto `dst`, both RGB565. `sa` is the interpolated source
 /// alpha in 0..255; a 565 render target carries no alpha so da is 1.
 fn blend_565(dst: u16, src: u16, sa: f32, sblend: u32, dblend: u32) -> u16 {
-    let sa = sa / 255.0;
     // SRCALPHA/INVSRCALPHA is the only pair MM2 programs — collapse the
-    // factor dispatch to `src*sa + dst*(1-sa)` per channel.
+    // factor dispatch to an integer lerp per channel:
+    // (s*sa + d*(255-sa) + 128) >> 8. The interpolated alpha is integral
+    // in 0..=255 and sa+inv == 255 keeps the result <= the channel max,
+    // so no clamp is needed. Matches the NEON u16 lanes bit-for-bit.
     if sblend == 5 && dblend == 6 {
-        let inv = 1.0 - sa;
+        let sa = sa as u32;
+        let inv = 255 - sa;
         let mut out = 0u16;
         let mut shift = 0;
-        for (bits, max) in [(5u32, 31.0f32), (6, 63.0), (5, 31.0)] {
+        for bits in [5u32, 6, 5] {
             let m = (1u16 << bits) - 1;
-            let s = ((src >> shift) & m) as f32 / max;
-            let d = ((dst >> shift) & m) as f32 / max;
-            out |= (((s * sa + d * inv).clamp(0.0, 1.0) * max) as u16) << shift;
+            let s = ((src >> shift) & m) as u32;
+            let d = ((dst >> shift) & m) as u32;
+            out |= (((s * sa + d * inv + 128) >> 8) as u16) << shift;
             shift += bits;
         }
         return out;
     }
+    if sblend == 2 && dblend == 2 {
+        // ONE/ONE: saturating add per channel.
+        let mut out = 0u16;
+        let mut shift = 0;
+        for bits in [5u32, 6, 5] {
+            let m = (1u16 << bits) - 1;
+            let s = (src >> shift) & m;
+            let d = (dst >> shift) & m;
+            out |= (s + d).min(m) << shift;
+            shift += bits;
+        }
+        return out;
+    }
+    let sa = sa / 255.0;
     let da = 1.0;
     let mut out = 0u16;
     let mut shift = 0;
@@ -4692,42 +4716,43 @@ pub(crate) mod neon {
                                 }
                             }
                         };
-                        let (sa_n, inv) = if t.src_blend == 5 {
-                            let sa_n = vdivq_f32(vcvtq_f32_u32(vmovl_u16(sa)), vdupq_n_f32(255.0));
-                            (sa_n, vsubq_f32(one4, sa_n))
-                        } else {
-                            (one4, one4)
-                        };
-                        let m31 = vdupq_n_f32(31.0);
-                        let m63 = vdupq_n_f32(63.0);
+                        // Channel math stays in u16 lanes — sa+inv == 255
+                        // and 63*255*2 + 128 < 2^16 — so the lerp needs no
+                        // clamp and matches `blend_565` bit-for-bit.
                         let b31 = vdup_n_u16(0x1f);
                         let b63 = vdup_n_u16(0x3f);
-                        let un5 = |v: uint16x4_t| vcvtq_f32_u32(vmovl_u16(vand_u16(v, b31)));
-                        let un6 = |v: uint16x4_t| vcvtq_f32_u32(vmovl_u16(vand_u16(v, b63)));
-                        let q = |s: float32x4_t, d: float32x4_t, mx: float32x4_t| {
-                            vmovn_u32(vcvtq_u32_f32(vmulq_f32(
-                                vminnmq_f32(
-                                    vmaxnmq_f32(
-                                        vaddq_f32(vmulq_f32(s, sa_n), vmulq_f32(d, inv)),
-                                        zero4,
-                                    ),
-                                    one4,
+                        if t.src_blend == 5 {
+                            // SRCALPHA/INVSRCALPHA: integer lerp
+                            // (s*sa + d*(255-sa) + 128) >> 8 per channel.
+                            let inv = vsub_u16(vdup_n_u16(255), sa);
+                            let half = vdup_n_u16(128);
+                            let lerp = |s: uint16x4_t, d: uint16x4_t| {
+                                vshr_n_u16(
+                                    vadd_u16(vadd_u16(vmul_u16(s, sa), vmul_u16(d, inv)), half),
+                                    8,
+                                )
+                            };
+                            let r = lerp(vshr_n_u16(col, 11), vshr_n_u16(dch, 11));
+                            let g = lerp(
+                                vand_u16(vshr_n_u16(col, 5), b63),
+                                vand_u16(vshr_n_u16(dch, 5), b63),
+                            );
+                            let b = lerp(vand_u16(col, b31), vand_u16(dch, b31));
+                            col = vorr_u16(vorr_u16(vshl_n_u16(r, 11), vshl_n_u16(g, 5)), b);
+                        } else {
+                            // ONE/ONE: saturating add per channel.
+                            let r =
+                                vmin_u16(vadd_u16(vshr_n_u16(col, 11), vshr_n_u16(dch, 11)), b31);
+                            let g = vmin_u16(
+                                vadd_u16(
+                                    vand_u16(vshr_n_u16(col, 5), b63),
+                                    vand_u16(vshr_n_u16(dch, 5), b63),
                                 ),
-                                mx,
-                            )))
-                        };
-                        let or_ = q(
-                            vdivq_f32(vcvtq_f32_u32(vmovl_u16(vshr_n_u16(col, 11))), m31),
-                            vdivq_f32(vcvtq_f32_u32(vmovl_u16(vshr_n_u16(dch, 11))), m31),
-                            m31,
-                        );
-                        let og = q(
-                            vdivq_f32(un6(vshr_n_u16(col, 5)), m63),
-                            vdivq_f32(un6(vshr_n_u16(dch, 5)), m63),
-                            m63,
-                        );
-                        let ob = q(vdivq_f32(un5(col), m31), vdivq_f32(un5(dch), m31), m31);
-                        col = vorr_u16(vorr_u16(vshl_n_u16(or_, 11), vshl_n_u16(og, 5)), ob);
+                                b63,
+                            );
+                            let b = vmin_u16(vadd_u16(vand_u16(col, b31), vand_u16(dch, b31)), b31);
+                            col = vorr_u16(vorr_u16(vshl_n_u16(r, 11), vshl_n_u16(g, 5)), b);
+                        }
                     }
 
                     // (zcur & !mask) | zfield for the write; scalar per lane.
@@ -5233,7 +5258,6 @@ struct DrawCmd {
 /// per-call temporaries that used to allocate fresh every draw.
 #[derive(Default)]
 struct DrawScratch {
-    verts: Vec<u32>,
     tris: Vec<[u32; 3]>,
     segs: Vec<[u32; 2]>,
     cbuf: Vec<ClipVertex>,
@@ -5991,9 +6015,9 @@ fn rasterize(
     // The scratch buffers are reused across draws — taken out of the
     // thread-local for the build and returned before the DrawCmd is
     // made; the rare skip-path returns just lose the buffers.
-    let mut sc = DRAW_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    let verts = &mut sc.verts;
-    verts.clear();
+    // The index stream expands at call time: it reads guest memory, and
+    // it bounds the vertex snapshot by the largest index actually used.
+    let mut verts: Vec<u32> = Vec::new();
     if lpwIndices != 0 && dwIndexCount >= 2 {
         let Some(index_bytes) = dwIndexCount.checked_mul(2) else {
             return;
@@ -6053,11 +6077,212 @@ fn rasterize(
             );
         }
     }
+    // The referenced vertex bytes are snapshotted at call time — the
+    // guest may overwrite its buffers as soon as this call returns, and
+    // the producer-side expansion must see the call-time values.
+    let verts_raw = ctx
+        .memory
+        .bytes
+        .get(lpvVertices as usize..lpvVertices as usize + vert_bytes as usize)
+        .unwrap_or(&[])
+        .to_vec();
+    let pd = PendingDraw {
+        this,
+        prim: dptPrimitiveType,
+        fvf: dwVertexTypeDesc,
+        vcount: dwVertexCount,
+        vsize,
+        verts_idx: verts,
+        verts_raw,
+        count,
+        t,
+        zbuf_addr,
+        zbuf_mask,
+        zstride,
+        stride,
+    };
+    if ENV_KNOBS.par_threads <= 1 {
+        let cmd = expand_draw(pd);
+        render_band(&cmd, PixMem::new(ctx.memory.bytes), -1);
+        finish_draw(&cmd);
+        return;
+    }
+    // A draw can only join the queue when its texture doesn't overlap a
+    // queued render target and its render target doesn't overlap a queued
+    // texture — either direction would race a read against a write across
+    // band workers, and render-to-texture ordering must be preserved.
+    // The queue keeps deduplicated span lists so this check walks unique
+    // surfaces rather than every queued draw.
+    let new_rt = tex_span(pd.t.rt_addr, pd.t.rt_width, pd.t.rt_height, pd.t.rt_bpp);
+    let overlap =
+        |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
+    let hazard = {
+        let q_rts = d3d_state().raster_rt_spans.borrow();
+        let q_texs = d3d_state().raster_tex_spans.borrow();
+        tex_spans(&pd.t).any(|s| q_rts.iter().any(|r| overlap(&s, r)))
+            || q_texs.iter().any(|s| overlap(s, &new_rt))
+    };
+    if hazard {
+        flush_raster(&mut ctx.memory);
+    }
+    {
+        let mut q_rts = d3d_state().raster_rt_spans.borrow_mut();
+        let mut q_texs = d3d_state().raster_tex_spans.borrow_mut();
+        if !q_rts.contains(&new_rt) {
+            q_rts.push(new_rt);
+        }
+        for s in tex_spans(&pd.t) {
+            if !q_texs.contains(&s) {
+                q_texs.push(s);
+            }
+        }
+    }
+    if ENV_KNOBS.no_producer {
+        submit_cmd(&mut ctx.memory, expand_draw(pd));
+        return;
+    }
+    let p = producer();
+    // Backpressure: a producer that falls far behind would let the
+    // pending backlog grow without bound — wait for it to catch up.
+    if PEND_SEQ
+        .load(Ordering::Relaxed)
+        .saturating_sub(PEND_DONE.load(Ordering::Acquire))
+        >= PENDING_CAP
+    {
+        producer_barrier(&mut ctx.memory);
+    }
+    PEND_SEQ.fetch_add(1, Ordering::Release);
+    match p.jobs.send(pd) {
+        Ok(()) => drain_completed(&mut ctx.memory),
+        Err(e) => {
+            // The producer thread died — expand inline rather than drop
+            // the draw (the sequence number must not count it).
+            PEND_SEQ.fetch_sub(1, Ordering::Release);
+            submit_cmd(&mut ctx.memory, expand_draw(e.0));
+        }
+    }
+}
+
+/// A draw whose call-time inputs are fully snapshotted — the device
+/// state lives in `t`, the geometry in `verts_idx`/`verts_raw` — but
+/// whose expansion (vertex fetch, clip, per-tri setup) runs on the
+/// producer thread so the raster queue stays fed while the emulation
+/// thread keeps executing the guest.
+struct PendingDraw {
+    this: u32,
+    prim: u32,
+    fvf: u32,
+    vcount: u32,
+    vsize: u32,
+    /// Expanded index stream (implicit `0..vcount` when unindexed).
+    verts_idx: Vec<u32>,
+    /// Raw bytes of vertices `0..count`, snapshotted from guest memory.
+    verts_raw: Vec<u8>,
+    /// Highest referenced vertex index + 1 — bounds `verts_raw`.
+    count: u32,
+    t: RastTargets,
+    zbuf_addr: u32,
+    zbuf_mask: u32,
+    zstride: u32,
+    stride: u32,
+}
+
+/// The producer end of the deferred-submit pipeline.
+struct Producer {
+    /// Snapshots awaiting expansion, in submission order.
+    jobs: std::sync::mpsc::Sender<PendingDraw>,
+    /// Expanded commands, in submission order — drained by
+    /// `drain_completed` on the emulation thread. `Receiver` isn't Sync,
+    /// so the static wraps it in a mutex; the drain side never contends.
+    done: Mutex<std::sync::mpsc::Receiver<DrawCmd>>,
+}
+
+/// Jobs handed to the producer / jobs it has expanded and posted. The
+/// pair counts in-flight work for the `producer_barrier` drain point.
+static PEND_SEQ: AtomicU64 = AtomicU64::new(0);
+static PEND_DONE: AtomicU64 = AtomicU64::new(0);
+static PRODUCER: OnceLock<Producer> = OnceLock::new();
+
+/// Deep-enough pending backlog to absorb a draw burst; past it the
+/// emulation thread waits for expansion rather than letting the queue
+/// grow without bound. MM2 submits draws in bursts of a few hundred.
+const PENDING_CAP: u64 = 1024;
+
+fn producer() -> &'static Producer {
+    PRODUCER.get_or_init(|| {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<PendingDraw>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<DrawCmd>();
+        std::thread::Builder::new()
+            .name("rast-producer".into())
+            .spawn(move || {
+                while let Ok(pd) = job_rx.recv() {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expand_draw(pd)))
+                    {
+                        Ok(cmd) => {
+                            if done_tx.send(cmd).is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => log::error!("raster producer: expand_draw panicked"),
+                    }
+                    // Posted (or dropped on panic) — either way the job is
+                    // no longer in flight.
+                    PEND_DONE.fetch_add(1, Ordering::Release);
+                }
+            })
+            .expect("raster producer spawn");
+        Producer {
+            jobs: job_tx,
+            done: Mutex::new(done_rx),
+        }
+    })
+}
+
+/// Push every expanded command the producer has posted into the raster
+/// queue, in submission order. Non-blocking; runs on the emulation
+/// thread, which owns `submit_cmd`'s queue machinery.
+fn drain_completed(mem: &mut Memory) {
+    let Some(p) = PRODUCER.get() else { return };
+    // Collect before submitting: `submit_cmd` can reach `flush_raster`
+    // (queue overflow → back here) — the lock must not be held across it.
+    let cmds: Vec<DrawCmd> = {
+        let rx = p.done.lock().unwrap_or_else(|e| e.into_inner());
+        rx.try_iter().collect()
+    };
+    for cmd in cmds {
+        submit_cmd(mem, cmd);
+    }
+}
+
+/// Wait until every draw handed to the producer so far has been expanded
+/// and submitted. Called ahead of anything that must observe the queue —
+/// `flush_raster`, fills — so a still-expanding draw can't jump past the
+/// point that needs it queued.
+fn producer_barrier(mem: &mut Memory) {
+    if PRODUCER.get().is_none() {
+        return;
+    }
+    let seq = PEND_SEQ.load(Ordering::Acquire);
+    while PEND_DONE.load(Ordering::Acquire) < seq {
+        std::thread::yield_now();
+    }
+    drain_completed(mem);
+}
+
+/// Expand a snapshotted draw into a queueable command: decompose the
+/// primitive into triangles/segments, materialize each referenced
+/// vertex, clip in clip space, and run the per-tri setup. Reads only
+/// `pd`'s snapshot — never live guest memory — so it can run on the
+/// producer thread.
+fn expand_draw(pd: PendingDraw) -> DrawCmd {
+    let t = &pd.t;
+    let mut sc = DRAW_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let triangles = &mut sc.tris;
     let segments = &mut sc.segs;
     triangles.clear();
     segments.clear();
-    match dptPrimitiveType {
+    let verts = &pd.verts_idx;
+    match pd.prim {
         // D3DPT_LINELIST: consecutive vertex pairs are independent segments.
         2 => {
             for seg in verts.chunks_exact(2) {
@@ -6116,21 +6341,22 @@ fn rasterize(
     seg_verts.clear();
     tris.clear();
     let direct = t.tex_matrix.is_none();
-    if untransformed {
+    let mut verts_raw = pd.verts_raw;
+    let vmem = Memory::from_bytes_slice(&mut verts_raw);
+    if pd.fvf != 0x1c4 {
         // FVF-derived field offsets are constant for the whole draw.
-        let offs = fvf_offsets(dwVertexTypeDesc);
+        let offs = fvf_offsets(pd.fvf);
         let noff = 12
-            + if dwVertexTypeDesc & 0x1000 != 0 || dwVertexTypeDesc & 0x8000 != 0 {
+            + if pd.fvf & 0x1000 != 0 || pd.fvf & 0x8000 != 0 {
                 4
             } else {
                 0
             };
         let cbuf = &mut sc.cbuf;
         cbuf.clear();
-        cbuf.extend((0..count).map(|i| {
-            let addr = lpvVertices + i * vsize;
-            let rec = VRec::new(&ctx.memory, addr, vsize);
-            let mut cv = read_clip_vertex(rec, dwVertexTypeDesc, &t.mvp, offs);
+        cbuf.extend((0..pd.count).map(|i| {
+            let rec = VRec::new(&vmem, i * pd.vsize, pd.vsize);
+            let mut cv = read_clip_vertex(rec, pd.fvf, &t.mvp, offs);
             if let Some(lighting) = &t.lighting {
                 light_vertex(rec, noff, lighting, &mut cv);
             }
@@ -6149,7 +6375,7 @@ fn rasterize(
                     project_clip(&poly[i], &t.vp),
                 ) {
                     if direct {
-                        if let Some(s) = tri_setup(a, b, c, &t) {
+                        if let Some(s) = tri_setup(a, b, c, t) {
                             tris.push(s);
                         }
                     } else {
@@ -6168,9 +6394,7 @@ fn rasterize(
     } else {
         let vbuf = &mut sc.vbuf;
         vbuf.clear();
-        vbuf.extend(
-            (0..count).map(|i| read_vertex(VRec::new(&ctx.memory, lpvVertices + i * vsize, vsize))),
-        );
+        vbuf.extend((0..pd.count).map(|i| read_vertex(VRec::new(&vmem, i * pd.vsize, pd.vsize))));
         for tri in triangles.iter() {
             let (a, b, c) = (
                 vbuf[tri[0] as usize],
@@ -6178,7 +6402,7 @@ fn rasterize(
                 vbuf[tri[2] as usize],
             );
             if direct {
-                if let Some(s) = tri_setup(a, b, c, &t) {
+                if let Some(s) = tri_setup(a, b, c, t) {
                     tris.push(s);
                 }
             } else {
@@ -6207,7 +6431,7 @@ fn rasterize(
         tris.extend(
             tri_verts
                 .iter()
-                .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t)),
+                .filter_map(|&[a, b, c]| tri_setup(a, b, c, t)),
         );
     }
     let (cmd_min_y, cmd_max_y) = row_range(&tris, &seg_verts, t.rt_height);
@@ -6217,16 +6441,16 @@ fn rasterize(
     // The transient buffers are done — return them for the next draw.
     DRAW_SCRATCH.with(|s| *s.borrow_mut() = sc);
 
-    let cmd = DrawCmd {
-        this,
-        prim: dptPrimitiveType,
-        fvf: dwVertexTypeDesc,
-        vcount: dwVertexCount,
-        t,
-        zbuf_addr,
-        zbuf_mask,
-        zstride,
-        stride,
+    DrawCmd {
+        this: pd.this,
+        prim: pd.prim,
+        fvf: pd.fvf,
+        vcount: pd.vcount,
+        t: pd.t,
+        zbuf_addr: pd.zbuf_addr,
+        zbuf_mask: pd.zbuf_mask,
+        zstride: pd.zstride,
+        stride: pd.stride,
         tris,
         seg_verts,
         cls_tris: Vec::new(),
@@ -6238,51 +6462,7 @@ fn rasterize(
         last_color: AtomicU32::new(0),
         probe_hit: AtomicBool::new(false),
         probe_miss: AtomicBool::new(false),
-    };
-    // A submitted draw counts for the mid-scene Clear heuristic even
-    // while it sits in the queue — the next Clear reads the flag before
-    // this command has rendered.
-    if (!cmd.tris.is_empty() || !cmd.seg_verts.is_empty())
-        && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&cmd.this)
-    {
-        device.drew_since_clear = true;
     }
-    if ENV_KNOBS.par_threads <= 1 {
-        render_band(&cmd, PixMem::new(ctx.memory.bytes), -1);
-        finish_draw(&cmd);
-        return;
-    }
-    // A draw can only join the queue when its texture doesn't overlap a
-    // queued render target and its render target doesn't overlap a queued
-    // texture — either direction would race a read against a write across
-    // band workers, and render-to-texture ordering must be preserved.
-    // The queue keeps deduplicated span lists so this check walks unique
-    // surfaces rather than every queued draw.
-    let new_rt = tex_span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
-    let overlap =
-        |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
-    let hazard = {
-        let q_rts = d3d_state().raster_rt_spans.borrow();
-        let q_texs = d3d_state().raster_tex_spans.borrow();
-        tex_spans(&cmd.t).any(|s| q_rts.iter().any(|r| overlap(&s, r)))
-            || q_texs.iter().any(|s| overlap(s, &new_rt))
-    };
-    if hazard {
-        flush_raster(&mut ctx.memory);
-    }
-    {
-        let mut q_rts = d3d_state().raster_rt_spans.borrow_mut();
-        let mut q_texs = d3d_state().raster_tex_spans.borrow_mut();
-        if !q_rts.contains(&new_rt) {
-            q_rts.push(new_rt);
-        }
-        for s in tex_spans(&cmd.t) {
-            if !q_texs.contains(&s) {
-                q_texs.push(s);
-            }
-        }
-    }
-    submit_cmd(&mut ctx.memory, cmd);
 }
 
 /// Bound on a merged command's tri count — bounds `bucket_tris` rebuilds
@@ -6305,6 +6485,14 @@ fn close_pending(mem: &mut Memory) {
 /// them); anything else closes the pending draw and is pushed directly.
 fn submit_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
     if cmd.fill.is_none() {
+        // A submitted draw counts for the mid-scene Clear heuristic even
+        // while it sits in the queue — the next Clear reads the flag
+        // before this command has rendered.
+        if (!cmd.tris.is_empty() || !cmd.seg_verts.is_empty())
+            && let Some(device) = d3d_state().devices.borrow_mut().get_mut(&cmd.this)
+        {
+            device.drew_since_clear = true;
+        }
         // The pending slot is taken out (not borrowed) while pushing so
         // a queue-cap flush inside push_cmd can reenter close_pending.
         let mut p_opt = PENDING_DRAW.with(|d| d.borrow_mut().take());
@@ -6915,6 +7103,9 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
 }
 
 pub(crate) fn flush_raster(mem: &mut Memory) {
+    // Draws still expanding on the producer are part of the queue
+    // logically — anything that observes the queue must see them first.
+    producer_barrier(mem);
     // The held-back pending draw is part of the queue logically —
     // anything that observes the queue must see it first.
     close_pending(mem);

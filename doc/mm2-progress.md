@@ -1795,3 +1795,53 @@ Suspects worth a look when the backlog is otherwise blocked:
   main thread but merging isn't the lever — evaluate a return-address
   shadow stack for the 12.7k `ret32` sites, or go after the ~20%
   submit-side rasterize path instead.
+- 2026-09-18 producer-thread draw expansion + integer blend: What:
+  `rasterize` now snapshots the device state and the referenced
+  vertex/index bytes into a `PendingDraw` at call time, then hands it to
+  a `rast-producer` thread that runs the whole expansion (vertex fetch,
+  clip, `tri_setup`, `DrawCmd` build); the emulation thread drains the
+  completed commands into `submit_cmd` at every draw, and every queue
+  observer (`flush_raster`, fills) waits on a seq/done barrier first so
+  a still-expanding draw can't jump past it. `blend_565`'s two dominant
+  MM2 modes (SRCALPHA/INVSRCALPHA, ONE/ONE) are integer math instead of
+  per-channel f32 divides, scalar and NEON both; the generic f32 path
+  covers the rest. Repro: London roam 90 s, same binary A/B —
+  `RPL[50040]/[51600]/[49440]/[50160]/[51120]` (avg 50.5k) vs
+  `THESEUS_NO_PRODUCER=1` `RPL[49200]/[51600]/[45960]` (avg 48.9k) —
+  +3% within run noise, but a `sample` shows the Flip drain collapse
+  from ~28% to ~9% of the main thread while band workers stay ~38%
+  idle (game submits in bursts). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `runtime/src/memory.rs`
+  (`Memory::from_bytes_slice` lets `VRec` read the snapshot).
+  Check: `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build
+  mm2, whitespace)`; 275 winapi + 170 runtime tests pass. Next: the
+  submit side still keeps the `t` snapshot + `verts_raw` copy +
+  `drain_completed`/`submit_cmd`/`push_cmd` machinery on the emulation
+  thread (~46% of it); the remaining lever is either pushing submit
+  itself through the producer (ordering + `drew_since_clear` need care)
+  or the guest-side ~43% dispatch cost.
+- 2026-09-18 producer-thread draw expansion + integer blend: What:
+  `rasterize` now snapshots the device state and the referenced
+  vertex/index bytes into a `PendingDraw` at call time, then hands it to
+  a `rast-producer` thread that runs the whole expansion (vertex fetch,
+  clip, `tri_setup`, `DrawCmd` build); the emulation thread drains the
+  completed commands into `submit_cmd` at every draw, and every queue
+  observer (`flush_raster`, fills) waits on a seq/done barrier first so
+  a still-expanding draw can't jump past it. `blend_565`'s two dominant
+  MM2 modes (SRCALPHA/INVSRCALPHA, ONE/ONE) are integer math instead of
+  per-channel f32 divides, scalar and NEON both; the generic f32 path
+  covers the rest. Repro: London roam 90 s, same binary A/B —
+  `RPL[50040]/[51600]/[49440]/[50160]/[51120]` (avg 50.5k) vs
+  `THESEUS_NO_PRODUCER=1` `RPL[49200]/[51600]/[45960]` (avg 48.9k) —
+  +3% within run noise, but a `sample` shows the Flip drain collapse
+  from ~28% to ~9% of the main thread while band workers stay ~38%
+  idle (game submits in bursts). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `runtime/src/memory.rs`
+  (`Memory::from_bytes_slice` lets `VRec` read the snapshot).
+  Check: `check.sh: OK (fmt 2 files, clippy+test runtime winapi, build
+  mm2, whitespace)`; 275 winapi + 170 runtime tests pass. Next: the
+  submit side still keeps the `t` snapshot + `verts_raw` copy +
+  `drain_completed`/`submit_cmd`/`push_cmd` machinery on the emulation
+  thread (~46% of it); the remaining lever is either pushing submit
+  itself through the producer (ordering + `drew_since_clear` need care)
+  or the guest-side ~43% dispatch cost.
