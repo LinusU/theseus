@@ -110,7 +110,6 @@ impl kernel32::State {
             memory: ctx.memory.unsafe_clone(),
             blocks: ctx.blocks,
             cache: Default::default(),
-            recent: [Context::return_from_x86; 4],
         };
         self.next_thread_id += 1;
         // Mapping or spawn exhaustion turns into a null handle rather
@@ -463,7 +462,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         };
         ctx.cpu.regs.fs_base = 0x2000;
         ctx
@@ -538,7 +536,6 @@ mod tests {
                 memory: ctx.memory.unsafe_clone(),
                 blocks: &[],
                 cache: BlockCache::default(),
-                recent: [Context::return_from_x86; 4],
             })
             .collect();
         std::thread::scope(|s| {

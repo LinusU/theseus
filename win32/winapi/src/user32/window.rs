@@ -1356,7 +1356,6 @@ mod tests {
             memory: Memory::leak_new(0x30000),
             blocks: BLOCKS,
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         }
     }
 

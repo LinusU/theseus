@@ -223,7 +223,6 @@ pub fn load(exe: &EXEData) -> Context {
         memory,
         blocks,
         cache: Default::default(),
-        recent: [Context::return_from_x86; 4],
     };
     ctx.cpu.regs = regs;
     lock.init_process(&mut ctx);

@@ -289,7 +289,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[(0x3000, Context::return_from_x86 as ContFn)],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86 as ContFn; 4],
         }
     }
 

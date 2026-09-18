@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 drop the write-only `recent` ring + fix SSE min/max tie:
+  What: `Context.recent` was written per `cpu_loop` step and never read —
+  removed (field, write, ~45 initializers). Also fixed a real correctness
+  bug the runtime suite was already catching under --profile fast:
+  `minps/maxps/minss/maxss` selected on float values, which LLVM folds
+  into aarch64 fmin/fmax — legal there but it resolves the -0.0/+0.0 tie
+  opposite to x86's "second source" rule; selecting on raw bits plus a
+  bit-equality disjunct defeats the fold (`runtime/src/ops/xmm.rs`).
+  170 runtime tests pass (the min/max test now green). Check: `check.sh:
+  OK (fmt 42 files, clippy+test runtime winapi, build mm2, whitespace)`.
+  Next: kernel ~65% of drain; per-row splat amortization needs the row
+  loop inside `run` (~0.5% estimated — deferred for the fork cost).
 - 2026-09-18 pool `cls_tris`/`tex_mips` + gate drain timing: What:
   `bucket_tris` takes a recycled Vec (new `CLS_POOL`), `tex_mips` pulls
   from `MIP_POOL` — both return at `recycle_verts` like tris/seg_verts —

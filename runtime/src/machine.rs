@@ -99,7 +99,6 @@ pub struct Context {
     pub memory: Memory<'static>,
     pub blocks: &'static [(u32, ContFn)],
     pub cache: BlockCache,
-    pub recent: [ContFn; 4],
 }
 
 impl Context {

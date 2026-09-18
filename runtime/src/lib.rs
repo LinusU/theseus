@@ -173,7 +173,6 @@ impl Context {
     }
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
-        let mut i = 0;
         // The stack grows down, so a callee's frame always sits below the
         // target; an esp that climbs above it means the return already
         // consumed the frame (a corrupt or convention-mismatched return)
@@ -186,8 +185,6 @@ impl Context {
                 );
                 return;
             }
-            self.recent[i] = f.0;
-            i = (i + 1) % self.recent.len();
             f = f.0(self);
         }
     }
@@ -231,7 +228,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         };
         ctx.cpu.regs.esp = 0x1000;
         ctx.cpu_loop(Cont(overshoot), 0x1008);
@@ -252,7 +248,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         };
         ctx.cpu.regs.esp = 0x1000;
         ctx.cpu_loop(Cont(arrive), 0x1008);

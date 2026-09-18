@@ -85,7 +85,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         }
     }
 

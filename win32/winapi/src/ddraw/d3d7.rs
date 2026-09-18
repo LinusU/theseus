@@ -7731,7 +7731,6 @@ mod tests {
                 memory: Memory::leak_new(0x20_000),
                 blocks: &[],
                 cache: BlockCache::default(),
-                recent: [Context::return_from_x86; 4],
             }
         }
 
@@ -7798,7 +7797,6 @@ mod tests {
                 memory: Memory::leak_new(0x20_000),
                 blocks: &[],
                 cache: BlockCache::default(),
-                recent: [Context::return_from_x86; 4],
             }
         }
 
@@ -7865,7 +7863,6 @@ mod tests {
                 memory: Memory::leak_new(0x20_000),
                 blocks: &[],
                 cache: BlockCache::default(),
-                recent: [Context::return_from_x86; 4],
             }
         }
 
@@ -8003,7 +8000,6 @@ mod tests {
                 memory: Memory::leak_new(0x20_000),
                 blocks: &[],
                 cache: BlockCache::default(),
-                recent: [Context::return_from_x86; 4],
             }
         }
 
@@ -8255,7 +8251,6 @@ mod tests {
             memory: Memory::leak_new(0x20_000),
             blocks: &[],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         };
         d3d_state().devices.borrow_mut().clear();
         d3d_state()
@@ -8309,7 +8304,6 @@ mod tests {
             memory: Memory::leak_new(0x20_000),
             blocks: &[],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         }
     }
 

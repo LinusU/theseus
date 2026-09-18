@@ -62,13 +62,28 @@ pub fn rcpps(a: [u32; 4]) -> [u32; 4] {
 
 /// MINPS/MAXPS follow the x86 rule `SRC1 < SRC2 ? SRC1 : SRC2`, so the second
 /// source operand is returned whenever either operand is NaN or the two values
-/// compare equal — including the -0.0/+0.0 tie, which keeps src2's sign.
+/// compare equal — including the -0.0/+0.0 tie, which keeps src2's sign. The
+/// select yields raw bits and the `a == b` bit-equality disjunct keeps LLVM
+/// from folding it into fmin/fmax, which may pick either operand on the tie
+/// (aarch64 fmin takes -0.0 regardless of order).
 pub fn minps(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    binop_ps(a, b, |a, b| if a < b { a } else { b })
+    std::array::from_fn(|i| {
+        if f32::from_bits(a[i]) < f32::from_bits(b[i]) || a[i] == b[i] {
+            a[i]
+        } else {
+            b[i]
+        }
+    })
 }
 
 pub fn maxps(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    binop_ps(a, b, |a, b| if a > b { a } else { b })
+    std::array::from_fn(|i| {
+        if f32::from_bits(a[i]) > f32::from_bits(b[i]) || a[i] == b[i] {
+            a[i]
+        } else {
+            b[i]
+        }
+    })
 }
 
 pub fn shufps(a: [u32; 4], b: [u32; 4], imm8: u8) -> [u32; 4] {
@@ -1106,17 +1121,22 @@ pub fn rcpss(dst: [u32; 4], src: u32) -> [u32; 4] {
 }
 
 pub fn minss(dst: [u32; 4], src: u32) -> [u32; 4] {
-    let a = f32::from_bits(dst[0]);
-    let b = f32::from_bits(src);
-    let res = if a < b { a } else { b };
-    [res.to_bits(), dst[1], dst[2], dst[3]]
+    // Same second-source rule as minps — see its comment for the bit-select.
+    let res = if f32::from_bits(dst[0]) < f32::from_bits(src) || dst[0] == src {
+        dst[0]
+    } else {
+        src
+    };
+    [res, dst[1], dst[2], dst[3]]
 }
 
 pub fn maxss(dst: [u32; 4], src: u32) -> [u32; 4] {
-    let a = f32::from_bits(dst[0]);
-    let b = f32::from_bits(src);
-    let res = if a > b { a } else { b };
-    [res.to_bits(), dst[1], dst[2], dst[3]]
+    let res = if f32::from_bits(dst[0]) > f32::from_bits(src) || dst[0] == src {
+        dst[0]
+    } else {
+        src
+    };
+    [res, dst[1], dst[2], dst[3]]
 }
 
 pub fn cvtsi2ss(dst: [u32; 4], src: u32) -> [u32; 4] {
