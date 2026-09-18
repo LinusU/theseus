@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Condvar, LazyLock, Mutex},
 };
 
-use runtime::Context;
+use runtime::{Context, Memory};
 
 use crate::{
     HANDLE, Ptr,
@@ -379,7 +379,7 @@ pub fn LeaveCriticalSection(_ctx: &mut Context, lpCriticalSection: Ptr<()>) {
 fn interlocked_add(ctx: &mut Context, Addend: Ptr<i32>, delta: i32) -> i32 {
     use std::sync::atomic::{AtomicI32, Ordering};
     if Addend.addr < 0x1000 {
-        ctx.memory.null_ptr(Addend.addr);
+        Memory::null_ptr(Addend.addr);
         return 0;
     }
     let start = Addend.addr as usize;

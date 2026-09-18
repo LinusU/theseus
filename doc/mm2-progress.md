@@ -157,6 +157,22 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 memory: cold self-less diagnostics unblock field caching:
+  What: `null_ptr`/`read_oob`/`write_oob` took `&self`/`&mut self`, so
+  the opaque calls could (in LLVM's view) write the `bytes`/`len`
+  fields — forcing a reload pair after every generated memory access.
+  They now take only `addr` (`u32`), are `#[cold]` so the call moves
+  out of the hot path entirely, and the hot sequence shortens by the
+  inline call setup. `Memory::null_ptr` is still called from
+  `ptr.rs`/`thread.rs` as an associated fn. Note: `bytes`/`len` reloads
+  persist anyway — LLVM can't prove a guest write through `bytes[x]`
+  can't alias the fields inside ctx — but the call no longer sits
+  inline. Repro: London roam 90s x2 -> RPL 238440/224520 vs prior
+  ~221480 mean. Change: `runtime/src/memory.rs`, two winapi callers.
+  Check: `check.sh: OK (fmt 3 files, clippy+test runtime winapi, build
+  mm2, whitespace)`; 275 tests pass. Next: guest tail ~70% — remaining
+  levers are codegen-level (per-access field caching is aliasing-
+  blocked).
 - 2026-09-18 backpressure steal + PD_VECS local stash: What: (a) when
   the draw pipeline sits >=PENDING_CAP behind, the emulation thread
   pops a batch of <=8 unexpanded jobs off EXPAND_Q and posts them to

@@ -26,7 +26,7 @@ impl<T: zerocopy::FromBytes> Ptr<T> {
     #[track_caller]
     pub fn read(&self, memory: &Memory) -> Option<T> {
         if self.addr < 0x1000 {
-            memory.null_ptr(self.addr);
+            Memory::null_ptr(self.addr);
             return None;
         }
         let bytes = memory
@@ -51,7 +51,7 @@ impl<T: zerocopy::IntoBytes + zerocopy::Immutable> Ptr<T> {
     #[track_caller]
     pub fn write(&self, memory: &mut Memory, value: T) -> Option<()> {
         if self.addr < 0x1000 {
-            memory.null_ptr(self.addr);
+            Memory::null_ptr(self.addr);
             return None;
         }
         let bytes = memory

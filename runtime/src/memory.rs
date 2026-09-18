@@ -93,9 +93,14 @@ impl<'a> Memory<'a> {
         }
     }
 
+    /// Cold null-page diagnostic. Deliberately takes only the address —
+    /// an opaque call receiving `&self` would let LLVM conclude the
+    /// callee can write the `bytes`/`len` fields, forcing reloads on the
+    /// hot path after every generated memory access.
+    #[cold]
     #[track_caller]
     #[inline(never)]
-    pub fn null_ptr(&self, addr: u32) {
+    pub fn null_ptr(addr: u32) {
         log::error!(
             "null page read/write at {addr:#x} (caller {})",
             std::panic::Location::caller()
@@ -103,11 +108,12 @@ impl<'a> Memory<'a> {
     }
 
     /// Cold out-of-bounds read path: log and return a zeroed value. Kept
-    /// out of line so `read`'s fast path is just the bounds check and load.
+    /// out of line so `read`'s fast path is just the bounds check and
+    /// load. Takes no `&self` for the same reason as `null_ptr`.
     #[cold]
     #[inline(never)]
     #[track_caller]
-    fn read_oob<T: MemRead>(&self, addr: u32) -> T {
+    fn read_oob<T: MemRead>(addr: u32) -> T {
         log::error!(
             "out-of-bounds {}-byte read at {addr:#x} (caller {})",
             std::mem::size_of::<T>(),
@@ -117,11 +123,12 @@ impl<'a> Memory<'a> {
         T::read_from_bytes(&zeros).unwrap()
     }
 
-    /// Cold out-of-bounds write path: log and drop the value.
+    /// Cold out-of-bounds write path: log and drop the value. Takes no
+    /// `&mut self` for the same reason as `null_ptr`.
     #[cold]
     #[inline(never)]
     #[track_caller]
-    fn write_oob<T: MemWrite>(&self, addr: u32) {
+    fn write_oob<T: MemWrite>(addr: u32) {
         log::error!(
             "out-of-bounds {}-byte write at {addr:#x} (caller {})",
             std::mem::size_of::<T>(),
@@ -133,7 +140,7 @@ impl<'a> Memory<'a> {
     #[inline]
     fn check_access(&self, addr: u32) {
         if addr < 0x1000 && self.null_page {
-            self.null_ptr(addr);
+            Self::null_ptr(addr);
         }
     }
 
@@ -152,7 +159,7 @@ impl<'a> Memory<'a> {
     pub fn read<T: MemRead>(&self, addr: u32) -> T {
         match self.try_read(addr) {
             Some(val) => val,
-            None => self.read_oob(addr),
+            None => Self::read_oob(addr),
         }
     }
 
@@ -236,7 +243,7 @@ impl<'a> Memory<'a> {
     #[inline]
     pub fn write<T: MemWrite>(&mut self, addr: u32, val: T) {
         if !self.try_write(addr, val) {
-            self.write_oob::<T>(addr);
+            Self::write_oob::<T>(addr);
         }
     }
 
