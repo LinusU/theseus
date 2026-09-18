@@ -6102,7 +6102,7 @@ const CLAIM_RUN: u32 = 8;
 fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<&mut u64>) {
     let s_idx = s as usize;
     let mut run_done = 0usize;
-    let mut ptrs: Vec<*const DrawCmd> = Vec::with_capacity(CLAIM_RUN as usize);
+    let mut ptrs = [std::ptr::null::<DrawCmd>(); CLAIM_RUN as usize];
     loop {
         if run_done != 0 {
             let total = pool.items_done.fetch_add(run_done, Ordering::AcqRel) + run_done;
@@ -6126,19 +6126,18 @@ fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<
             pool.cls_owner[s_idx].store(0, Ordering::Release);
             return;
         }
-        let n = (q - i).min(CLAIM_RUN);
-        pool.cls_done[s_idx].store(i + n, Ordering::Relaxed);
+        let n = (q - i).min(CLAIM_RUN) as usize;
+        pool.cls_done[s_idx].store(i + n as u32, Ordering::Relaxed);
         // SAFETY: slot k holds a live `Box<DrawCmd>` until the flush
         // reclaims the batch, which requires this run's fold above —
         // the pointers stay live.
-        ptrs.clear();
-        ptrs.extend(
-            (i..i + n).map(|k| pool.slots[k as usize].load(Ordering::Relaxed) as *const DrawCmd),
-        );
-        for &p in &ptrs {
+        for (d, k) in ptrs.iter_mut().zip(i..i + n as u32) {
+            *d = pool.slots[k as usize].load(Ordering::Relaxed) as *const DrawCmd;
+        }
+        for &p in &ptrs[..n] {
             render_band(unsafe { &*p }, m, s as i32);
         }
-        run_done += ptrs.len();
+        run_done += n;
     }
 }
 

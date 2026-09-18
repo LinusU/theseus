@@ -1134,6 +1134,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
   whitespace)`. Next: guest `call32_x86` (~60% of main, spread across
   generated blocks) and per-tri edge-function setup in `render_band`.
+- 2026-09-18 raster pool: drop the per-claim Vec alloc: What:
+  `run_class` allocated `Vec<*const DrawCmd>` on every class claim —
+  ~32 claims/flush × ~100 flushes/frame. A `[*const DrawCmd;
+  CLAIM_RUN]` stack array carries the same stash. Repro: same London
+  roam; draw-side profile shows `rasterize` ~13% and the
+  Clear->flush drain-help ~26% of main; the z math is already gated
+  by `zrow_ok` (no waste there). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)` — no flips/s regression.
+  Next: inter-block flag liveness over the gathered block graph is the
+  remaining tc idea; needs successor edges reconstructed from block
+  terminators + a fixpoint — expected sub-noise like the local pass.
 - 2026-09-18 tc: dead-flag elision extended to shifts: What: the same
   marks now let shl/shr/sar/rol/ror emit flag-free forms (+~2.5k sites,
   ~22.7k total). x86 masks the count to 5 bits at every width while
