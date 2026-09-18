@@ -500,7 +500,7 @@ pub struct Device {
     /// render-target rebinds move the key instead of invalidating, so
     /// alternating binds still hit. Bounded — a flood of distinct
     /// bindings clears it rather than growing.
-    targets_cache: SmallMap<(u32, u32), (u64, RastTargets)>,
+    targets_cache: SmallMap<(u32, u32), (u64, Arc<RastTargets>)>,
 }
 
 impl Device {
@@ -5258,6 +5258,8 @@ struct DrawCmd {
     prim: u32,
     fvf: u32,
     vcount: u32,
+    // Kept inline: the raster kernels read `t` fields per span — an
+    // Arc indirection here measurably slowed the kernel prologue.
     t: RastTargets,
     zbuf_addr: u32,
     zbuf_mask: u32,
@@ -5650,6 +5652,8 @@ fn rasterize(
         if let Some((e, cached)) = device.targets_cache.get(&cache_key)
             && *e == epoch
         {
+            // Arc-shared: a hit costs a refcount bump, and the target it
+            // rides through the producer channel as one pointer.
             break 'targets cached.clone();
         }
         let rt_surface_key = device.render_target;
@@ -5991,6 +5995,7 @@ fn rasterize(
         if device.targets_cache.len() >= 16 {
             device.targets_cache.clear();
         }
+        let built = Arc::new(built);
         device
             .targets_cache
             .insert(cache_key, (epoch, built.clone()));
@@ -6147,7 +6152,7 @@ fn rasterize(
     let hazard = {
         let q_rts = d3d_state().raster_rt_spans.borrow();
         let q_texs = d3d_state().raster_tex_spans.borrow();
-        tex_spans(&pd.t).any(|s| q_rts.iter().any(|r| overlap(&s, r)))
+        tex_spans(pd.t.as_ref()).any(|s| q_rts.iter().any(|r| overlap(&s, r)))
             || q_texs.iter().any(|s| overlap(s, &new_rt))
     };
     if hazard {
@@ -6159,7 +6164,7 @@ fn rasterize(
         if !q_rts.contains(&new_rt) {
             q_rts.push(new_rt);
         }
-        for s in tex_spans(&pd.t) {
+        for s in tex_spans(pd.t.as_ref()) {
             if !q_texs.contains(&s) {
                 q_texs.push(s);
             }
@@ -6208,7 +6213,9 @@ struct PendingDraw {
     verts_raw: Vec<u8>,
     /// Highest referenced vertex index + 1 — bounds `verts_raw`.
     count: u32,
-    t: RastTargets,
+    /// Arc-shared with the device snapshot cache: a cache hit moves one
+    /// pointer through the channel instead of a ~1.4 KB clone.
+    t: Arc<RastTargets>,
     zbuf_addr: u32,
     zbuf_mask: u32,
     zstride: u32,
@@ -6477,7 +6484,9 @@ fn expand_draw(pd: PendingDraw) -> DrawCmd {
         prim: pd.prim,
         fvf: pd.fvf,
         vcount: pd.vcount,
-        t: pd.t,
+        // The snapshot clone lands on the producer thread — the
+        // emulation thread only cloned the Arc at call time.
+        t: (*pd.t).clone(),
         zbuf_addr: pd.zbuf_addr,
         zbuf_mask: pd.zbuf_mask,
         zstride: pd.zstride,

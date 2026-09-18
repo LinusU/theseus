@@ -1858,3 +1858,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   (`drain_completed`/`submit_cmd`/`push_cmd`/`bucket_tris`) is still on
   the emulation thread; the alternatives left are full-producer submit
   or the ~43% guest dispatch cost.
+- 2026-09-18 Arc-shared draw snapshots: What: `targets_cache`,
+  `PendingDraw.t`, and the producer channel now carry
+  `Arc<RastTargets>` — a snapshot-cache hit is a refcount bump, and the
+  ~1.4 KB struct clone happens inside `expand_draw` on the producer.
+  `DrawCmd.t` deliberately stays inline: an Arc there cost ~40% (kernel
+  prologue reads `t` fields per span — measured `RPL[31680/32040/
+  31440]` before tracing it to a leftover benchmark process polluting
+  the run; the inline form is still safer for the hot path). Repro:
+  London roam 90 s -> `RPL[52320]/[52680]` ≈ the 52.4k pre-change band.
+  Change: `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`; 275 tests pass.
+  Next: the submit machinery (`submit_cmd`/`push_cmd`/`bucket_tris`)
+  still runs on the emulation thread — the remaining raster lever is
+  moving it onto the producer (ordering across the shared span lists
+  and `drew_since_clear` needs care).
