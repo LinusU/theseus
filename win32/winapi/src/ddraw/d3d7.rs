@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 use runtime::*;
 
@@ -1541,7 +1541,7 @@ pub mod IDirect3DDevice7 {
                     tris: Vec::new(),
                     seg_verts: Vec::new(),
                     cls_tris: Vec::new(),
-                    cls_off: [0; 33],
+                    cls_off: [0; PLAN_MOD + 1],
                     fill: Some(jobs),
                     min_y: 0,
                     max_y: max_rows as i32,
@@ -5102,7 +5102,9 @@ struct RastTargets {
     mag_filter: u32,
     min_filter: u32,
     // (pixels, width, height) for each filled sub-level past the base.
-    tex_mips: Vec<(u32, u32, u32)>,
+    // Arc-shared: the snapshot cache hands out clones per draw, and an
+    // Arc clone is an atomic bump instead of a Vec re-alloc.
+    tex_mips: Arc<[(u32, u32, u32)]>,
     zbuf_addr: u32,
     zbuf_width: u32,
     zbuf_height: u32,
@@ -5167,8 +5169,8 @@ enum FillMode {
 /// lists the tris whose `class_mask` covers class s, in submission order.
 /// A claimed class then walks only its bucket instead of scanning the
 /// whole list to reject ~31/32 of it.
-fn bucket_tris(tris: &[TriSetup], mut cls_tris: Vec<u32>) -> (Vec<u32>, [u32; 33]) {
-    let mut cnt = [0u32; 33];
+fn bucket_tris(tris: &[TriSetup], mut cls_tris: Vec<u32>) -> (Vec<u32>, [u32; PLAN_MOD + 1]) {
+    let mut cnt = [0u32; PLAN_MOD];
     for t in tris {
         let mut m = t.class_mask;
         while m != 0 {
@@ -5176,12 +5178,12 @@ fn bucket_tris(tris: &[TriSetup], mut cls_tris: Vec<u32>) -> (Vec<u32>, [u32; 33
             m &= m - 1;
         }
     }
-    let mut cls_off = [0u32; 33];
-    for s in 0..32 {
+    let mut cls_off = [0u32; PLAN_MOD + 1];
+    for s in 0..PLAN_MOD {
         cls_off[s + 1] = cls_off[s] + cnt[s];
     }
     cls_tris.clear();
-    cls_tris.resize(cls_off[32] as usize, 0);
+    cls_tris.resize(cls_off[PLAN_MOD] as usize, 0);
     let mut cur = cls_off;
     for (i, t) in tris.iter().enumerate() {
         let mut m = t.class_mask;
@@ -5212,7 +5214,7 @@ struct DrawCmd {
     seg_verts: Vec<[RhwVertex; 2]>,
     /// Tri indices grouped by residue class — see `bucket_tris`.
     cls_tris: Vec<u32>,
-    cls_off: [u32; 33],
+    cls_off: [u32; PLAN_MOD + 1],
     /// Present instead of geometry for a deferred Clear.
     fill: Option<Vec<FillJob>>,
     /// Screen-space row range over every vertex, clamped the same way the
@@ -5750,9 +5752,9 @@ fn rasterize(
                     None => break, // a hole in the chain ends it
                 }
             }
-            levels
+            Arc::from(levels)
         } else {
-            Vec::new()
+            Arc::default()
         };
 
         // Texture-stage filters: D3DTSS_MAGFILTER=16, MINFILTER=17 —
@@ -6228,7 +6230,7 @@ fn rasterize(
         tris,
         seg_verts,
         cls_tris: Vec::new(),
-        cls_off: [0; 33],
+        cls_off: [0; PLAN_MOD + 1],
         fill: None,
         min_y: cmd_min_y,
         max_y: cmd_max_y,
@@ -6905,6 +6907,13 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
     // The held-back pending draw is part of the queue logically —
     // anything that observes the queue must see it first.
     close_pending(mem);
+    // Blt/Lock hazard flushes fire ~20k times a second against an
+    // almost-always-empty queue — the whole drain/reclaim path below is
+    // a no-op when nothing is queued (the span lists were cleared by the
+    // last real drain).
+    if raster_pool().qlen.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let m = PixMem::new(mem.bytes);
     let k = ENV_KNOBS.par_threads.clamp(1, MAX_BANDS) as i32;
     if k <= 1 {
@@ -7066,15 +7075,8 @@ fn recycle_verts(b: &mut DrawCmd) {
             }
         });
     }
-    let mip = std::mem::take(&mut b.t.tex_mips);
-    if mip.capacity() != 0 && mip.capacity() <= POOL_ELEM_CAP {
-        MIP_POOL.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.len() < VERT_POOL_CAP {
-                p.push(mip);
-            }
-        });
-    }
+    // `tex_mips` is Arc-shared with the snapshot cache — it frees on
+    // the last reference rather than returning to MIP_POOL.
 }
 
 /// Rasterize one queued command's scanlines for residue class `slot`
@@ -8571,7 +8573,7 @@ mod tests {
             tex_fmt: TEXFMT_RGB565,
             mag_filter: 1,
             min_filter: 1,
-            tex_mips: Vec::new(),
+            tex_mips: Arc::default(),
             zbuf_addr: 0,
             zbuf_width: 0,
             zbuf_height: 0,
@@ -8859,9 +8861,9 @@ mod tests {
             t.mag_filter = 1 + (r.u() % 2) as u32;
             t.min_filter = 1 + (r.u() % 2) as u32;
             t.tex_mips = if r.u().is_multiple_of(3) {
-                vec![(TEX + 0x8000, 4, 4), (TEX + 0x8400, 2, 2)]
+                Arc::from([(TEX + 0x8000, 4, 4), (TEX + 0x8400, 2, 2)])
             } else {
-                Vec::new()
+                Arc::default()
             };
             t.zbuf_addr = if !r.u().is_multiple_of(5) { ZBUF } else { 0 };
             t.zbuf_width = RW;
@@ -9114,7 +9116,7 @@ mod tests {
                     tris: Vec::new(),
                     seg_verts: Vec::new(),
                     cls_tris: Vec::new(),
-                    cls_off: [0; 33],
+                    cls_off: [0; PLAN_MOD + 1],
                     fill: Some(vec![
                         FillJob {
                             addr: RT,
@@ -9348,7 +9350,7 @@ mod tests {
             tris: Vec::new(),
             seg_verts: Vec::new(),
             cls_tris: Vec::new(),
-            cls_off: [0; 33],
+            cls_off: [0; PLAN_MOD + 1],
             fill: Some(vec![FillJob {
                 addr: ZBUF,
                 pitch: RW * 2,

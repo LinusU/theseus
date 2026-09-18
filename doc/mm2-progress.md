@@ -1735,3 +1735,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: the drain is still the bulk — remaining submit cost is
   per-tri clip/setup/vertex reads; also worth profiling whether the
   keyed cache's per-key clones (`tex_mips` Vec) are worth pooling.
+- 2026-09-18 empty-flush fast path + Arc mip chains: What: every
+  Blt/Lock/Unlock/GetDC hazard check calls `flush_raster` (~20k/s),
+  and an empty queue still paid for the claim-scan, condvar wait, and
+  span clears — now it bails on `qlen == 0` right after
+  `close_pending`. `RastTargets.tex_mips` is `Arc<[..]>` so a snapshot
+  cache hit costs an atomic bump instead of a Vec alloc (MIP_POOL
+  still feeds builds). Tried and rejected: CLAIM_RUN 8->4 (noise,
+  slightly worse), PLAN_MOD 32->64 (~-11% — run_rows' NEON constant
+  prologue is per (tri,class) call, doubling it starves the workers).
+  Repro: London roam 90 s -> 58080 and 58920 flips vs 55440 (+5.7%);
+  title/vehicle-select frame dumps intact, 0 panics. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
+  drain is still ~34% of the main thread — the class-owner tail
+  imbalance is the remaining structural cost; per-tri
+  clip/setup/light_vertex (~1.5%) is the next submit-side target.
