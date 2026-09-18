@@ -53,6 +53,9 @@ pub(crate) struct EnvKnobs {
     /// THESEUS_SRC_DUMP=<path>/_AT=<n> dump the nth 640x480 blit source.
     pub(crate) src_dump: Option<String>,
     pub(crate) src_dump_at: u64,
+    /// THESEUS_FLUSH_STATS=1 accumulates per-flush (calls, backlog, ns)
+    /// tables; cached so the per-flush check is a bool read.
+    pub(crate) flush_stats: bool,
 }
 
 /// Bumped by every mutation a draw snapshot can observe: device render
@@ -101,6 +104,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0),
+    flush_stats: std::env::var("THESEUS_FLUSH_STATS").is_ok(),
 });
 
 fn log_vertex_start(ctx: &mut Context, v: u32, vcount: u32, fvf: u32) {
@@ -7597,7 +7601,7 @@ pub(crate) fn run_bands(job: BandJob, ctx: usize) {
 /// flush callsite and prints the table every ~5 s — diagnostic for which
 /// surface-observation points still find queued work.
 pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
-    if std::env::var("THESEUS_FLUSH_STATS").is_err() {
+    if !ENV_KNOBS.flush_stats {
         flush_raster(mem);
         return;
     }
@@ -7774,7 +7778,7 @@ pub(crate) fn defer_flip_copy(
         return true;
     };
     DEFER_OK.fetch_add(1, Ordering::Relaxed);
-    if std::env::var("THESEUS_FLUSH_STATS").is_ok() {
+    if ENV_KNOBS.flush_stats {
         DEFER_QLEN.fetch_add(
             raster_pool()
                 .qlen

@@ -194,6 +194,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test runtime, build mm2, whitespace)`. Next: reg-field
   reloads after guest stores; `cpu_loop` trampoline on ret edges;
   `dispatch_job` per-draw channel cost.
+- 2026-09-18 flip path: cache debug env knobs once: What:
+  `Surface::flip` (plus `flush_raster_at` and `defer_flip_copy`)
+  called `std::env::var` ~9x per flip for THESEUS_PED_PROBE/RIDE/
+  RPL_PROBE/RPL_PLAY/RPL_EVENT/FLIP_DUMP(+AT)/STAGE_DUMP(+AT)/
+  FLUSH_STATS — each `env::var` allocates a String and linearly
+  scans environ, so ~4400 flips/s meant ~40k scan+alloc per second
+  (getenv/env::var showed up ~0.4% in a menu-phase `sample`).
+  Now read once: `FLIP_KNOBS` LazyLock in ddraw.rs and
+  `ENV_KNOBS.flush_stats` in d3d7.rs. RPL_PROBE still emits lines;
+  knob semantics unchanged (unparseable values stay inert). Repro:
+  idle-menu flip rate ~4400/s — within noise of the pre-change
+  build; kept as pure subtraction of wasted work. Change:
+  `win32/winapi/src/ddraw/{ddraw,d3d7}.rs`. Check: `check.sh: OK
+  (fmt 2 files, clippy+test winapi, build mm2, whitespace)`.
+  Next: reg-field reloads after guest stores; cpu_loop trampoline
+  on ret edges; dispatch_job channel cost.
 - 2026-09-18 memory: cold self-less diagnostics unblock field caching:
   What: `null_ptr`/`read_oob`/`write_oob` took `&self`/`&mut self`, so
   the opaque calls could (in LLVM's view) write the `bytes`/`len`

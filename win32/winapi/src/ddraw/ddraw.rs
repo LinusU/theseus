@@ -369,6 +369,38 @@ pub struct Surface {
 /// deferred frames older than a direct present.
 static FLIP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Per-flip debug env knobs, read once — `env::var` allocates and scans
+/// environ, so calling it every flip measurably slows the present path.
+struct FlipKnobs {
+    ped_probe: bool,
+    ride: Option<String>,
+    rpl_probe: bool,
+    rpl_play: Option<u64>,
+    rpl_event: bool,
+    flip_dump: Option<String>,
+    flip_dump_at: u64,
+    stage_dump: Option<String>,
+    stage_dump_at: u64,
+}
+static FLIP_KNOBS: std::sync::LazyLock<FlipKnobs> = std::sync::LazyLock::new(|| {
+    let v = |n: &str| std::env::var(n).ok();
+    FlipKnobs {
+        ped_probe: v("THESEUS_PED_PROBE").is_some(),
+        ride: v("THESEUS_RIDE"),
+        rpl_probe: v("THESEUS_RPL_PROBE").is_some(),
+        rpl_play: v("THESEUS_RPL_PLAY").and_then(|s| s.parse::<u64>().ok()),
+        rpl_event: v("THESEUS_RPL_EVENT").is_some(),
+        flip_dump: v("THESEUS_FLIP_DUMP"),
+        flip_dump_at: v("THESEUS_FLIP_DUMP_AT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        stage_dump: v("THESEUS_STAGE_DUMP"),
+        stage_dump_at: v("THESEUS_STAGE_DUMP_AT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    }
+});
+
 impl Surface {
     /// The guest address of the surface's pixels, allocating them from the
     /// process heap on first use. `None` when the heap cannot satisfy the
@@ -714,7 +746,7 @@ impl Surface {
         // the ped render-path investigation can compare live ped positions
         // against the camera frustum. The manager is the game's
         // `aiPedestrianManager` singleton.
-        if std::env::var("THESEUS_PED_PROBE").is_ok() && flip_n.is_multiple_of(120) {
+        if FLIP_KNOBS.ped_probe && flip_n.is_multiple_of(120) {
             let mgr = 0x6b1df0u32;
             let base = mem.read::<u32>(mgr + 0x80);
             let cnt = mem.read::<u16>(mgr + 0x84) as i16 as i32;
@@ -775,8 +807,8 @@ impl Surface {
         // next; the head node's car is the player). A car's body is at
         // car+0xB8 and its position vec3 at body+0x90; the checkpoint
         // proximity test accepts any car within 75 m.
-        if let Ok(mode) = std::env::var("THESEUS_RIDE") {
-            ride_leader(mem, flip_n, &mode);
+        if let Some(mode) = &FLIP_KNOBS.ride {
+            ride_leader(mem, flip_n, mode);
         }
         // THESEUS_RPL_PROBE dumps the MM2 replay manager's guest state (the
         // `mmReplayManager` singleton at 0x626228): its mode flags (+0x18
@@ -786,7 +818,7 @@ impl Surface {
         // list at +0x08, and the global tagged stream at 0x6A2CFC/0x6A2D00.
         // Recording or playback would show up as a moving cursor/count or an
         // open stream; all-zero means the manager sits dormant.
-        if std::env::var("THESEUS_RPL_PROBE").is_ok() && flip_n.is_multiple_of(120) {
+        if FLIP_KNOBS.rpl_probe && flip_n.is_multiple_of(120) {
             let mgr = mem.read::<u32>(0x626228);
             if mgr == 0 {
                 log::warn!("RPL[{flip_n}] mgr=null");
@@ -873,8 +905,8 @@ impl Surface {
         // the debug stream for reading, and replays the recorded input ring
         // through the registered child. If the car then drives itself with
         // no input, replay playback works end to end.
-        if let Ok(at) = std::env::var("THESEUS_RPL_PLAY")
-            && flip_n == at.parse::<u64>().unwrap_or(u64::MAX)
+        if let Some(at) = FLIP_KNOBS.rpl_play
+            && flip_n == at
         {
             let mgr = mem.read::<u32>(0x626228);
             if mgr != 0 {
@@ -891,7 +923,7 @@ impl Surface {
         // save: the results screen's action handler is input-driven, so a real
         // button press posts through the widget system and overwrites the slot
         // before the dispatch reads it — confirmed dead code, not a fix.
-        if std::env::var("THESEUS_RPL_EVENT").is_ok() {
+        if FLIP_KNOBS.rpl_event {
             use std::sync::atomic::{AtomicU32, Ordering};
             static RPL_SRC: AtomicU32 = AtomicU32::new(0);
             let mut src = RPL_SRC.load(Ordering::Relaxed);
@@ -951,13 +983,8 @@ impl Surface {
         // drain too, so the synchronous path below runs only when
         // deferral never engaged this flip.
         let bpp = back.bytes_per_pixel;
-        let dump_path = std::env::var("THESEUS_FLIP_DUMP").ok();
-        let dump_now = dump_path.is_some()
-            && flip_n
-                == std::env::var("THESEUS_FLIP_DUMP_AT")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+        let dump_path = FLIP_KNOBS.flip_dump.as_deref();
+        let dump_now = dump_path.is_some() && flip_n == FLIP_KNOBS.flip_dump_at;
         let mut deferred = false;
         if !dump_now && let Some(addr) = back.pixels.filter(|_| matches!(bpp, 1 | 2 | 4)) {
             let (w, h) = (back.width, back.height);
@@ -972,21 +999,18 @@ impl Surface {
                 // THESEUS_STAGE_DUMP=<path> writes the staged 16bpp frame
                 // as a PPM once (THESEUS_STAGE_DUMP_AT, default flip 0)
                 // — what the deferred path actually presents.
-                if let Ok(path) = std::env::var("THESEUS_STAGE_DUMP") {
-                    let at: u64 = std::env::var("THESEUS_STAGE_DUMP_AT")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    if flip_n == at && bpp == 2 {
-                        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                        for px in src.chunks_exact(2) {
-                            let p = u16::from_le_bytes([px[0], px[1]]);
-                            out.push((((p >> 11) & 0x1f) << 3) as u8);
-                            out.push((((p >> 5) & 0x3f) << 2) as u8);
-                            out.push(((p & 0x1f) << 3) as u8);
-                        }
-                        let _ = std::fs::write(&path, out);
+                if let Some(path) = FLIP_KNOBS.stage_dump.as_deref()
+                    && flip_n == FLIP_KNOBS.stage_dump_at
+                    && bpp == 2
+                {
+                    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    for px in src.chunks_exact(2) {
+                        let p = u16::from_le_bytes([px[0], px[1]]);
+                        out.push((((p >> 11) & 0x1f) << 3) as u8);
+                        out.push((((p >> 5) & 0x3f) << 2) as u8);
+                        out.push(((p & 0x1f) << 3) as u8);
                     }
+                    let _ = std::fs::write(path, out);
                 }
                 let mut scratch = std::mem::take(&mut back.rgba_scratch);
                 if let Some(pixels) = back.pixels_to_rgba(src, &self.palette, &mut scratch)
@@ -1009,7 +1033,7 @@ impl Surface {
             // pixels as a PPM once (on the Nth flip, N from
             // THESEUS_FLIP_DUMP_AT), so we can compare against what the
             // texture shows.
-            if let Some(path) = &dump_path
+            if let Some(path) = dump_path
                 && dump_now
                 && let (Some(addr), true) = (back.pixels, back.bytes_per_pixel == 2)
             {
