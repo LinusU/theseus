@@ -734,3 +734,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`; 275 tests pass. Next: re-sample — expect main thread
   to be guest-dominated now; copy completion latency (enq_qlen~330)
   still leaves ~65% of takes missing (presented rate ~60/s).
+- 2026-09-18 raster pipeline: split expand off the submit order: What:
+  the single producer thread did expand+submit serially (~72% busy,
+  guest yield ~14% at PENDING_CAP). Now a 1-3 thread expander pool
+  turns PendingDraws into DrawCmds while a dedicated submitter applies
+  a seq-ordered reorder map — hazard checks, pending merges, and queue
+  appends see dispatch order exactly; expander bursts use batched
+  pops + per-job posts to keep seq gaps tight. Repro: London roam
+  150s -> RPL[66480] in-race 14760; under load ~5-6 the backpressure
+  yield is ~11% (was ~14%) and in-race `flush_raster_at` callsites
+  dropped to ~0 per window — the fed queue completes deferred copies
+  before stages go busy. Frame dump under the new pipeline is
+  unchanged (correct city view). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1
+  files, clippy+test winapi, build mm2, whitespace)`; 275 tests pass.
+  Next: guest compute ~65% of main — register-locals/shadow-stack in
+  generated dispatch remain the only big levers.

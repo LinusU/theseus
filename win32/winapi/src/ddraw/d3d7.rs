@@ -1556,20 +1556,10 @@ pub mod IDirect3DDevice7 {
                 probe_miss: AtomicBool::new(false),
             };
             if !ENV_KNOBS.no_producer {
-                // The channel keeps submission order — draws expanding
-                // ahead of this job are submitted first by the producer.
-                PEND_SEQ.fetch_add(1, Ordering::Release);
-                let p = producer(ctx.memory.bytes.as_ptr() as usize, ctx.memory.bytes.len());
-                match p.jobs.send(ProdJob::Cmd(Box::new(cmd), spans)) {
-                    Ok(()) => return DD::OK,
-                    Err(e) => {
-                        PEND_SEQ.fetch_sub(1, Ordering::Release);
-                        if let ProdJob::Cmd(cmd, spans) = e.0 {
-                            submit_fill(&mut ctx.memory, *cmd, spans);
-                        }
-                        return DD::OK;
-                    }
-                }
+                // Dispatch order is submission order — draws expanding
+                // ahead of this job are submitted first by the submitter.
+                dispatch_job(&ctx.memory, ProdJob::Cmd(Box::new(cmd), spans));
+                return DD::OK;
             }
             submit_fill(&mut ctx.memory, cmd, spans);
             return DD::OK;
@@ -6233,7 +6223,7 @@ fn rasterize(
         submit_draw(&mut ctx.memory, expand_draw(pd));
         return;
     }
-    // Backpressure: a producer that falls far behind would let the
+    // Backpressure: a pipeline that falls far behind would let the
     // pending backlog grow without bound — wait for it to catch up.
     if PEND_SEQ
         .load(Ordering::Relaxed)
@@ -6245,19 +6235,7 @@ fn rasterize(
             std::thread::yield_now();
         }
     }
-    PEND_SEQ.fetch_add(1, Ordering::Release);
-    let p = producer(ctx.memory.bytes.as_ptr() as usize, ctx.memory.bytes.len());
-    match p.jobs.send(ProdJob::Draw(Box::new(pd))) {
-        Ok(()) => {}
-        Err(e) => {
-            // The producer thread died — expand and submit inline rather
-            // than drop the draw (the sequence number must not count it).
-            PEND_SEQ.fetch_sub(1, Ordering::Release);
-            if let ProdJob::Draw(pd) = e.0 {
-                submit_draw(&mut ctx.memory, expand_draw(*pd));
-            }
-        }
-    }
+    dispatch_job(&ctx.memory, ProdJob::Draw(Box::new(pd)));
 }
 
 /// A draw whose call-time inputs are fully snapshotted — the device
@@ -6286,48 +6264,78 @@ struct PendingDraw {
 }
 
 /// The producer end of the deferred-submit pipeline.
-/// What the producer thread can be asked to do, in submission order.
+/// What the emulation thread can dispatch, in submission order.
 enum ProdJob {
-    /// Expand a snapshotted draw and submit it — hazard check, pending
-    /// merge, and the queue append all run on the producer.
+    /// Expand a snapshotted draw and submit it — expansion runs on a
+    /// pool thread; hazard check, pending merge, and the queue append
+    /// run on the submitter once every earlier seq has submitted.
     Draw(Box<PendingDraw>),
     /// A non-draw command (a deferred Clear fill). The write spans were
-    /// computed on the emulation thread; the hazard check runs here so
-    /// it sees the spans of every draw submitted before this one.
+    /// computed on the emulation thread; the hazard check runs on the
+    /// submitter so it sees the spans of every draw submitted before
+    /// this one.
     Cmd(Box<DrawCmd>, Vec<std::ops::Range<u32>>),
     /// Close the held-back pending draw so the caller can observe a
     /// fully-submitted queue. Counted like any other job.
     Barrier,
 }
 
-struct Producer {
-    /// Jobs in submission order. Boxed: PendingDraw/DrawCmd are large
-    /// and the channel would otherwise memcpy them per draw.
-    jobs: std::sync::mpsc::Sender<ProdJob>,
+/// A job whose expansion is finished (or never needed any) waiting for
+/// its turn in submission order on the submitter thread.
+enum ReadyJob {
+    /// `expand_draw` output — goes through `submit_draw`'s merge.
+    Draw(DrawCmd),
+    /// A Clear fill — goes through `submit_fill`.
+    Fill(DrawCmd, Vec<std::ops::Range<u32>>),
+    /// `close_pending` on the submitter.
+    Barrier,
 }
 
-/// Jobs handed to the producer / jobs it has fully submitted. The pair
-/// counts in-flight work for `producer_barrier` and backpressure.
+/// Ordered completion feed shared by the expander pool and the
+/// dispatcher. `map` holds jobs whose seq has been posted but not yet
+/// submitted; the submitter drains it strictly in seq order, so pending
+/// merges and hazard checks see the same order the emulation thread
+/// dispatched.
+struct ReadyMap {
+    /// Seq of the next job the submitter should run.
+    next: u64,
+    map: std::collections::BTreeMap<u64, ReadyJob>,
+}
+
+static READY: Mutex<ReadyMap> = Mutex::new(ReadyMap {
+    next: 0,
+    map: std::collections::BTreeMap::new(),
+});
+static READY_CV: Condvar = Condvar::new();
+
+/// Snapshot draws awaiting expansion. Each entry carries its dispatch
+/// seq so the out-of-order completions can be reordered before submit.
+static EXPAND_Q: Mutex<std::collections::VecDeque<(u64, Box<PendingDraw>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+static EXPAND_CV: Condvar = Condvar::new();
+
+/// Jobs dispatched / jobs fully submitted. The pair counts in-flight
+/// work for `producer_barrier` and backpressure.
 static PEND_SEQ: AtomicU64 = AtomicU64::new(0);
 static PEND_DONE: AtomicU64 = AtomicU64::new(0);
-/// THESEUS_FLUSH_STATS: producer thread busy-ns per stats window.
+/// THESEUS_FLUSH_STATS: submitter thread busy-ns per stats window.
 static PROD_BUSY_NS: AtomicU64 = AtomicU64::new(0);
-/// Whether a pending draw is held back on whichever thread submits —
-/// lets `producer_barrier` skip the round-trip when nothing is pending.
+/// Whether a pending draw is held back on the submitter — lets
+/// `producer_barrier` skip the round-trip when nothing is pending.
 /// Written after the submit-side PENDING_DRAW mutation, before the
-/// producer reports the job done.
+/// submitter reports the job done.
 static PENDING_ACTIVE: AtomicBool = AtomicBool::new(false);
-static PRODUCER: OnceLock<Producer> = OnceLock::new();
+static PIPELINE: OnceLock<()> = OnceLock::new();
 
 thread_local! {
-    /// Set on the producer thread so a producer-side `flush_raster`
+    /// Set on the submitter thread so a submit-side `flush_raster`
     /// (hazard flush, queue overflow) doesn't wait on itself.
     static IS_PRODUCER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Serializes queue appends and span-list registration against the
 /// `flush_raster` reclaim, which resets `qlen` and clears the span
-/// lists. The producer pushes while the emulation thread reclaims, so
+/// lists. The submitter pushes while the emulation thread reclaims, so
 /// the pairing must be atomic or a push could land in a just-collected
 /// slot (lost draw) or lose its just-registered spans (missed hazard).
 static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
@@ -6337,11 +6345,66 @@ static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
 /// grow without bound. MM2 submits draws in bursts of a few hundred.
 const PENDING_CAP: u64 = 1024;
 
-fn producer(mem_bytes: usize, mem_len: usize) -> &'static Producer {
-    PRODUCER.get_or_init(|| {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<ProdJob>();
+/// Spawn the expander pool and the submitter once. Expanders turn
+/// snapshotted `PendingDraw`s into `DrawCmd`s concurrently — each draw
+/// is fully snapshotted, so expansion order is irrelevant — while the
+/// submitter applies the results in dispatch order, which is the only
+/// part of the pipeline the raster queue's ordering rules care about.
+fn pipeline(mem_bytes: usize, mem_len: usize) {
+    PIPELINE.get_or_init(|| {
+        let n = (ENV_KNOBS.par_threads / 4).clamp(1, 3);
+        for i in 0..n {
+            std::thread::Builder::new()
+                .name(format!("rast-expand{i}"))
+                .spawn(|| {
+                    loop {
+                        // Batch both queue pops and ready-map inserts: at
+                        // ~33k draws/s a lock handoff per job turns the
+                        // pool into a futex convoy.
+                        let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::with_capacity(8);
+                        {
+                            let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                while batch.len() < 8 {
+                                    let Some(j) = q.pop_front() else { break };
+                                    batch.push(j);
+                                }
+                                if !batch.is_empty() {
+                                    break;
+                                }
+                                q = EXPAND_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                        for (seq, pd) in batch {
+                            let job =
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    expand_draw(*pd)
+                                })) {
+                                    Ok(c) => ReadyJob::Draw(c),
+                                    Err(_) => {
+                                        log::error!("raster expander: draw panicked");
+                                        // A dropped draw's seq must still reach the
+                                        // submitter or the seq-ordered drain wedges
+                                        // forever; Barrier is the no-op placeholder.
+                                        ReadyJob::Barrier
+                                    }
+                                };
+                            // Per-job posting keeps seq gaps tight — the
+                            // submitter blocks on the smallest missing seq,
+                            // so batching the insert would stall it for the
+                            // whole batch's expansion time.
+                            {
+                                let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+                                r.map.insert(seq, job);
+                            }
+                            READY_CV.notify_one();
+                        }
+                    }
+                })
+                .expect("raster expander spawn");
+        }
         std::thread::Builder::new()
-            .name("rast-producer".into())
+            .name("rast-submit".into())
             .spawn(move || {
                 IS_PRODUCER.with(|c| c.set(true));
                 // A `Memory` view over the static guest image — the same
@@ -6349,57 +6412,91 @@ fn producer(mem_bytes: usize, mem_len: usize) -> &'static Producer {
                 let mut mem = Memory::from_bytes_slice(unsafe {
                     std::slice::from_raw_parts_mut(mem_bytes as *mut u8, mem_len)
                 });
+                let mut burst: Vec<ReadyJob> = Vec::new();
                 loop {
-                    // The pending draw is only held back while another
-                    // job is already queued (the merge partner might be
-                    // next). A dry channel means the stream paused —
-                    // push it out rather than leaving it pending until
-                    // the next barrier round-trips.
-                    let job = match job_rx.try_recv() {
-                        Ok(j) => j,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            close_pending(&mut mem);
-                            match job_rx.recv() {
-                                Ok(j) => j,
-                                Err(_) => return,
+                    {
+                        let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let next = r.next;
+                            match r.map.remove(&next) {
+                                Some(j) => {
+                                    r.next += 1;
+                                    burst.push(j);
+                                }
+                                None if burst.is_empty() => {
+                                    r = READY_CV.wait(r).unwrap_or_else(|e| e.into_inner());
+                                }
+                                None => break,
                             }
                         }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                    };
-                    let t0 = std::time::Instant::now();
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-                        ProdJob::Draw(pd) => submit_draw(&mut mem, expand_draw(*pd)),
-                        ProdJob::Cmd(cmd, spans) => submit_fill(&mut mem, *cmd, spans),
-                        ProdJob::Barrier => close_pending(&mut mem),
-                    }));
-                    if r.is_err() {
-                        log::error!("raster producer: job panicked");
                     }
-                    PROD_BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    // Posted (or dropped on panic) — either way the job is
-                    // no longer in flight.
-                    PEND_DONE.fetch_add(1, Ordering::Release);
+                    for job in burst.drain(..) {
+                        let t0 = std::time::Instant::now();
+                        let r =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                                ReadyJob::Draw(cmd) => submit_draw(&mut mem, cmd),
+                                ReadyJob::Fill(cmd, spans) => submit_fill(&mut mem, cmd, spans),
+                                ReadyJob::Barrier => close_pending(&mut mem),
+                            }));
+                        if r.is_err() {
+                            log::error!("raster submitter: job panicked");
+                        }
+                        PROD_BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        // Posted (or dropped on panic) — either way the job is
+                        // no longer in flight.
+                        PEND_DONE.fetch_add(1, Ordering::Release);
+                    }
                 }
             })
-            .expect("raster producer spawn");
-        Producer { jobs: job_tx }
-    })
+            .expect("raster submitter spawn");
+    });
 }
 
-/// Wait until every job handed to the producer so far has been fully
-/// submitted — and, if a pending draw is held back, send a Barrier job
-/// so the producer pushes it before reporting. Afterwards everything
-/// ordered before this point is queued. Called ahead of anything that
-/// must observe the queue — `flush_raster`, the Clear `drew` read — so
-/// a still-expanding draw can't jump past the point that needs it
-/// queued.
-fn producer_barrier() {
+/// Dispatch a job into the pipeline in submission order. The seq is
+/// claimed here so the reorder map can restore order over
+/// out-of-order expander completions.
+fn dispatch_job(mem: &Memory, job: ProdJob) -> u64 {
+    pipeline(mem.bytes.as_ptr() as usize, mem.bytes.len());
+    let seq = PEND_SEQ.fetch_add(1, Ordering::Release);
+    match job {
+        ProdJob::Draw(pd) => {
+            EXPAND_Q
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((seq, pd));
+            EXPAND_CV.notify_one();
+        }
+        ProdJob::Cmd(cmd, spans) => {
+            let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+            r.map.insert(seq, ReadyJob::Fill(*cmd, spans));
+            drop(r);
+            READY_CV.notify_one();
+        }
+        ProdJob::Barrier => {
+            let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+            r.map.insert(seq, ReadyJob::Barrier);
+            drop(r);
+            READY_CV.notify_one();
+        }
+    }
+    seq
+}
+
+/// Wait until every job dispatched so far has been fully submitted —
+/// and, if a pending draw is held back, send a Barrier job so the
+/// submitter pushes it before reporting. Afterwards everything ordered
+/// before this point is queued. Called ahead of anything that must
+/// observe the queue — `flush_raster`, the Clear `drew` read — so a
+/// still-expanding draw can't jump past the point that needs it queued.
+fn producer_barrier(mem: &Memory) {
     if IS_PRODUCER.with(|c| c.get()) {
         return;
     }
-    let Some(p) = PRODUCER.get() else { return };
+    if PIPELINE.get().is_none() {
+        return;
+    }
     // First wait only covers expansion: pre-barrier jobs are all
-    // processed, so PENDING_ACTIVE is settled — a draw that becomes
+    // submitted, so PENDING_ACTIVE is settled — a draw that becomes
     // pending later belongs to a post-barrier job and stays held.
     let seq = PEND_SEQ.load(Ordering::Acquire);
     while PEND_DONE.load(Ordering::Acquire) < seq {
@@ -6408,12 +6505,8 @@ fn producer_barrier() {
     if !PENDING_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let bseq = PEND_SEQ.fetch_add(1, Ordering::Release) + 1;
-    if p.jobs.send(ProdJob::Barrier).is_err() {
-        log::error!("raster producer: died mid-stream");
-        return;
-    }
-    while PEND_DONE.load(Ordering::Acquire) < bseq {
+    let bseq = dispatch_job(mem, ProdJob::Barrier);
+    while PEND_DONE.load(Ordering::Acquire) < bseq + 1 {
         std::thread::yield_now();
     }
 }
@@ -7421,9 +7514,9 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
         {
             return;
         }
-        // Waits for the producer's tail and pushes the held-back draw —
+        // Waits for the pipeline's tail and pushes the held-back draw —
         // the next pass drains whatever those jobs queued.
-        producer_barrier();
+        producer_barrier(mem);
     }
 }
 
