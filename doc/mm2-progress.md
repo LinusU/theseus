@@ -157,6 +157,23 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 busy stage ring: skip enqueue, never drain: What: a busy
+  `frame % 6` stage at flip used to force a synchronous
+  `flush_raster_at` — ~150 drains/s in the menus at ~2-4ms each — and
+  its `defer_mark` stale-marked the in-flight copies, feeding take
+  misses. Now the enqueue scans for any free slot and a fully-busy
+  ring just skips the copy (`defer_take` still presents the newest
+  completed stage); QUEUE_CAP/PENDING_CAP bound the guest's lead, so
+  the drain was never load-bearing. Repro: London roam 120s ->
+  `flip: calls` 6669 -> 0 (drain wall 18.5s -> 0), RPL total
+  148440 -> 240120 (+62%; menu phase 137760 -> 229800, in-race flat
+  ~10680 -> 10320); presents ~256/s and dumped staged frames are
+  complete/untorn (menus + in-race London). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`, `ddraw.rs`. Check: `check.sh: OK
+  (fmt 2 files, clippy+test winapi, build mm2, whitespace)`; 275
+  tests pass. Next: guest call32_x86 remains the main-thread
+  majority.
+
 - 2026-09-18 enqueue-path trims: index slice, dedup max scan, scalar
   mat_mul: What: (a) the index stream did a checked `Memory::read<u16>`
   per index even though `guest_range` already proved it in-bounds — now

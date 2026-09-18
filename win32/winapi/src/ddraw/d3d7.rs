@@ -5271,11 +5271,12 @@ pub(crate) struct Stage {
 }
 
 /// Deferred-present staging ring. A slot still `busy` at enqueue means
-/// the raster fell ~STAGES.len() frames behind and the caller drains
-/// synchronously — deferral self-limits to a bounded pipeline depth and
-/// degrades to the old drain-at-flip path under backpressure. The copy
-/// command itself lands behind the whole outstanding backlog, so the
-/// ring needs a few frames of slack before `busy` can force a drain.
+/// its copy is still mid-queue — the enqueue takes another free slot,
+/// and a fully busy ring skips that flip's copy (the deferred path owns
+/// the flip regardless, so no synchronous drain ever results). The copy
+/// command lands behind the whole outstanding backlog, so the ring's
+/// depth bounds how much pipeline lag deferral absorbs before the
+/// presented rate simply becomes the copy completion rate.
 static STAGES: LazyLock<[Stage; 6]> = LazyLock::new(|| {
     std::array::from_fn(|_| Stage {
         buf: Mutex::new(Vec::new()),
@@ -7674,10 +7675,15 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
 /// puts it after every queued command's writes to those rows and before
 /// every later-pushed command's. Commands still expanding on the
 /// producer land after the copy and simply aren't in this frame.
-/// Returns false when deferral can't run — no parallel workers, no
-/// streaming queue, or the target stage still `busy` (the raster fell
-/// ~STAGES frames behind) — and the caller falls back to the
-/// synchronous drain-and-present path.
+/// Returns false when deferral can't run — no parallel workers or no
+/// streaming queue — and the caller falls back to the synchronous
+/// drain-and-present path. A `busy` target slot does NOT fall back: its
+/// copy is still mid-queue, so the enqueue picks any later free slot,
+/// and with every slot busy the flip is still owned by the deferred
+/// path — `defer_take` presents the newest completed stage or nothing.
+/// Draining here would only stall the emulation thread and stale-mark
+/// the very copies about to complete: the in-flight copies are already
+/// queued, and QUEUE_CAP/PENDING_CAP bound the guest's lead either way.
 pub(crate) fn defer_flip_copy(
     mem: &mut Memory,
     addr: u32,
@@ -7690,11 +7696,24 @@ pub(crate) fn defer_flip_copy(
         DEFER_EARLY.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    let stage = &STAGES[frame as usize % STAGES.len()];
-    if stage.busy.load(Ordering::Acquire) != 0 {
-        DEFER_BUSY.fetch_add(1, Ordering::Relaxed);
-        return false;
+    // The frame's own slot is the first pick, but any free slot works —
+    // `defer_take` scans the whole ring and orders by frame number. A
+    // busy slot's copy is still in flight; a fully busy ring means the
+    // raster is ~STAGES frames behind, so skip this enqueue (the next
+    // flip retries) instead of forcing a synchronous drain.
+    let n = STAGES.len();
+    let mut free = None;
+    for k in 0..n {
+        let s = &STAGES[(frame as usize + k) % n];
+        if s.busy.load(Ordering::Acquire) == 0 {
+            free = Some(s);
+            break;
+        }
     }
+    let Some(stage) = free else {
+        DEFER_BUSY.fetch_add(1, Ordering::Relaxed);
+        return true;
+    };
     DEFER_OK.fetch_add(1, Ordering::Relaxed);
     if std::env::var("THESEUS_FLUSH_STATS").is_ok() {
         DEFER_QLEN.fetch_add(

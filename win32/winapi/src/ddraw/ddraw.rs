@@ -1000,7 +1000,8 @@ impl Surface {
         }
         if !deferred {
             // The frame's queued draws must land before the upload —
-            // either deferral is off or the stage ring fell behind.
+            // deferral is off or unavailable (a busy stage ring skips
+            // its enqueue instead of forcing this drain).
             crate::ddraw::d3d7::flush_raster_at(mem, "flip");
             crate::ddraw::d3d7::defer_mark(flip_n);
             back.update_texture(mem, &self.palette);
