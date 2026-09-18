@@ -1323,3 +1323,29 @@ Suspects worth a look when the backlog is otherwise blocked:
   (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
   guest `call32_x86` (~60% of main) and the per-row span solve +
   scalar spans for non-fast-path draws.
+- 2026-09-18 chained block dispatch (`Tail` + `CPU::hops`): What:
+  generated blocks now tail-call statically-known continuation targets
+  directly (`return x5810b0(ctx);`) instead of returning `Cont(x…)` to
+  the `cpu_loop` trampoline. LLVM sibling-calls the uniform
+  `fn(&mut Context) -> Cont` signature (verified: `b` in disasm), so a
+  direct edge costs ~5 instrs (hops ldrb/add/strb + tbz + b) vs ~11+
+  for the trampoline round trip, and the callee keeps running on the
+  same native frame. Every 256th chained edge still bounces through
+  `Cont` (wrapping `u8` `CPU::hops`), bounding native-stack depth to
+  256 frames if a backend ever misses the tail call. Runtime-computed
+  edges (indirect/ret/callf) are unchanged `Cont` returns; near calls
+  emit `ctx.push32/16(ret)` + chained tail, so the `call32/16` helper
+  is bypassed. New: `codegen::Tail` (Fn vs Cont), `resolve_tail`,
+  `emit_tail`, `emit_branch`; jcc/loop conditions are now inlined
+  flag/counter expressions instead of `ctx.je(...)`-style helper
+  calls (two-arm Cont construction gone). Repro (London roam, 160s
+  wall): 52680 -> 52920 flips (+0.5%, inside run noise; the parked-car
+  scene is fill-bound). `sample` of the new binary confirms dispatch
+  is off the leaf profile; remaining guest leaves are out-of-line
+  `Memory::read/write`, `push32/pop32`, `FPU::*`, `Int::bits/
+  low_byte` calls. 52k flips exercised menus+race with no panic or
+  unknown-addr. Change: `runtime/src/machine.rs`,
+  `tc/src/codegen/{mod,control_flow}.rs`. Check: `check.sh: OK (fmt
+  7 files, clippy+test runtime tc, translate, build mm2, whitespace)`.
+  Next: `#[inline]`/const for the `Int` helpers, `Memory::read/write`
+  fast path, `push32/pop32`, `FPU::*` — the out-of-line leaf calls.

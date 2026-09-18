@@ -1,20 +1,20 @@
 use crate::{
     Instr,
-    codegen::{CodeGen, get_reg, instr_name, is_memory_op, reg_size},
+    codegen::{CodeGen, Tail, get_reg, instr_name, is_memory_op, reg_size},
     gather::IP,
 };
 
 impl<'a> CodeGen<'a> {
-    /// Codegen the Cont for a jump to an statically known address.
-    fn resolve_jmp(&mut self, ip: IP, from: u32) -> String {
-        self.resolve_cont(ip.to_addr(), from)
+    /// Codegen the Tail for a jump to an statically known address.
+    fn resolve_jmp(&mut self, ip: IP, from: u32) -> Tail {
+        self.resolve_tail(ip, from)
     }
 
-    fn jmp_target(&mut self, instr: &Instr) -> (Option<String>, Option<String>, String) {
+    fn jmp_target(&mut self, instr: &Instr) -> (Option<String>, Option<String>, Tail) {
         assert_eq!(instr.iced.op_count(), 1);
         let mut extra: Option<String> = None;
         let mut seg: Option<String> = None;
-        let cont: String;
+        let cont: Tail;
         match instr.iced.op0_kind() {
             iced_x86::OpKind::NearBranch16 => {
                 let ip = instr.ip.with_local(instr.iced.near_branch16() as u32);
@@ -54,7 +54,7 @@ impl<'a> CodeGen<'a> {
                 // If it's like `jmp [someaddr]` where someaddr is in the IAT, resolve it directly.
                 // (Note that `call [someaddr@IAT]` is generated as a direct function call.)
                 if let Some(func) = &instr.hint {
-                    return (None, None, format!("Cont({func})"));
+                    return (None, None, Tail::Fn(func.clone()));
                 }
 
                 let addr = self.gen_addr(&instr.iced);
@@ -62,43 +62,48 @@ impl<'a> CodeGen<'a> {
                     iced_x86::MemorySize::SegPtr16 => {
                         extra = Some(format!("let addr = ctx.memory.read::<SegOfs>({addr});"));
                         seg = Some("addr.seg".into());
-                        cont = "ctx.indirect16(addr)".into();
+                        cont = Tail::Cont("ctx.indirect16(addr)".into());
                     }
                     iced_x86::MemorySize::WordOffset => {
                         extra = Some(format!("let addr = ctx.memory.read::<u16>({addr});"));
                         cont = if self.module.bitness() == 16 {
-                            "ctx.indirect16((ctx.cpu.regs.cs, addr).into())".into()
+                            Tail::Cont("ctx.indirect16((ctx.cpu.regs.cs, addr).into())".into())
                         } else {
                             // A 16-bit operand in flat code is an offset in
                             // the flat code segment, not a segment pair.
-                            "ctx.indirect(addr as u32)".into()
+                            Tail::Cont("ctx.indirect(addr as u32)".into())
                         };
                     }
                     iced_x86::MemorySize::DwordOffset => {
                         extra = Some(format!("let addr = ctx.memory.read::<u32>({addr});"));
-                        cont = "ctx.indirect32(addr)".into();
+                        cont = Tail::Cont("ctx.indirect32(addr)".into());
                     }
                     iced_x86::MemorySize::SegPtr32 => {
                         extra = Some(format!(
                             "let addr = ctx.memory.read::<u32>({addr}); let seg = ctx.memory.read::<u16>(({addr}).wrapping_add(4u32));"
                         ));
                         seg = Some("seg".into());
-                        cont = "ctx.indirect32(addr)".into();
+                        cont = Tail::Cont("ctx.indirect32(addr)".into());
                     }
-                    s => cont = format!("panic!(\"unhandled control-flow memory size: {:?}\")", s),
+                    s => {
+                        cont = Tail::Cont(format!(
+                            "panic!(\"unhandled control-flow memory size: {:?}\")",
+                            s
+                        ))
+                    }
                 }
             }
             iced_x86::OpKind::Register => {
                 let reg = instr.iced.op0_register();
                 let expr = get_reg(reg);
                 if self.module.bitness() == 16 {
-                    cont = format!("ctx.indirect16((ctx.cpu.regs.cs, {expr}).into())");
+                    cont = Tail::Cont(format!("ctx.indirect16((ctx.cpu.regs.cs, {expr}).into())"));
                 } else if reg_size(reg) == 32 {
-                    cont = format!("ctx.indirect({expr})");
+                    cont = Tail::Cont(format!("ctx.indirect({expr})"));
                 } else {
                     // The operand-size prefix can select a 16-bit register in
                     // flat code, so zero-extend to the flat address width.
-                    cont = format!("ctx.indirect({expr} as u32)");
+                    cont = Tail::Cont(format!("ctx.indirect({expr} as u32)"));
                 }
             }
             k => panic!("unhandled control-flow operand kind: {:?}", k),
@@ -106,18 +111,59 @@ impl<'a> CodeGen<'a> {
         (extra, seg, cont)
     }
 
+    /// Emit both arms of a conditional branch: `cond` inline, each target a
+    /// chained tail call (or a `Cont` when it resolves at runtime).
+    fn emit_branch(&mut self, cond: &str, taken: Tail, next: Tail) {
+        self.line(format!("if {cond} {{"));
+        self.emit_tail(taken);
+        self.line("} else {");
+        self.emit_tail(next);
+        self.line("}");
+    }
+
+    /// The flag/counter condition a conditional branch tests, as a Rust
+    /// expression on `ctx`.
+    fn branch_cond(instr: &Instr) -> &'static str {
+        use iced_x86::Mnemonic::*;
+        match instr.iced.mnemonic() {
+            Je => "ctx.cpu.flags.contains(Flags::ZF)",
+            Jne => "!ctx.cpu.flags.contains(Flags::ZF)",
+            Jb => "ctx.cpu.flags.contains(Flags::CF)",
+            Jae => "!ctx.cpu.flags.contains(Flags::CF)",
+            Js => "ctx.cpu.flags.contains(Flags::SF)",
+            Jns => "!ctx.cpu.flags.contains(Flags::SF)",
+            Jo => "ctx.cpu.flags.contains(Flags::OF)",
+            Jno => "!ctx.cpu.flags.contains(Flags::OF)",
+            Jp => "ctx.cpu.flags.contains(Flags::PF)",
+            Jnp => "!ctx.cpu.flags.contains(Flags::PF)",
+            Ja => "!ctx.cpu.flags.contains(Flags::CF) && !ctx.cpu.flags.contains(Flags::ZF)",
+            Jbe => "ctx.cpu.flags.contains(Flags::CF) || ctx.cpu.flags.contains(Flags::ZF)",
+            Jl => "ctx.cpu.flags.contains(Flags::SF) != ctx.cpu.flags.contains(Flags::OF)",
+            Jge => "ctx.cpu.flags.contains(Flags::SF) == ctx.cpu.flags.contains(Flags::OF)",
+            Jg => {
+                "!ctx.cpu.flags.contains(Flags::ZF) && ctx.cpu.flags.contains(Flags::SF) == ctx.cpu.flags.contains(Flags::OF)"
+            }
+            Jle => {
+                "ctx.cpu.flags.contains(Flags::ZF) || ctx.cpu.flags.contains(Flags::SF) != ctx.cpu.flags.contains(Flags::OF)"
+            }
+            Jcxz => "ctx.cpu.regs.get_cx() == 0",
+            Jecxz => "ctx.cpu.regs.ecx == 0",
+            m => panic!("unhandled conditional-branch mnemonic: {m:?}"),
+        }
+    }
+
     pub fn codegen_control_flow(&mut self, instr: &Instr) -> bool {
         use iced_x86::Mnemonic::*;
         match instr.iced.mnemonic() {
             Jmp => {
-                let (extra, seg, cont) = self.jmp_target(instr);
+                let (extra, seg, tail) = self.jmp_target(instr);
                 if let Some(extra) = extra {
                     self.line(extra);
                 }
                 if let Some(seg) = seg {
                     self.line(format!("ctx.cpu.regs.cs = {seg};"));
                 }
-                self.line(cont);
+                self.emit_tail(tail);
             }
             Call => {
                 if let Some(func) = &instr.hint {
@@ -126,7 +172,7 @@ impl<'a> CodeGen<'a> {
                         instr.next_ip().local()
                     ));
                 } else {
-                    let (extra, seg, cont) = self.jmp_target(instr);
+                    let (extra, seg, tail) = self.jmp_target(instr);
                     if let Some(extra) = extra {
                         self.line(extra);
                     }
@@ -146,9 +192,13 @@ impl<'a> CodeGen<'a> {
                         format!("{ip:#x}")
                     };
                     if let Some(seg) = seg {
-                        self.line(format!("ctx.callf{bitness}({ret}, {seg}, {cont})"));
+                        self.line(format!(
+                            "ctx.callf{bitness}({ret}, {seg}, {})",
+                            tail.into_cont()
+                        ));
                     } else {
-                        self.line(format!("ctx.call{bitness}({ret}, {cont})"));
+                        self.line(format!("ctx.push{bitness}({ret});"));
+                        self.emit_tail(tail);
                     }
                 }
             }
@@ -183,7 +233,6 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.iret{bitness}()"));
             }
             Into => {
-                let next = self.resolve_jmp(instr.next_ip(), instr.ip.to_addr());
                 self.line("if ctx.cpu.flags.contains(Flags::OF) {");
                 if self.module.is_dos() {
                     // INTO is a trap: the pushed return address is the
@@ -199,25 +248,22 @@ impl<'a> CodeGen<'a> {
                     ));
                 }
                 self.line("}");
-                self.line(next);
+                let next = self.resolve_jmp(instr.next_ip(), instr.ip.to_addr());
+                self.emit_tail(next);
             }
             Je | Jne | Jb | Js | Jns | Jo | Jno | Jp | Jnp | Ja | Jae | Jl | Jg | Jge | Jecxz
             | Jle | Jbe | Jcxz => {
+                let cond = Self::branch_cond(instr);
                 let next = self.resolve_jmp(instr.next_ip(), instr.ip.to_addr());
-                let (None, None, cont) = self.jmp_target(instr) else {
+                let (None, None, taken) = self.jmp_target(instr) else {
                     panic!()
                 };
-                let func = instr_name(&instr.iced);
-                self.line(format!("ctx.{func}({next}, {cont})"));
+                self.emit_branch(cond, taken, next);
             }
             // LOOP/LOOPE/LOOPNE share their mnemonics across address sizes;
             // the iced code's CX/ECX/RCX suffix picks the counter register,
             // which is the address-size attribute, not the module's mode.
             Loop | Loope | Loopne => {
-                let next = self.resolve_jmp(instr.next_ip(), instr.ip.to_addr());
-                let (None, None, cont) = self.jmp_target(instr) else {
-                    panic!()
-                };
                 let cx = matches!(
                     instr.iced.code(),
                     iced_x86::Code::Loop_rel8_16_CX
@@ -227,13 +273,25 @@ impl<'a> CodeGen<'a> {
                         | iced_x86::Code::Loopne_rel8_16_CX
                         | iced_x86::Code::Loopne_rel8_32_CX
                 );
-                let func = match (instr.iced.mnemonic(), cx) {
-                    (Loop, true) => "loop_cx".to_string(),
-                    (Loope, true) => "loope_cx".to_string(),
-                    (Loopne, true) => "loopne_cx".to_string(),
-                    _ => instr_name(&instr.iced),
+                let counter = if cx {
+                    self.line("let count = ctx.cpu.regs.get_cx().wrapping_sub(1);");
+                    self.line("ctx.cpu.regs.set_cx(count);");
+                    "count as u32"
+                } else {
+                    self.line("ctx.cpu.regs.ecx = ctx.cpu.regs.ecx.wrapping_sub(1);");
+                    "ctx.cpu.regs.ecx"
                 };
-                self.line(format!("ctx.{func}({next}, {cont})"));
+                let cond = match instr.iced.mnemonic() {
+                    Loop => format!("{counter} != 0"),
+                    Loope => format!("{counter} != 0 && ctx.cpu.flags.contains(Flags::ZF)"),
+                    Loopne => format!("{counter} != 0 && !ctx.cpu.flags.contains(Flags::ZF)"),
+                    _ => unreachable!(),
+                };
+                let next = self.resolve_jmp(instr.next_ip(), instr.ip.to_addr());
+                let (None, None, taken) = self.jmp_target(instr) else {
+                    panic!()
+                };
+                self.emit_branch(&cond, taken, next);
             }
 
             _ => return false,

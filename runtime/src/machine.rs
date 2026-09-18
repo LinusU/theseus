@@ -10,6 +10,12 @@ pub struct CPU {
     /// SSE MXCSR register, kept for stmxcsr/ldmxcsr state even though no SSE
     /// unit is modeled.
     pub mxcsr: u32,
+    /// Dispatch-chain budget, not CPU state: generated code tail-calls the
+    /// next block directly for statically-known edges, and every 256th
+    /// chained edge bounces through the trampoline instead. That bounds
+    /// native-stack depth if a backend ever fails to sibling-call the tail
+    /// call, at the cost of one wraparound check per edge.
+    pub hops: u8,
 }
 
 impl Default for CPU {
@@ -22,6 +28,7 @@ impl Default for CPU {
             xmm: XMM::default(),
             real_mode: false,
             mxcsr: 0x1f80,
+            hops: 0,
         }
     }
 }
