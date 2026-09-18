@@ -4575,18 +4575,35 @@ pub(crate) mod neon {
                     );
 
                     // Ordered Bayer dither: the per-lane threshold is the
-                    // row's 4-entry pattern rotated by px&3.
+                    // row's 4-entry pattern rotated by px&3 — precomputed
+                    // for all 16 (row, rotation) pairs so a chunk needs
+                    // one indexed load.
                     if t.dither {
                         const BAYER: [[u16; 4]; 4] =
                             [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-                        let brow = &BAYER[(py & 3) as usize];
-                        let thr = [
-                            brow[(px & 3) as usize],
-                            brow[((px + 1) & 3) as usize],
-                            brow[((px + 2) & 3) as usize],
-                            brow[((px + 3) & 3) as usize],
-                        ];
-                        let t4 = unsafe { vld1_u16(thr.as_ptr()) };
+                        const DITHER_ROT: [u16; 64] = {
+                            let mut t = [0u16; 64];
+                            let mut r = 0;
+                            while r < 4 {
+                                let mut k = 0;
+                                while k < 4 {
+                                    let mut l = 0;
+                                    while l < 4 {
+                                        t[(r * 4 + k) * 4 + l] = BAYER[r][(k + l) & 3];
+                                        l += 1;
+                                    }
+                                    k += 1;
+                                }
+                                r += 1;
+                            }
+                            t
+                        };
+                        let t4 = unsafe {
+                            vld1_u16(
+                                DITHER_ROT[((py as usize & 3) * 4 + (px as usize & 3)) * 4..]
+                                    .as_ptr(),
+                            )
+                        };
                         let r5 = vmin_u16(
                             vshr_n_u16(vadd_u16(ro, vshr_n_u16(t4, 1)), 3),
                             vdup_n_u16(31),

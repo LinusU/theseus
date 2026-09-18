@@ -152,6 +152,14 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 Bayer threshold LUT: What: the dither chunk built its
+  rotated 4-entry threshold from scalar lookups; a const-folded
+  16-entry (row, rotation) table collapses it to one `vld1`. Repro:
+  London roam 90 s -> 53760/44880 flips (53760 best so far; band
+  ~40-54k). 59 ddraw tests pass incl. bit-for-bit. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: DrawCmd/RastTargets
+  box pooling, or the blend path's six `vdivq_f32` when SRCALPHA is on.
 - 2026-09-18 row loop inside the NEON kernel: What: `run` became
   `run_rows` — the scanline walk, bound solve, and row bases moved
   inside the `#[target_feature]` function so the ~25 splats and draw
