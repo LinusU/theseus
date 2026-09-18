@@ -152,6 +152,18 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 FastSpan is draw-level now: What: the NEON span context was
+  built per (tri, class) visit — ~28 fields copied including ~18 that are
+  per-draw constants — while `run` is called per covered row. The struct
+  now holds only the 10 draw-invariant fields, is built once per claimed
+  (cmd, class), and `run` takes `&TriSetup` for the per-tri gradients.
+  Repro: London roam 90 s -> 46560/44760 flips across two runs
+  (run-to-run spread is ~±7%); 59 ddraw tests pass. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: drain ~35%, submit
+  ~25%, guest ~40%; candidates: recycle the per-push `cls_tris` Vec and
+  the DrawCmd/RastTargets boxes, or drop the write-only `recent` ring in
+  cpu_loop.
 - 2026-09-18 flat arrays for hot device state: What: `render_states`,
   `texture_stage_states`, and `textures` were SmallMaps probed ~28x per
   draw in `rasterize`; they are now direct-indexed arrays (render

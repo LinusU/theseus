@@ -3902,10 +3902,6 @@ pub(crate) mod neon {
     use super::*;
     use core::arch::aarch64::*;
 
-    /// (du, dv, du_w, dv_w, dw) screen-space gradients — the uv_grad
-    /// tuple shape the triangle setup computes.
-    type UvGrad = ((f32, f32), (f32, f32), (f32, f32), (f32, f32), (f32, f32));
-
     /// Exact `p / 255` for u8*u8 products (p <= 65025), verified
     /// exhaustively in tests.
     #[inline]
@@ -4013,8 +4009,9 @@ pub(crate) mod neon {
         }
     }
 
-    /// Per-triangle constants for `run`, built once when the draw's state
-    /// fits the fast path.
+    /// Per-command constants for `run`, built once per claimed class when
+    /// the draw's state fits the fast path. Per-triangle values are read
+    /// from the `&TriSetup` `run` takes instead of being copied in.
     pub(super) struct FastSpan<'m> {
         pub m: PixMem<'m>,
         pub t: &'m RastTargets,
@@ -4024,25 +4021,7 @@ pub(crate) mod neon {
         pub zmax: f64,
         pub need_zcur: bool,
         pub base_level: (u32, u32, u32),
-        pub tri_tex: Option<(u32, u32, u32, bool)>,
-        pub uv_grad: Option<UvGrad>,
-        pub rho_aff: f32,
-        pub const_w: f32,
-        pub area: f32,
-        pub inv_area: f32,
-        pub dw0dx: f32,
-        pub dw1dx: f32,
-        pub g_wsum: f32,
-        pub g_uw: f32,
-        pub g_vw: f32,
-        pub g_u: f32,
-        pub g_v: f32,
-        pub g_diff: (f32, f32, f32, f32),
-        pub az: f32,
-        pub bz: f32,
-        pub cz: f32,
         pub flat: bool,
-        pub flat_diff: u32,
         pub textured: bool,
     }
 
@@ -4181,6 +4160,7 @@ pub(crate) mod neon {
         #[target_feature(enable = "neon")]
         pub(super) unsafe fn run(
             &self,
+            tri: &super::TriSetup,
             px_lo: i32,
             px_hi: i32,
             py: i32,
@@ -4206,22 +4186,22 @@ pub(crate) mod neon {
             let iota_i: int32x4_t = unsafe { vld1q_s32([0, 1, 2, 3].as_ptr()) };
             let one4 = vdupq_n_f32(1.0);
             let zero4 = vdupq_n_f32(0.0);
-            let inv_area_v = vdupq_n_f32(self.inv_area);
-            let dw0dx_v = vdupq_n_f32(self.dw0dx);
-            let dw1dx_v = vdupq_n_f32(self.dw1dx);
-            let area_v = vdupq_n_f32(self.area);
-            let gwsum = vdupq_n_f32(self.g_wsum);
-            let guw = vdupq_n_f32(self.g_uw);
-            let gvw = vdupq_n_f32(self.g_vw);
-            let gu = vdupq_n_f32(self.g_u);
-            let gv = vdupq_n_f32(self.g_v);
-            let gdr = vdupq_n_f32(self.g_diff.0);
-            let gdg = vdupq_n_f32(self.g_diff.1);
-            let gdb = vdupq_n_f32(self.g_diff.2);
-            let gda = vdupq_n_f32(self.g_diff.3);
-            let az = vdupq_n_f32(self.az);
-            let bz = vdupq_n_f32(self.bz);
-            let cz = vdupq_n_f32(self.cz);
+            let inv_area_v = vdupq_n_f32(tri.inv_area);
+            let dw0dx_v = vdupq_n_f32(tri.dw0dx);
+            let dw1dx_v = vdupq_n_f32(tri.dw1dx);
+            let area_v = vdupq_n_f32(tri.area);
+            let gwsum = vdupq_n_f32(tri.g_wsum);
+            let guw = vdupq_n_f32(tri.g_uw);
+            let gvw = vdupq_n_f32(tri.g_vw);
+            let gu = vdupq_n_f32(tri.g_u);
+            let gv = vdupq_n_f32(tri.g_v);
+            let gdr = vdupq_n_f32(tri.g_diff.0);
+            let gdg = vdupq_n_f32(tri.g_diff.1);
+            let gdb = vdupq_n_f32(tri.g_diff.2);
+            let gda = vdupq_n_f32(tri.g_diff.3);
+            let az = vdupq_n_f32(tri.a.z);
+            let bz = vdupq_n_f32(tri.b.z);
+            let cz = vdupq_n_f32(tri.c.z);
             let zmax = vdupq_n_f64(self.zmax);
             let zsh = vdupq_n_s64(self.zshift as i64);
             let zmask32 = vdupq_n_u32(self.zbuf_mask);
@@ -4358,8 +4338,8 @@ pub(crate) mod neon {
                     let w = vand_u16(vdup_n_u16(0xff), pm);
                     (w, w, w, w)
                 } else {
-                    let (iw, persp_m) = if self.const_w != 0.0 {
-                        (vdupq_n_f32(self.const_w), vdupq_n_u32(u32::MAX))
+                    let (iw, persp_m) = if tri.const_w != 0.0 {
+                        (vdupq_n_f32(tri.const_w), vdupq_n_u32(u32::MAX))
                     } else {
                         (vdivq_f32(one4, wsum), wnz)
                     };
@@ -4369,10 +4349,10 @@ pub(crate) mod neon {
                     // varies; `tri_tex` already holds the uniform pick.
                     // A per-lane pick that still lands on one level for
                     // all four lanes takes the vector gather too.
-                    let sel: [(u32, u32, u32, bool); 4] = match self.tri_tex {
+                    let sel: [(u32, u32, u32, bool); 4] = match tri.tri_tex {
                         Some(s) => [s; 4],
                         None => {
-                            let rho = match self.uv_grad {
+                            let rho = match tri.uv_grad {
                                 Some(((_, _), (_, _), (duw0, duw1), (dvw0, dvw1), (dw0, dw1))) => {
                                     let twv = vdupq_n_f32(t.tex_width as f32);
                                     let thv = vdupq_n_f32(t.tex_height as f32);
@@ -4400,7 +4380,7 @@ pub(crate) mod neon {
                                         ),
                                         t1(dvw1, dw1, vv, thv),
                                     );
-                                    vbslq_f32(persp_m, rp, vdupq_n_f32(self.rho_aff))
+                                    vbslq_f32(persp_m, rp, vdupq_n_f32(tri.rho_aff))
                                 }
                                 None => zero4,
                             };
@@ -4472,10 +4452,10 @@ pub(crate) mod neon {
                     |v: float32x4_t| vmovn_u32(vminq_u32(vcvtq_u32_f32(v), vdupq_n_u32(255)));
                 let (dr, dg, db, da) = if self.flat {
                     (
-                        vdup_n_u16(((self.flat_diff >> 16) & 0xff) as u16),
-                        vdup_n_u16(((self.flat_diff >> 8) & 0xff) as u16),
-                        vdup_n_u16((self.flat_diff & 0xff) as u16),
-                        vdup_n_u16((self.flat_diff >> 24) as u16),
+                        vdup_n_u16(((tri.a.diffuse >> 16) & 0xff) as u16),
+                        vdup_n_u16(((tri.a.diffuse >> 8) & 0xff) as u16),
+                        vdup_n_u16((tri.a.diffuse & 0xff) as u16),
+                        vdup_n_u16((tri.a.diffuse >> 24) as u16),
                     )
                 } else {
                     (c255(dfr), c255(dfg), c255(dfb), c255(dfa))
@@ -6904,6 +6884,37 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     // submission order inside the bucket — instead of scanning the whole
     // list and missing ~31/32 of the visits. The serial pass walks the
     // list directly with step-1 rows.
+    // On aarch64 the dominant texture*diffuse RGB565+Z16 span runs
+    // through a 4-wide NEON kernel (dither and the SRCALPHA/
+    // INVSRCALPHA blend pair are vectorized); anything with other
+    // blends, specular, a non-16-bit z-buffer, or a probe stays on
+    // the scalar loop below. The context is draw-level, so it is
+    // built once here rather than per triangle.
+    #[cfg(target_arch = "aarch64")]
+    let fast = if simd
+        && t.rt_bpp == 2
+        && t.tex_mod_diff
+        && !t.uses_specular
+        && (t.alpha_blend == 0 || matches!((t.src_blend, t.dst_blend), (5, 6) | (2, 2)))
+        && (zbuf_addr == 0 || t.zbuf_bpp == 2)
+        && probe.is_none()
+    {
+        let zm = if zbuf_mask == 0 { u32::MAX } else { zbuf_mask };
+        Some(neon::FastSpan {
+            m,
+            t,
+            zbuf_addr,
+            zbuf_mask,
+            zshift: zm.trailing_zeros(),
+            zmax: (zm >> zm.trailing_zeros()) as f64,
+            need_zcur: matches!(t.zfunc, 2..=7) || !zbuf_mask != 0,
+            base_level,
+            flat: t.flat_shade,
+            textured: t.tex_addr != 0,
+        })
+    } else {
+        None
+    };
     let nt = if slot < 0 {
         cmd.tris.len()
     } else {
@@ -6945,55 +6956,6 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         let tri_tex = tri.tri_tex;
         let (g_wsum, g_uw, g_vw, g_u, g_v) = (tri.g_wsum, tri.g_uw, tri.g_vw, tri.g_u, tri.g_v);
         let (dva, dvb, dvc, g_diff) = (tri.dva, tri.dvb, tri.dvc, tri.g_diff);
-
-        // On aarch64 the dominant texture*diffuse RGB565+Z16 span runs
-        // through a 4-wide NEON kernel (dither and the SRCALPHA/
-        // INVSRCALPHA blend pair are vectorized); anything with other
-        // blends, specular, a non-16-bit z-buffer, or a probe stays on
-        // the scalar loop below.
-        #[cfg(target_arch = "aarch64")]
-        let fast = if simd
-            && t.rt_bpp == 2
-            && t.tex_mod_diff
-            && !t.uses_specular
-            && (t.alpha_blend == 0 || matches!((t.src_blend, t.dst_blend), (5, 6) | (2, 2)))
-            && (zbuf_addr == 0 || t.zbuf_bpp == 2)
-            && probe.is_none()
-        {
-            let zm = if zbuf_mask == 0 { u32::MAX } else { zbuf_mask };
-            Some(neon::FastSpan {
-                m,
-                t,
-                zbuf_addr,
-                zbuf_mask,
-                zshift: zm.trailing_zeros(),
-                zmax: (zm >> zm.trailing_zeros()) as f64,
-                need_zcur: matches!(t.zfunc, 2..=7) || !zbuf_mask != 0,
-                base_level,
-                tri_tex,
-                uv_grad,
-                rho_aff: tri.rho_aff,
-                const_w,
-                area,
-                inv_area,
-                dw0dx,
-                dw1dx,
-                g_wsum,
-                g_uw,
-                g_vw,
-                g_u,
-                g_v,
-                g_diff,
-                az: a.z,
-                bz: b.z,
-                cz: c.z,
-                flat: t.flat_shade,
-                flat_diff: a.diffuse,
-                textured: t.tex_addr != 0,
-            })
-        } else {
-            None
-        };
 
         for py in (first..max_y).step_by(row_step) {
             let py_f = py as f32 + 0.5;
@@ -7062,6 +7024,7 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
                 // returns past px_hi so the scalar loop tail stays empty.
                 px = unsafe {
                     fs.run(
+                        tri,
                         px_lo,
                         px_hi,
                         py,
