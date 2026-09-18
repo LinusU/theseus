@@ -59,7 +59,10 @@ pub struct BlockCache {
 }
 
 impl BlockCache {
-    const SIZE: usize = 64;
+    // 64 slots thrash on MM2's vtable-heavy call sites (indirect_slow was
+    // ~1.3% of a race-phase profile); 1024 keeps the probe to a few
+    // instructions while holding far more working targets.
+    const SIZE: usize = 1024;
 
     #[inline]
     fn slot(addr: u32) -> usize {

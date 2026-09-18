@@ -1436,3 +1436,18 @@ Suspects worth a look when the backlog is otherwise blocked:
   unpredictable_function_pointer_comparisons at 12.7k sites). Measured
   55440/11160 — flat-to-worse vs M5, so reverted; `ret` stays a
   `Cont`-return and the sentinel path is documented in the Ret arm.
+- 2026-09-18 Bigger indirect-target cache + profiled the new hot spots:
+  What: `BlockCache::SIZE` 64 -> 1024 (direct-mapped probe stays ~3
+  instrs; 16KB per Context). A race-phase `sample` showed
+  `indirect_slow` at ~1.3% and, more importantly, the post-M5 split:
+  ~43% of the main thread inside `IDirect3DDevice7::Clear` -> the
+  deferred raster flush (`render_band_sel`/`FastSpan::run`), ~15% in
+  `DrawIndexedPrimitive*` submission, ~2% `Flip`, and the guest itself
+  is now a flat long tail (top block fn ~0.8%, hundreds under 0.1%).
+  Repro (London roam 160s): 56640 flips total / 11640 in-race — best
+  so far; cumulative vs the 52680/9960 baseline is **+7.5% total,
+  +16.9% in-race**. Check: `check.sh: OK (fmt 1 files, clippy+test
+  runtime, build mm2, whitespace)`. Next: the raster path is the
+  remaining bulk — `render_band_sel`/`FastSpan::run` span work and
+  `rasterize`'s per-draw HashMap state lookups; guest-side wins left
+  are mostly register-locals-per-block, which is a big redesign.
