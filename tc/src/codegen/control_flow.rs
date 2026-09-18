@@ -111,6 +111,36 @@ impl<'a> CodeGen<'a> {
         (extra, seg, cont)
     }
 
+    /// Emit a LOOP-family counter decrement and return the branch's taken
+    /// condition expression. Shared by the terminator and the merged-chain
+    /// interior-boundary paths.
+    fn loop_cond(&mut self, instr: &Instr) -> String {
+        use iced_x86::Mnemonic::*;
+        let cx = matches!(
+            instr.iced.code(),
+            iced_x86::Code::Loop_rel8_16_CX
+                | iced_x86::Code::Loop_rel8_32_CX
+                | iced_x86::Code::Loope_rel8_16_CX
+                | iced_x86::Code::Loope_rel8_32_CX
+                | iced_x86::Code::Loopne_rel8_16_CX
+                | iced_x86::Code::Loopne_rel8_32_CX
+        );
+        let counter = if cx {
+            self.line("let count = ctx.cpu.regs.get_cx().wrapping_sub(1);");
+            self.line("ctx.cpu.regs.set_cx(count);");
+            "count as u32"
+        } else {
+            self.line("ctx.cpu.regs.ecx = ctx.cpu.regs.ecx.wrapping_sub(1);");
+            "ctx.cpu.regs.ecx"
+        };
+        match instr.iced.mnemonic() {
+            Loop => format!("{counter} != 0"),
+            Loope => format!("{counter} != 0 && ctx.cpu.flags.contains(Flags::ZF)"),
+            Loopne => format!("{counter} != 0 && !ctx.cpu.flags.contains(Flags::ZF)"),
+            _ => unreachable!(),
+        }
+    }
+
     /// Emit both arms of a conditional branch: `cond` inline, each target a
     /// chained tail call (or a `Cont` when it resolves at runtime).
     fn emit_branch(&mut self, cond: &str, taken: Tail, next: Tail) {
@@ -270,29 +300,7 @@ impl<'a> CodeGen<'a> {
             // the iced code's CX/ECX/RCX suffix picks the counter register,
             // which is the address-size attribute, not the module's mode.
             Loop | Loope | Loopne => {
-                let cx = matches!(
-                    instr.iced.code(),
-                    iced_x86::Code::Loop_rel8_16_CX
-                        | iced_x86::Code::Loop_rel8_32_CX
-                        | iced_x86::Code::Loope_rel8_16_CX
-                        | iced_x86::Code::Loope_rel8_32_CX
-                        | iced_x86::Code::Loopne_rel8_16_CX
-                        | iced_x86::Code::Loopne_rel8_32_CX
-                );
-                let counter = if cx {
-                    self.line("let count = ctx.cpu.regs.get_cx().wrapping_sub(1);");
-                    self.line("ctx.cpu.regs.set_cx(count);");
-                    "count as u32"
-                } else {
-                    self.line("ctx.cpu.regs.ecx = ctx.cpu.regs.ecx.wrapping_sub(1);");
-                    "ctx.cpu.regs.ecx"
-                };
-                let cond = match instr.iced.mnemonic() {
-                    Loop => format!("{counter} != 0"),
-                    Loope => format!("{counter} != 0 && ctx.cpu.flags.contains(Flags::ZF)"),
-                    Loopne => format!("{counter} != 0 && !ctx.cpu.flags.contains(Flags::ZF)"),
-                    _ => unreachable!(),
-                };
+                let cond = self.loop_cond(instr);
                 let next = self.resolve_jmp(instr.next_ip(), instr.ip.to_addr());
                 let (None, None, taken) = self.jmp_target(instr) else {
                     panic!()

@@ -644,6 +644,28 @@ impl<'a> CodeGen<'a> {
         masks
     }
 
+    /// Emit one generated-code instruction, degrading an operand-helper
+    /// panic or error to a runtime panic stub rather than aborting the
+    /// translation. Returns false to stop emitting the block.
+    fn gen_instr_or_stub(&mut self, instr: &Instr) -> bool {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_instr(instr)));
+        let err = match result {
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) => e.to_string(),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                format!("codegen panic at {} {}: {msg}", instr.ip, instr.iced)
+            }
+        };
+        self.line(format!("panic!({err:?});"));
+        false
+    }
+
     fn gen_block(&mut self, block: &Block) {
         match &block.ty {
             BlockType::Instrs(instrs) => {
@@ -671,27 +693,9 @@ impl<'a> CodeGen<'a> {
                             }
                         }
                     }
-                    // Operand-helper todo!()s panic rather than returning
-                    // through gen_instr's Result; catch them so one
-                    // unhandled variant degrades to a runtime panic stub
-                    // instead of aborting the whole translation.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.gen_instr(instr)
-                    }));
-                    let err = match result {
-                        Ok(Ok(())) => continue,
-                        Ok(Err(e)) => e.to_string(),
-                        Err(payload) => {
-                            let msg = payload
-                                .downcast_ref::<String>()
-                                .map(String::as_str)
-                                .or_else(|| payload.downcast_ref::<&str>().copied())
-                                .unwrap_or("unknown panic");
-                            format!("codegen panic at {} {}: {msg}", instr.ip, instr.iced)
-                        }
-                    };
-                    self.line(format!("panic!({err:?});"));
-                    break;
+                    if !self.gen_instr_or_stub(instr) {
+                        break;
+                    }
                 }
 
                 let Some(last) = instrs.last() else {

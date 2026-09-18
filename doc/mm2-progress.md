@@ -1775,3 +1775,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   specialization per (tex_fmt, blend) pairs, or register-locals in
   generated blocks) or structural (a second producer thread for
   translate-independent work).
+- 2026-09-18 block-merge (superblock) experiment: REVERTED. What: tried
+  tail-duplicating small unconditional successors (jmp/fallthrough/
+  builtin-call/jcc-not-taken, caps 6/2/80) into the caller's emitted fn
+  to remove the hops+tail dispatch on ~33% of static edges. The
+  emission was correct (incl. a boundary flag-liveness fix so a jcc's
+  taken arm keeps its flag needs) and covered edges dropped to a lone
+  `b`, but London roam 95 s measured 46.9k-48.5k flips vs the 53.3k
+  baseline — a consistent ~10% loss, plus ~6x translate-build time
+  (+15.6% emitted source). The dispatch saving is real but smaller than
+  the i-cache/branch-spread cost of duplicating multi-pred blocks.
+  Repro: London roam 95 s, `RPL[46920]/[48000]/[48480]` vs baseline
+  `RPL[53280]`. Change kept: `loop_cond`/`gen_instr_or_stub`
+  extractions (emission-identical refactors) and a dos crate fix
+  (stale `recent:` initializers that broke `cargo check -p dos`).
+  Check: `check.sh: OK (fmt 3 files, clippy+test dos tc, translate,
+  build mm2, whitespace)`; 169 tc tests pass. Next: guest dispatch
+  stays ~43% of the
+  main thread but merging isn't the lever — evaluate a return-address
+  shadow stack for the 12.7k `ret32` sites, or go after the ~20%
+  submit-side rasterize path instead.

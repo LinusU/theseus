@@ -169,7 +169,6 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         memory,
         blocks: exe.blocks,
         cache: Default::default(),
-        recent: [Context::return_from_x86; 4],
     };
     ctx.cpu.regs = regs;
     ctx.cpu.real_mode = true;
@@ -375,7 +374,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[(0x1100, timer_handler)],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         }
     }
 
@@ -417,7 +415,6 @@ mod tests {
             memory: Memory::leak_new(0x4000),
             blocks: &[(0x1100, overshooting)],
             cache: BlockCache::default(),
-            recent: [Context::return_from_x86; 4],
         };
         ctx.cpu.real_mode = true;
         ctx.cpu.regs.esp = 0x3000;
