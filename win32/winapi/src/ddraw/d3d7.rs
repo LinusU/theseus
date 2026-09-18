@@ -4021,6 +4021,10 @@ pub(crate) mod neon {
         pub zmax: f64,
         pub need_zcur: bool,
         pub base_level: (u32, u32, u32),
+        /// True when every mip level `mip_pick` can select has its whole
+        /// pixel extent inside the memory window — gathers then read raw
+        /// instead of bounds-checking each texel.
+        pub tex_ok: bool,
         pub flat: bool,
         pub textured: bool,
     }
@@ -4062,10 +4066,24 @@ pub(crate) mod neon {
             let lut = &*TEXEL_DECODE;
             let base = ((t.tex_fmt & 3) as usize) << 16;
             let mut dec = [0u32; 4];
-            for i in 0..4 {
-                if pass_a[i] != 0 {
-                    let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
+            if self.tex_ok {
+                // All selectable levels verified in-bounds at draw scope:
+                // raw loads, and failing lanes decode garbage that `pass`
+                // masks downstream (ANDed masks can never re-add a lane).
+                let bp = m.b.as_ptr() as *const u8;
+                for i in 0..4 {
+                    // SAFETY: ta + o[i] < the verified level extent <= len.
+                    let p = unsafe {
+                        (bp.add(ta as usize + o[i] as usize) as *const u16).read_unaligned()
+                    };
                     dec[i] = lut[base | p as usize];
+                }
+            } else {
+                for i in 0..4 {
+                    if pass_a[i] != 0 {
+                        let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
+                        dec[i] = lut[base | p as usize];
+                    }
                 }
             }
             unsafe { unpack_texels(vld1q_u32(dec.as_ptr())) }
@@ -4119,11 +4137,25 @@ pub(crate) mod neon {
             let lut = &*TEXEL_DECODE;
             let base = ((t.tex_fmt & 3) as usize) << 16;
             let mut taps = [[0u32; 4]; 4];
-            for i in 0..4 {
-                if pass_a[i] != 0 {
+            if self.tex_ok {
+                // SAFETY: as in gather_point — every tap offset lands
+                // inside a verified in-bounds level extent.
+                let bp = m.b.as_ptr() as *const u8;
+                for i in 0..4 {
                     for (t_, o) in taps.iter_mut().zip(oa.iter()) {
-                        let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
+                        let p = unsafe {
+                            (bp.add(ta as usize + o[i] as usize) as *const u16).read_unaligned()
+                        };
                         t_[i] = lut[base | p as usize];
+                    }
+                }
+            } else {
+                for i in 0..4 {
+                    if pass_a[i] != 0 {
+                        for (t_, o) in taps.iter_mut().zip(oa.iter()) {
+                            let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
+                            t_[i] = lut[base | p as usize];
+                        }
                     }
                 }
             }
@@ -6900,6 +6932,13 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         && probe.is_none()
     {
         let zm = if zbuf_mask == 0 { u32::MAX } else { zbuf_mask };
+        // Every level `mip_pick` can return is the base or a `tex_mips`
+        // entry; verifying all extents once lets the gather load raw.
+        let lim = m.b.len() as u64;
+        let fits = |ta: u32, w: u32, h: u32| ta as u64 + w as u64 * h as u64 * 2 <= lim;
+        let tex_ok = t.tex_addr != 0
+            && fits(base_level.0, base_level.1, base_level.2)
+            && t.tex_mips.iter().all(|&(ta, w, h)| fits(ta, w, h));
         Some(neon::FastSpan {
             m,
             t,
@@ -6909,6 +6948,7 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
             zmax: (zm >> zm.trailing_zeros()) as f64,
             need_zcur: matches!(t.zfunc, 2..=7) || !zbuf_mask != 0,
             base_level,
+            tex_ok,
             flat: t.flat_shade,
             textured: t.tex_addr != 0,
         })

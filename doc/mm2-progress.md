@@ -152,6 +152,20 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 texel gathers skip bounds checks under a verified extent:
+  What: `addr_index` maps every addressing mode into [0, n), so a texel
+  offset is always < w*h*2 — checking once per draw that every level
+  `mip_pick` can select fits memory (`tex_ok` on the draw-level FastSpan)
+  lets gather_point/gather_linear use raw unaligned u16 loads, drop the
+  per-lane `rd16` bounds check and the per-lane pass gate (masked lanes
+  decode garbage that the ANDed `pass` masks can never re-enable).
+  Repro: London roam 90 s -> 47280/44760 flips vs the ~44-48k band;
+  59 ddraw tests pass incl. the bit-for-bit pool drain. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: kernel ~65% of drain
+  is now mostly intrinsic pixel work — remaining per-row cost is the
+  ~20 `vdupq` splats re-done per row; moving the row loop inside `run`
+  would amortize them per tri-visit.
 - 2026-09-18 cached ptr/len locals for generated memory ops — REVERTED:
   What: `Memory::read`/`write` reload `bytes.ptr`/`bytes.len` from `ctx`
   at every access (~2 ldr each over ~75k emitted sites) because stores
