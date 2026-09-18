@@ -152,6 +152,21 @@ Suspects worth a look when the backlog is otherwise blocked:
 
 ## Log (newest last; move entries older than about 20 into the archive)
 
+- 2026-09-18 flat arrays for hot device state: What: `render_states`,
+  `texture_stage_states`, and `textures` were SmallMaps probed ~28x per
+  draw in `rasterize`; they are now direct-indexed arrays (render
+  states `[u32;256]` pre-initialized to `default_render_state`, TSS
+  `[8][64]` with a u32::MAX unset sentinel, textures `[u32;8]`), each
+  with a SmallMap overflow for out-of-range ids/MAX-valued writes, so
+  semantics are unchanged for arbitrary ids. `default_render_state(160)`
+  now returns the real D3D TEXTUREFACTOR default 0xffffffff (was 0,
+  masked by the call site's own fallback). Repro: London roam 90 s ->
+  47880 flips vs 44520 for the deferred-bucket build and ~476/s
+  normalized baseline; 59 ddraw tests pass. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: drain ~35% —
+  FastSpan is rebuilt per (tri,class); split draw-invariant fields into
+  a per-cmd context passed with `&TriSetup`.
 - 2026-09-18 defer tri bucketing to the actual enqueue: What:
   `submit_cmd`'s merge arm rebuilt `bucket_tris` over the whole
   accumulated tri list on every merge (~54% of draws merge, so a

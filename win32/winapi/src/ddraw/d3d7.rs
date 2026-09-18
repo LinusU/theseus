@@ -446,9 +446,20 @@ pub struct Device {
     material: Option<D3DMATERIAL7>,
     lights: SmallMap<u32, [u8; D3DLIGHT7_SIZE]>,
     lights_enabled: SmallMap<u32, bool>,
-    render_states: SmallMap<u32, u32>,
-    texture_stage_states: SmallMap<(u32, u32), u32>,
-    textures: SmallMap<u32, u32>,
+    /// Render states are small enum ids; direct-indexed reads replace the
+    /// ~15 map lookups the submit path ran per draw. Ids past the array
+    /// land in the overflow map so arbitrary driver-private ids keep
+    /// working.
+    render_states: [u32; Self::RS_LEN],
+    render_states_hi: SmallMap<u32, u32>,
+    /// `(stage, state)` pairs flat-indexed; `u32::MAX` marks unset so a
+    /// written zero stays distinguishable. Out-of-range pairs go to the
+    /// overflow map (and MAX-valued writes must too, or the sentinel
+    /// would swallow them).
+    texture_stage_states: [[u32; Self::TSS_STATE_LEN]; Self::TSS_STAGE_LEN],
+    texture_stage_states_hi: SmallMap<(u32, u32), u32>,
+    textures: [u32; Self::TEX_STAGE_LEN],
+    textures_hi: SmallMap<u32, u32>,
     clip_status: Option<D3DCLIPSTATUS>,
     clip_planes: SmallMap<u32, [f32; 4]>,
     in_scene: bool,
@@ -457,6 +468,16 @@ pub struct Device {
 }
 
 impl Device {
+    /// D3D7 render-state ids fit in a byte; D3DTSS has 8 stages with
+    /// state ids under 64 (TEXTURETRANSFORMFLAGS = 24 is the highest MM2
+    /// uses). Larger ids degrade to the overflow maps.
+    const RS_LEN: usize = 256;
+    const TSS_STAGE_LEN: usize = 8;
+    const TSS_STATE_LEN: usize = 64;
+    const TEX_STAGE_LEN: usize = 8;
+    /// Unset marker for the flat texture-stage table.
+    const TSS_UNSET: u32 = u32::MAX;
+
     fn new(addr: u32, d3d: u32, render_target: u32) -> Self {
         Device {
             addr,
@@ -468,14 +489,99 @@ impl Device {
             material: None,
             lights: SmallMap::default(),
             lights_enabled: SmallMap::default(),
-            render_states: SmallMap::default(),
-            texture_stage_states: SmallMap::default(),
-            textures: SmallMap::default(),
+            render_states: std::array::from_fn(|i| default_render_state(i as u32)),
+            render_states_hi: SmallMap::default(),
+            texture_stage_states: [[Self::TSS_UNSET; Self::TSS_STATE_LEN]; Self::TSS_STAGE_LEN],
+            texture_stage_states_hi: SmallMap::default(),
+            textures: [0; Self::TEX_STAGE_LEN],
+            textures_hi: SmallMap::default(),
             clip_status: None,
             clip_planes: SmallMap::default(),
             in_scene: false,
             drew_since_clear: false,
         }
+    }
+
+    #[inline]
+    fn render_state(&self, s: u32) -> u32 {
+        if (s as usize) < Self::RS_LEN {
+            self.render_states[s as usize]
+        } else {
+            self.render_states_hi
+                .get(&s)
+                .copied()
+                .unwrap_or_else(|| default_render_state(s))
+        }
+    }
+
+    #[inline]
+    fn set_render_state(&mut self, s: u32, v: u32) {
+        if (s as usize) < Self::RS_LEN {
+            self.render_states[s as usize] = v;
+        } else {
+            self.render_states_hi.insert(s, v);
+        }
+    }
+
+    /// The raw stored texture-stage state, `None` when unset.
+    #[inline]
+    fn tss(&self, stage: u32, s: u32) -> Option<u32> {
+        if (stage as usize) < Self::TSS_STAGE_LEN && (s as usize) < Self::TSS_STATE_LEN {
+            let v = self.texture_stage_states[stage as usize][s as usize];
+            if v == Self::TSS_UNSET {
+                self.texture_stage_states_hi.get(&(stage, s)).copied()
+            } else {
+                Some(v)
+            }
+        } else {
+            self.texture_stage_states_hi.get(&(stage, s)).copied()
+        }
+    }
+
+    #[inline]
+    fn set_tss(&mut self, stage: u32, s: u32, v: u32) {
+        if (stage as usize) < Self::TSS_STAGE_LEN && (s as usize) < Self::TSS_STATE_LEN {
+            // A MAX-valued write would alias the unset sentinel, so it is
+            // recorded in the overflow map too; reads consult the map only
+            // when the slot shows MAX, so a later real write wins anyway.
+            self.texture_stage_states[stage as usize][s as usize] = v;
+            if v == Self::TSS_UNSET {
+                self.texture_stage_states_hi.insert((stage, s), v);
+            }
+        } else {
+            self.texture_stage_states_hi.insert((stage, s), v);
+        }
+    }
+
+    #[inline]
+    fn texture(&self, stage: u32) -> u32 {
+        if (stage as usize) < Self::TEX_STAGE_LEN {
+            self.textures[stage as usize]
+        } else {
+            self.textures_hi.get(&stage).copied().unwrap_or(0)
+        }
+    }
+
+    /// Returns the texture the stage held before the call.
+    #[inline]
+    fn set_texture(&mut self, stage: u32, tex: u32) -> u32 {
+        if (stage as usize) < Self::TEX_STAGE_LEN {
+            std::mem::replace(&mut self.textures[stage as usize], tex)
+        } else if tex == 0 {
+            self.textures_hi.remove(&stage).unwrap_or(0)
+        } else {
+            self.textures_hi.insert(stage, tex).unwrap_or(0)
+        }
+    }
+
+    /// Every bound texture address, for the Release ref drop.
+    fn bound_textures(&self) -> Vec<u32> {
+        self.textures
+            .iter()
+            .copied()
+            .filter(|&t| t != 0)
+            .chain(self.textures_hi.values().copied())
+            .collect()
     }
 }
 
@@ -1017,7 +1123,7 @@ pub mod IDirect3DDevice7 {
             let remaining = device.refs;
             if remaining == 0 {
                 let device = devices.remove(&this).unwrap();
-                let mut held: Vec<u32> = device.textures.into_values().collect();
+                let mut held: Vec<u32> = device.bound_textures();
                 if device.render_target != 0 {
                     held.push(device.render_target);
                 }
@@ -1597,7 +1703,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        device.render_states.insert(dwState, dwValue);
+        device.set_render_state(dwState, dwValue);
         if !HANDLED_RENDER_STATES.contains(&dwState) {
             warn_unhandled_render_state(dwState, dwValue);
         }
@@ -1613,11 +1719,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        let value = device
-            .render_states
-            .get(&dwState)
-            .copied()
-            .unwrap_or_else(|| default_render_state(dwState));
+        let value = device.render_state(dwState);
         if crate::Ptr::<u32>::new(lpdwRenderState)
             .write(&mut ctx.memory, value)
             .is_none()
@@ -1920,7 +2022,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        let texture = *device.textures.get(&dwStage).unwrap_or(&0);
+        let texture = device.texture(dwStage);
         drop(devices);
         // The returned interface is AddRefed to match COM lifetime rules.
         if let Some(surface) = state().surf.borrow_mut().get(&texture) {
@@ -1950,11 +2052,7 @@ pub mod IDirect3DDevice7 {
             let Some(device) = devices.get_mut(&this) else {
                 return DD::ERR_INVALIDPARAMS;
             };
-            if lpTexture == 0 {
-                device.textures.remove(&dwStage).unwrap_or(0)
-            } else {
-                device.textures.insert(dwStage, lpTexture).unwrap_or(0)
-            }
+            device.set_texture(dwStage, lpTexture)
         };
         // The device holds a reference on the bound texture: AddRef the new
         // binding and release the one it replaced.
@@ -1984,10 +2082,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        let value = *device
-            .texture_stage_states
-            .get(&(dwStage, dwState))
-            .unwrap_or(&0);
+        let value = device.tss(dwStage, dwState).unwrap_or(0);
         if crate::Ptr::<u32>::new(lpdwValue)
             .write(&mut ctx.memory, value)
             .is_none()
@@ -2009,9 +2104,7 @@ pub mod IDirect3DDevice7 {
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        device
-            .texture_stage_states
-            .insert((dwStage, dwState), dwValue);
+        device.set_tss(dwStage, dwState, dwValue);
         // The rasterizer composites stage 0 only, so a stage-1+ write only
         // signals a real gap when it selects a blending operation (COLOROP/
         // ALPHAOP to a non-D3DTOP_DISABLE op) — the game intends multi-stage
@@ -3167,6 +3260,8 @@ fn default_render_state(state: u32) -> u32 {
         D3DRENDERSTATE_ALPHAREF => 0,
         D3DRENDERSTATE_SHADEMODE => 2, // D3DSHADE_GOURAUD
         142 => 1,                      // D3DRENDERSTATE_LOCALVIEWER
+        // D3DRENDERSTATE_TEXTUREFACTOR defaults to opaque white.
+        160 => 0xffff_ffff,
         _ => 0,
     }
 }
@@ -5356,14 +5451,8 @@ fn rasterize(
             return;
         };
         let rt_surface_key = device.render_target;
-        let tex = *device.textures.get(&0).unwrap_or(&0);
-        let render_state = |state: u32| {
-            device
-                .render_states
-                .get(&state)
-                .copied()
-                .unwrap_or_else(|| default_render_state(state))
-        };
+        let tex = device.texture(0);
+        let render_state = |state: u32| device.render_state(state);
         // D3D7 defaults: cull CCW; z test on, writes on, less-or-equal.
         let cull = render_state(D3DRENDERSTATE_CULLMODE);
         let zenable = render_state(D3DRENDERSTATE_ZENABLE);
@@ -5500,7 +5589,7 @@ fn rasterize(
         // Mip sub-levels that the game actually filled (pixels present).
         // D3DTSS_MIPFILTER = 18; an explicit D3DTFP_NONE(1) disables mips.
         let tex_mips = if let Some(tex) = &tex_surf
-            && *device.texture_stage_states.get(&(0, 18)).unwrap_or(&0) != 1
+            && device.tss(0, 18).unwrap_or(0) != 1
         {
             let mut levels = Vec::new();
             for att in &tex.borrow().attachments {
@@ -5520,20 +5609,14 @@ fn rasterize(
 
         // Texture-stage filters: D3DTSS_MAGFILTER=16, MINFILTER=17 —
         // D3DTFG_POINT(1) by default.
-        let tss = |s: u32| *device.texture_stage_states.get(&(0, s)).unwrap_or(&1);
+        let tss = |s: u32| device.tss(0, s).unwrap_or(1);
         let mag_filter = tss(16);
         let min_filter = tss(17);
 
         // Stage-0 operator pipeline (D3DTSS_COLOROP/ALPHAOP and their
         // D3DTA_* arguments). D3D7 defaults: color MODULATE(TEX, CURRENT),
         // alpha SELECTARG1(TEXTURE); CURRENT is the vertex color here.
-        let tss_op = |s: u32, d: u32| {
-            device
-                .texture_stage_states
-                .get(&(0, s))
-                .copied()
-                .unwrap_or(d)
-        };
+        let tss_op = |s: u32, d: u32| device.tss(0, s).unwrap_or(d);
         let color_op = tss_op(1, 4);
         let color_arg1 = tss_op(2, 2);
         let color_arg2 = tss_op(3, 1);
@@ -5569,11 +5652,7 @@ fn rasterize(
             .iter()
             .any(|a| a & 0xf == 4);
         // D3DRENDERSTATE_TEXTUREFACTOR = 160, defaults to opaque white.
-        let tfactor = device
-            .render_states
-            .get(&160)
-            .copied()
-            .unwrap_or(0xffff_ffff);
+        let tfactor = device.render_state(160);
 
         // D3DRENDERSTATE_DITHERENABLE = 26 (off unless the game asks for it)
         // and D3DTSS_TEXTURETRANSFORMFLAGS = 24 with D3DTS_TEXTURE0 = 16:
