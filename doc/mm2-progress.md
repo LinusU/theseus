@@ -701,15 +701,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   Repro: `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1
   THESEUS_FLUSH_STATS=1 THESEUS_INJECT_VKEY=... ./target/fast/mm2
   /tmp/mm2g` -> in-race drain `flip: ns≈1.0-1.9s/5s` vs `2.3-2.4s`
-  baseline, `defer_ok≈230-530/5s defer_busy≈10` — total flips flat
-  because the guest re-blocks on the producer channel (enq_pend≈620:
-  single-threaded `expand_draw` is the real in-race bottleneck);
-  menus fully deferred (`flip: calls=0`). Change:
+  baseline, `defer_ok≈230-530/5s defer_busy≈10`, in-race flips
+  ~140-175/s vs ~130 baseline under heavy external load (wibo strays,
+  load avg ~9 — absolute numbers unreliable); menus fully deferred
+  (`flip: calls=0`). Change:
   `win32/winapi/src/ddraw/d3d7.rs` (`CopyJob`/`Stage`/`STAGES`,
   `render_copy`, `defer_*`, `push_cmd` cap race), `ddraw.rs`
   (`pixels_to_rgba` split, `flip` deferred path, `present` mark,
-  `FLIP_N` module scope), `ddraw7.rs` (pre-flip flush removed — `flip`
-  owns it). Check: `check.sh: OK (fmt 3 files, clippy+test winapi,
-  build mm2, whitespace)`; 275 tests pass. Next: parallel or cheaper
-  `expand_draw` — the producer's serial expansion (~600-job bursts)
-  bounds in-race throughput; QoS pinning measured nothing earlier.
+  `FLIP_N` module scope, `THESEUS_STAGE_DUMP` diag), `ddraw7.rs`
+  (pre-flip flush removed — `flip` owns it). A staged-frame dump at
+  flip 8000 showed a complete, untorn menu screen — the snapshot
+  ordering is verified end-to-end. Check: `check.sh: OK (fmt 3 files,
+  clippy+test winapi, build mm2, whitespace)`; 275 tests pass. Next:
+  producer is only ~50% busy in-race (`prod_ms` counter) — NOT the
+  bound; the remaining cost is guest compute (~60% of main): the deep
+  redesigns noted earlier (register-locals / shadow stack) are the
+  only levers left, or accept the plateau.

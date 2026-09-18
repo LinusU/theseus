@@ -971,6 +971,25 @@ impl Surface {
                 let src: &[u8] = unsafe {
                     &*(buf.as_slice() as *const [std::sync::atomic::AtomicU8] as *const [u8])
                 };
+                // THESEUS_STAGE_DUMP=<path> writes the staged 16bpp frame
+                // as a PPM once (THESEUS_STAGE_DUMP_AT, default flip 0)
+                // — what the deferred path actually presents.
+                if let Ok(path) = std::env::var("THESEUS_STAGE_DUMP") {
+                    let at: u64 = std::env::var("THESEUS_STAGE_DUMP_AT")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if flip_n == at && bpp == 2 {
+                        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                        for px in src.chunks_exact(2) {
+                            let p = u16::from_le_bytes([px[0], px[1]]);
+                            out.push((((p >> 11) & 0x1f) << 3) as u8);
+                            out.push((((p >> 5) & 0x3f) << 2) as u8);
+                            out.push(((p & 0x1f) << 3) as u8);
+                        }
+                        let _ = std::fs::write(&path, out);
+                    }
+                }
                 let mut scratch = std::mem::take(&mut back.rgba_scratch);
                 if let Some(pixels) = back.pixels_to_rgba(src, &self.palette, &mut scratch)
                     && let Target::Texture(texture) = &mut back.target
