@@ -62,31 +62,31 @@ impl<'a> CodeGen<'a> {
                     iced_x86::MemorySize::SegPtr16 => {
                         extra = Some(format!("let addr = ctx.memory.read::<SegOfs>({addr});"));
                         seg = Some("addr.seg".into());
-                        cont = Tail::Cont("ctx.indirect16(addr)".into());
+                        cont = Tail::Dyn("ctx.indirect16(addr)".into());
                     }
                     iced_x86::MemorySize::WordOffset => {
                         extra = Some(format!("let addr = ctx.memory.read::<u16>({addr});"));
                         cont = if self.module.bitness() == 16 {
-                            Tail::Cont("ctx.indirect16((ctx.cpu.regs.cs, addr).into())".into())
+                            Tail::Dyn("ctx.indirect16((ctx.cpu.regs.cs, addr).into())".into())
                         } else {
                             // A 16-bit operand in flat code is an offset in
                             // the flat code segment, not a segment pair.
-                            Tail::Cont("ctx.indirect(addr as u32)".into())
+                            Tail::Dyn("ctx.indirect(addr as u32)".into())
                         };
                     }
                     iced_x86::MemorySize::DwordOffset => {
                         extra = Some(format!("let addr = ctx.memory.read::<u32>({addr});"));
-                        cont = Tail::Cont("ctx.indirect32(addr)".into());
+                        cont = Tail::Dyn("ctx.indirect32(addr)".into());
                     }
                     iced_x86::MemorySize::SegPtr32 => {
                         extra = Some(format!(
                             "let addr = ctx.memory.read::<u32>({addr}); let seg = ctx.memory.read::<u16>(({addr}).wrapping_add(4u32));"
                         ));
                         seg = Some("seg".into());
-                        cont = Tail::Cont("ctx.indirect32(addr)".into());
+                        cont = Tail::Dyn("ctx.indirect32(addr)".into());
                     }
                     s => {
-                        cont = Tail::Cont(format!(
+                        cont = Tail::Dyn(format!(
                             "panic!(\"unhandled control-flow memory size: {:?}\")",
                             s
                         ))
@@ -97,13 +97,13 @@ impl<'a> CodeGen<'a> {
                 let reg = instr.iced.op0_register();
                 let expr = get_reg(reg);
                 if self.module.bitness() == 16 {
-                    cont = Tail::Cont(format!("ctx.indirect16((ctx.cpu.regs.cs, {expr}).into())"));
+                    cont = Tail::Dyn(format!("ctx.indirect16((ctx.cpu.regs.cs, {expr}).into())"));
                 } else if reg_size(reg) == 32 {
-                    cont = Tail::Cont(format!("ctx.indirect({expr})"));
+                    cont = Tail::Dyn(format!("ctx.indirect({expr})"));
                 } else {
                     // The operand-size prefix can select a 16-bit register in
                     // flat code, so zero-extend to the flat address width.
-                    cont = Tail::Cont(format!("ctx.indirect({expr} as u32)"));
+                    cont = Tail::Dyn(format!("ctx.indirect({expr} as u32)"));
                 }
             }
             k => panic!("unhandled control-flow operand kind: {:?}", k),
@@ -220,6 +220,12 @@ impl<'a> CodeGen<'a> {
                     | iced_x86::Code::Retfw_imm16 => 16,
                     _ => 32,
                 };
+                // Near returns stay `Cont`-returns to the trampoline: the
+                // popped address can be the `RETURN_FROM_X86` sentinel,
+                // which `cpu_loop` must observe on the esp match without
+                // invoking it. (Chaining them also measured flat-to-worse:
+                // the inline expansion at 12.7k sites outweighs the saved
+                // bounce.)
                 self.line(format!(
                     "ctx.{name}{bitness}({n})",
                     name = instr_name(&instr.iced),

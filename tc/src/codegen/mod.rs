@@ -14,10 +14,15 @@ use crate::{Block, BlockType, Instr, Module, State, gather::IP, memory::Memory, 
 /// A block terminator's target: either a statically-known
 /// `fn(&mut Context) -> Cont` (a generated block, an `unk_*` stub, or a
 /// builtin import thunk) that the block tail-calls directly, or a
-/// runtime-computed `Cont` expression the trampoline dispatches.
+/// runtime-computed `Cont` expression it resolves and tail-calls.
 pub enum Tail {
     Fn(String),
-    Cont(String),
+    /// A runtime-resolved continuation (`ctx.indirect*` on a jmp/call
+    /// target): safe to tail-call — the resolved function is real code.
+    /// `ret`-family tails never use `Tail`: their resolved target can be
+    /// the `RETURN_FROM_X86` sentinel, which `cpu_loop` must observe
+    /// without invoking, so they emit a plain `Cont` expression.
+    Dyn(String),
 }
 
 impl Tail {
@@ -25,7 +30,7 @@ impl Tail {
     pub fn into_cont(self) -> String {
         match self {
             Tail::Fn(name) => format!("Cont({name})"),
-            Tail::Cont(expr) => expr,
+            Tail::Dyn(expr) => expr,
         }
     }
 }
@@ -607,7 +612,15 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("if ctx.cpu.hops == 0 {{ return Cont({name}); }}"));
                 self.line(format!("return {name}(ctx);"));
             }
-            Tail::Cont(expr) => self.line(format!("return {expr};")),
+            Tail::Dyn(expr) => {
+                // Same bounded chain as `Fn`, but the target is a `Cont`
+                // resolved at runtime — tail-call it in place so an
+                // indirect jmp/call doesn't round-trip through cpu_loop.
+                self.line(format!("let cont = {expr};"));
+                self.line("ctx.cpu.hops = ctx.cpu.hops.wrapping_add(1);");
+                self.line("if ctx.cpu.hops == 0 { return cont; }");
+                self.line("return (cont.0)(ctx);");
+            }
         }
     }
 

@@ -1413,3 +1413,26 @@ Suspects worth a look when the backlog is otherwise blocked:
   files, clippy+test tc, translate, build mm2, whitespace)`. Next:
   main thread is ~60% inlined guest blocks + ~28% raster help; sample
   again for the next lever.
+- 2026-09-18 Tail-chain dynamic `indirect` jmp/call edges: What:
+  `Tail::Dyn` — a runtime-resolved `ctx.indirect*` continuation is now
+  tail-called in place (`let cont = ...; if hops==0 { return cont }
+  return (cont.0)(ctx)`), removing the cpu_loop trampoline round-trip
+  for vtable calls and jump tables (~4k sites). `ret`-family tails
+  still return `Cont` to the trampoline on purpose: their resolved
+  target can be the `RETURN_FROM_X86` sentinel, which `cpu_loop` must
+  observe *without* invoking (chaining it would run
+  `return_from_x86` on every host->guest call completion). The
+  now-dead `Tail::Cont` variant was removed; `into_cont` still serves
+  `callf`'s argument position. Repro: London roam 160s wall —
+  56160 flips total / 11400 in-race, flat vs M4 within noise (rets
+  dominate dynamic edges and still bounce); strictly less work per
+  dynamic edge. Check: `check.sh: OK (fmt 2 files, clippy+test tc,
+  translate, build mm2, whitespace)`. Next: the remaining guest cost
+  is plain-block work + the `cpu_loop` iteration on ret edges; a
+  guest-instr-level profile needs a counter, not samples.
+  Addendum: also tried chaining near `ret` tails (pop32+bump inline,
+  sentinel-guard on the popped *address* rather than the resolved fn —
+  fn-pointer compare is ICF-fragile and spams
+  unpredictable_function_pointer_comparisons at 12.7k sites). Measured
+  55440/11160 — flat-to-worse vs M5, so reverted; `ret` stays a
+  `Cont`-return and the sentinel path is documented in the Ret arm.
