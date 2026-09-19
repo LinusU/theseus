@@ -1119,3 +1119,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `win32/winapi/src/ddraw/d3d7.rs` (+steal_expand_batch/
   steal_raster_class, used by wait_backpressure + producer_barrier).
   Check: `check.sh` pending.
+- 2026-09-19 Bench now matches the in-race state; LUT-free texel decode
+  is a wash: What: `raster_mm2_shape_bench` rendered a MODULATE+point
+  workload, not the real in-race one — retargeted it to the measured
+  dominant state (SELECTARG1(TEXTURE) both pipes, SRCALPHA/INVSRCALPHA,
+  flat, LINEAR min+mag, tfmt 0/2) so it times the hot path (~31 cyc/px
+  bilinear vs ~18 point). `THESEUS_NEON_DIAG` now also logs each
+  distinct admitted combo once ("NEON ok mag=.. min=.. tfmt=..").
+  Tried replacing the 256KB TEXEL_DECODE LUT in `gather_point`/
+  `gather_linear` with a NEON `decode4` channel expansion — bench
+  regressed ~10% (174->192ms) and in-race RPL was unchanged, so the
+  scalar texel loads, not the LUT, are the gather cost; reverted.
+  Repro: `cargo test -p winapi --lib raster_mm2_shape_bench --release
+  -- --ignored --nocapture`. Change: `win32/winapi/src/ddraw/d3d7.rs`
+  (bench state, NEON-ok diag). Check: `check.sh` pending.

@@ -8623,6 +8623,29 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
         let tex_ok = t.tex_addr != 0
             && fits(base_level.0, base_level.1, base_level.2)
             && t.tex_mips.iter().all(|&(ta, w, h)| fits(ta, w, h));
+        #[cfg(target_arch = "aarch64")]
+        if ENV_KNOBS.neon_diag {
+            static SEEN2: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+            let key = (t.mag_filter << 16)
+                | (t.min_filter << 8)
+                | t.tex_fmt as u32
+                | (tex_only as u32) << 24;
+            if SEEN2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(key)
+            {
+                log::warn!(
+                    "NEON ok mag={} min={} tfmt={} tex_only={} mips={}",
+                    t.mag_filter,
+                    t.min_filter,
+                    t.tex_fmt,
+                    tex_only,
+                    t.tex_mips.len()
+                );
+            }
+        }
         Some(neon::FastSpan {
             m,
             t,
@@ -10146,7 +10169,19 @@ mod tests {
         t.zenable = 1;
         t.zwrite = 1;
         t.zfunc = 8;
-        t.alpha_blend = 0;
+        // The dominant in-race state: SELECTARG1(TEXTURE) on both pipes,
+        // SRCALPHA/INVSRCALPHA blend, flat shade, no dither.
+        t.mag_filter = 2;
+        t.min_filter = 2;
+        t.alpha_blend = 1;
+        t.src_blend = 5;
+        t.dst_blend = 6;
+        t.color_op = 2;
+        t.color_arg1 = 2;
+        t.alpha_op = 2;
+        t.alpha_arg1 = 2;
+        t.tex_mod_diff = false;
+        t.flat_shade = true;
         t.dither = false;
         let v = |r: &mut R, cx: f32, cy: f32, w2: f32, h2: f32| {
             let (u, v) = (r.f(0.0, 1.0), r.f(0.0, 1.0));
