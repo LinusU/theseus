@@ -1100,16 +1100,22 @@ Suspects worth a look when the backlog is otherwise blocked:
   MODULATE/SELECTARG1). Check: `cargo test -p winapi --lib bit_for_bit`
   2/2 pass byte-identical. Next: residual ~30% main-thread backpressure
   vs queue depth, or `call32_x86` entry/indirect-dispatch overhead.
-- 2026-09-19 Backpressured guest steals a raster class instead of
-  yielding: What: `wait_backpressure` falls back to `yield_now` once
-  EXPAND_Q is empty, but the true tail then is the submitter draining
-  READY into a raster queue it also helps render — so the emulation
-  thread's wait was pure waste. When the expand queue is empty the loop
-  now claims a free residue class via `claim_class(pool, MAIN_OWNER)`
-  and runs it (`run_class(..., pool.mem(), None)`) — the same contract
-  `drain_queued`'s flush caller already uses, so a second concurrent
-  MAIN_OWNER claimant is safe (CAS claim + fold-before-reclaim).
-  Repro/A-B: scripted London drive `THESEUS_INJECT_HOLD="0x26@55000"`,
-  timestamped RPL — in-race ~170/s -> ~200/s. Frame dump renders the
-  cab/chase scene correctly. Change: `win32/winapi/src/ddraw/d3d7.rs`
-  (wait_backpressure steal arm). Check: `check.sh` pending.
+- 2026-09-19 Idle pipeline waits now steal work instead of yielding:
+  What: `wait_backpressure` pure-yielded once EXPAND_Q emptied, and
+  `producer_barrier` (the Load/hazard flush tail) always yielded — but
+  the real tail is raster drain plus expansion, all claimable by any
+  thread. The emulation thread now runs `steal_expand_batch` (pop up to
+  8 PendingDraws, expand, post READY — extracted from the existing
+  inline steal) then `steal_raster_class` (`claim_class(MAIN_OWNER)` +
+  `run_class(..., pool.mem(), None)` — the same contract
+  `drain_queued`'s flush caller uses, so concurrent MAIN_OWNER is safe:
+  CAS claim + fold-before-reclaim). `producer_barrier`'s two waits get
+  the same pair. Repro/A-B: scripted London drive
+  `THESEUS_INJECT_HOLD="0x26@55000"`, timestamped RPL — in-race ~170/s
+  -> ~200/s, loading bucket ~1344 -> ~1800/s; the in-race sample shows
+  the guest's "wait" now lands inside `run_class`->`FastSpan::run_rows`
+  (real NEON raster work), the Load flush yield gone from the profile.
+  Frame dump renders the cab/chase scene correctly. Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (+steal_expand_batch/
+  steal_raster_class, used by wait_backpressure + producer_barrier).
+  Check: `check.sh` pending.

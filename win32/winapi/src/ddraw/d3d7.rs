@@ -6384,48 +6384,47 @@ fn wait_backpressure() {
             std::thread::yield_now();
             continue;
         }
-        // Steal a small batch under one lock and post under another —
-        // per-job lock/notify pairs would convoy against the submitter
-        // this wait is trying to feed.
-        let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::new();
-        {
-            let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
-            while batch.len() < 8 {
-                let Some(j) = q.pop_front() else { break };
-                batch.push(j);
-            }
+        // Help the pipeline instead of yielding: expanding an oldest
+        // queued job here shortens this wait directly (the submitter
+        // drains READY in seq order), and once EXPAND_Q is empty the
+        // tail is raster drain — claim a free residue class and render
+        // it, the same contract `drain_queued`'s MAIN_OWNER claimant uses.
+        if !steal_expand_batch() && !steal_raster_class() {
+            std::thread::yield_now();
         }
-        if batch.is_empty() {
-            // Nothing left to expand: the tail is the submitter draining
-            // READY into the raster queue — usually inside `flush_raster`
-            // rendering classes itself. Claim a free residue class and
-            // render it here instead of yielding: class claiming is a
-            // CAS open to any thread, `pool.mem()` reflects the last
-            // publish, and `None` for `seen` means this claim never
-            // yields to a band job — same contract `drain_queued`'s
-            // MAIN_OWNER claimant uses.
-            let pool = raster_pool();
-            if let Some(s) = claim_class(pool, MAIN_OWNER) {
-                run_class(pool, MAIN_OWNER, s, pool.mem(), None);
-            } else {
-                std::thread::yield_now();
-            }
-            continue;
-        }
-        // Expand outside the lock — holding READY across expansion
-        // would stall the submitter for the whole batch's work.
-        let done: Vec<(u64, ReadyJob)> = batch
-            .into_iter()
-            .map(|(seq, pd)| (seq, expand_pd(pd)))
-            .collect();
-        {
-            let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-            for (seq, job) in done {
-                r.map.insert(seq, job);
-            }
-        }
-        READY_CV.notify_one();
     }
+}
+
+/// Steal a small batch of unexpanded jobs and post them ready: pops up
+/// to 8 under one lock, expands outside it, and posts under another —
+/// per-job lock/notify pairs would convoy against the submitter this
+/// wait is trying to feed. Returns false when nothing was queued.
+fn steal_expand_batch() -> bool {
+    let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::new();
+    {
+        let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
+        while batch.len() < 8 {
+            let Some(j) = q.pop_front() else { break };
+            batch.push(j);
+        }
+    }
+    if batch.is_empty() {
+        return false;
+    }
+    // Expand outside the lock — holding READY across expansion would
+    // stall the submitter for the whole batch's work.
+    let done: Vec<(u64, ReadyJob)> = batch
+        .into_iter()
+        .map(|(seq, pd)| (seq, expand_pd(pd)))
+        .collect();
+    {
+        let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+        for (seq, job) in done {
+            r.map.insert(seq, job);
+        }
+    }
+    READY_CV.notify_one();
+    true
 }
 
 /// A draw whose call-time inputs are fully snapshotted — the device
@@ -6732,14 +6731,18 @@ fn producer_barrier(mem: &Memory) {
     // pending later belongs to a post-barrier job and stays held.
     let seq = PEND_SEQ.load(Ordering::Acquire);
     while PEND_DONE.load(Ordering::Acquire) < seq {
-        std::thread::yield_now();
+        if ENV_KNOBS.no_steal || (!steal_expand_batch() && !steal_raster_class()) {
+            std::thread::yield_now();
+        }
     }
     if !PENDING_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let bseq = dispatch_job(mem, ProdJob::Barrier);
     while PEND_DONE.load(Ordering::Acquire) < bseq + 1 {
-        std::thread::yield_now();
+        if ENV_KNOBS.no_steal || (!steal_expand_batch() && !steal_raster_class()) {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -7566,6 +7569,23 @@ fn run_class(pool: &'static RasterPool, id: u8, s: u32, m: PixMem, seen: Option<
             render_band(unsafe { &*p }, m, s as i32);
         }
         run_done += n as usize;
+    }
+}
+
+/// Steal one raster residue class and render it: how a stalled
+/// emulation thread helps drain the queue it's waiting on. Class
+/// claiming is a CAS open to any thread, `pool.mem()` is the last
+/// published guest-memory view, and `None` for `seen` means the claim
+/// never yields to a band job — the same contract `drain_queued`'s
+/// MAIN_OWNER claimant uses.
+fn steal_raster_class() -> bool {
+    let pool = raster_pool();
+    match claim_class(pool, MAIN_OWNER) {
+        Some(s) => {
+            run_class(pool, MAIN_OWNER, s, pool.mem(), None);
+            true
+        }
+        None => false,
     }
 }
 
