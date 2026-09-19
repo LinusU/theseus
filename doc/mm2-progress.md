@@ -989,3 +989,42 @@ Suspects worth a look when the backlog is otherwise blocked:
   the guest polls may be wrong, or a deferred-pipeline ordering
   regression), and whether the world pass should be a single scene
   whose draws survive to present.
+- 2026-09-19 deferred present raced the draw stream (in-race all-sky
+  candidate): What: `defer_flip_copy` pushed the back-buffer copy via
+  `submit_fill` directly on the emulation thread, bypassing the
+  producer's seq-ordered READY channel — so with draws still
+  expanding or awaiting submission, the copy landed in the raster
+  queue BEFORE them, read an earlier cut of the back buffer, and
+  presented it (missing the draw-stream tail; a deep-enough backlog —
+  e.g. a transition blit-flood still draining at race start — makes
+  the cut just-cleared = all-sky). The missed draws landed on the
+  buffer later and the next frame-top Clear wiped them unpresented,
+  matching "world meshes rasterize but get wiped before present".
+  Evidence: on the pre-fix build under forced backlog
+  (THESEUS_PAR_THREADS=2/4 + THESEUS_NO_STEAL) FLUSH_STATS shows
+  `enq_pend` up to ~132 jobs in-flight at flip enqueue — the copy
+  overtook them every flip. Correction to the prior entry's frame
+  structure: an in-race traced run shows the guest issues exactly 1
+  BeginScene + 2 Clear + 57-919 draws per flip over 338 flips (not
+  ~24 empty scenes — that count mixed in the menu/transition loop
+  where empty scenes legitimately run, menus drawing via BltFast).
+  Fix: route the copy through `dispatch_job(ProdJob::Cmd)` like
+  `defer_blit` already does, so it submits after every draw
+  dispatched for the frame; the `no_producer` path keeps the direct
+  `submit_fill` (already ordered on-thread, emu-side pushes precede
+  the flip). A/B: 810 old-build frames + 268 fixed-build frames under
+  forced backlog — zero all-sky on EITHER (the full all-sky needs a
+  deeper backlog than this machine produces; the proven fix removes
+  the overtaking). Same in-race defer throughput (defer_ok ~3.5k per
+  window) — no regression. Repro/verify:
+  `RUST_LOG=warn THESEUS_HEADLESS=1 THESEUS_FRAME_DUMP_EVERY=300
+  THESEUS_FRAME_DUMP=/tmp/mm2v.ppm THESEUS_INJECT_VKEY="0x28@15000,
+  0x0d@17500" THESEUS_INJECT_CLICK="625,229@22000;110,102@26000;
+  535,447@43000;530,440@45000" ./target/fast/mm2 game` — London
+  Blitz in-race frame dump shows the full city, checkpoint banner,
+  cab, opponents, minimap, HUD; ~90 flips/s. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check:
+  `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: live-display confirmation that a heavy London
+  race no longer flashes sky; the deferred copy now presents ~1
+  frame behind (defer_take takes the newest ready stage).

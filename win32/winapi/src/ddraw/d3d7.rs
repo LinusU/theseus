@@ -7767,14 +7767,16 @@ pub(crate) fn flush_raster(mem: &mut Memory) {
 }
 
 /// Deferred-present enqueue: push a class-strided copy of the back
-/// buffer's pixels into a free stage slot. The push bypasses the
-/// producer channel on purpose — the copy needs no expansion, and
-/// queuing it behind the channel's burst backlog would make it complete
-/// several frames late. Landing after everything already pushed, its
-/// snapshot is a consistent cut of the draw stream: per-class order
-/// puts it after every queued command's writes to those rows and before
-/// every later-pushed command's. Commands still expanding on the
-/// producer land after the copy and simply aren't in this frame.
+/// buffer's pixels into a free stage slot. The copy is dispatched
+/// through the producer's ordered channel — it must land after every
+/// draw the frame already dispatched, or the stage snapshots an early
+/// cut of the draw stream (a frame whose world pass was still expanding
+/// presents as just the clear color). A direct queue push completes a
+/// frame sooner but races that backlog; the seq-ordered channel puts the
+/// copy behind it, and `defer_take` already tolerates the resulting lag
+/// by presenting the newest completed stage. On the no-producer path
+/// every draw is pushed on this thread before the flip, so a direct
+/// `submit_fill` is already correctly ordered.
 /// Returns false when deferral can't run — no parallel workers or no
 /// streaming queue — and the caller falls back to the synchronous
 /// drain-and-present path. A `busy` target slot does NOT fall back: its
@@ -7867,7 +7869,12 @@ pub(crate) fn defer_flip_copy(
         probe_hit: AtomicBool::new(false),
         probe_miss: AtomicBool::new(false),
     };
-    submit_fill(mem, cmd, (Vec::new(), Vec::new()));
+    if ENV_KNOBS.no_producer {
+        submit_fill(mem, cmd, (Vec::new(), Vec::new()));
+    } else {
+        wait_backpressure();
+        dispatch_job(mem, ProdJob::Cmd(Box::new(cmd), (Vec::new(), Vec::new())));
+    }
     true
 }
 
