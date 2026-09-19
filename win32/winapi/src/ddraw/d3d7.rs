@@ -692,7 +692,9 @@ pub struct D3DState {
     /// Mutex because the producer thread registers spans while the
     /// emulation thread clears them at drain.
     raster_rt_spans: Mutex<Vec<std::ops::Range<u32>>>,
-    raster_tex_spans: Mutex<Vec<std::ops::Range<u32>>>,
+    /// (span, unordered) — unordered readers can't rely on residue-class
+    /// order against writers, so a queued write to their span must flush.
+    raster_tex_spans: Mutex<Vec<(std::ops::Range<u32>, bool)>>,
 }
 
 impl D3DState {
@@ -5370,9 +5372,12 @@ enum FillMode {
     /// `key` is an inclusive src pixel-value range to skip (the
     /// DDBLTFAST_SRCCOLORKEY transparent color); pixels in range leave
     /// the destination untouched. Class order preserves blit-vs-draw
-    /// ordering exactly like a fill.
+    /// ordering exactly like a fill. `src_row0` is the source's absolute
+    /// first row — the read is class-ordered against writes when it
+    /// shares `row0`'s residue mod PLAN_MOD.
     Copy {
         src: u32,
+        src_row0: u32,
         src_pitch: u32,
         bpp: u32,
         key: Option<(u32, u32)>,
@@ -5457,6 +5462,16 @@ static DEFER_PEND: AtomicU64 = AtomicU64::new(0);
 static DEFER_EARLY: AtomicU64 = AtomicU64::new(0);
 static DEFER_MISS: AtomicU64 = AtomicU64::new(0);
 static DEFER_STALE: AtomicU64 = AtomicU64::new(0);
+
+/// THESEUS_FLUSH_STATS diagnostics: submit_fill calls vs hazard flushes —
+/// the submitter-side drain that bypasses `flush_raster_at`'s table.
+static FILL_CALLS: AtomicU64 = AtomicU64::new(0);
+static FILL_HAZ: AtomicU64 = AtomicU64::new(0);
+/// Same, split by job kind: deferred blits (`FillMode::Copy`) vs Clear
+/// fills — tells which guest API drives the submitter drain.
+static FILL_HAZ_COPY: AtomicU64 = AtomicU64::new(0);
+static FILL_HAZ_W: AtomicU64 = AtomicU64::new(0);
+static FILL_HAZ_R: AtomicU64 = AtomicU64::new(0);
 
 /// Group tri indices by residue class: `cls_tris[cls_off[s]..cls_off[s+1]]`
 /// lists the tris whose `class_mask` covers class s, in submission order.
@@ -6512,8 +6527,15 @@ enum ProdJob {
 }
 
 /// (write spans, read spans) for a queued command — registered with the
-/// raster hazard lists at push time.
-type CmdSpans = (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>);
+/// raster hazard lists at push time. A read span carries `unordered`: true when the
+/// reader's row partition isn't class-aligned with writers of that
+/// surface — draw texture reads always are (a pixel in class s samples
+/// arbitrary texel rows), and a Copy job is unordered when its
+/// `dst_row0 - src_row0` isn't a multiple of PLAN_MOD. An aligned copy
+/// reads src row q in the same class a writer wrote it in, so class
+/// order already places the read after every queued write and before
+/// every later one — it needs no hazard flush in either direction.
+type CmdSpans = (Vec<std::ops::Range<u32>>, Vec<(std::ops::Range<u32>, bool)>);
 
 /// A job whose expansion is finished (or never needed any) waiting for
 /// its turn in submission order on the submitter thread.
@@ -7164,12 +7186,21 @@ fn cmd_spans(cmd: &DrawCmd) -> CmdSpans {
                 .collect(),
             // Copy-mode jobs (deferred blits) read a second surface —
             // registered so a later queued writer of that span flushes
-            // rather than racing the read across residue classes.
+            // rather than racing the read across residue classes. A copy
+            // whose dst row0 shares the src's residue reads each row in
+            // the same class its writers ran in — already ordered — so
+            // it registers unordered=false and triggers no flush.
             jobs.iter()
                 .filter_map(|j| match j.mode {
-                    FillMode::Copy { src, src_pitch, .. } => {
-                        Some(src..src.saturating_add(j.rows * src_pitch))
-                    }
+                    FillMode::Copy {
+                        src,
+                        src_row0,
+                        src_pitch,
+                        ..
+                    } => Some((
+                        src..src.saturating_add(j.rows * src_pitch),
+                        (j.row0 ^ src_row0) & (PLAN_MOD as u32 - 1) != 0,
+                    )),
                     _ => None,
                 })
                 .collect(),
@@ -7177,7 +7208,9 @@ fn cmd_spans(cmd: &DrawCmd) -> CmdSpans {
     } else {
         let rt = tex_span(cmd.t.rt_addr, cmd.t.rt_width, cmd.t.rt_height, cmd.t.rt_bpp);
         let rts = if rt.start == 0 { Vec::new() } else { vec![rt] };
-        (rts, tex_spans(&cmd.t).collect())
+        // A draw's texture reads key on UV, not the sampled surface's
+        // row partition — unordered vs queued writers by definition.
+        (rts, tex_spans(&cmd.t).map(|s| (s, true)).collect())
     }
 }
 
@@ -7197,8 +7230,11 @@ fn queue_hazard(cmd: &DrawCmd) -> bool {
         .raster_tex_spans
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    t.iter().any(|s| q_rts.iter().any(|r| overlap(s, r)))
-        || w.iter().any(|s| q_texs.iter().any(|r| overlap(s, r)))
+    // `t` flags are the command's own reads — a draw's tex reads are
+    // always unordered vs queued writers, so only the span matters here.
+    t.iter().any(|(s, _)| q_rts.iter().any(|r| overlap(s, r)))
+        || w.iter()
+            .any(|s| q_texs.iter().any(|(r, unord)| *unord && overlap(s, r)))
 }
 
 /// Route a finished draw into the queue: identical-state draws merge
@@ -7251,6 +7287,9 @@ fn submit_draw(mem: &mut Memory, mut cmd: DrawCmd) {
 /// class-aligned with another command's writes to them).
 fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
     let (w_spans, r_spans) = &spans;
+    if ENV_KNOBS.flush_stats {
+        FILL_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     debug_assert!(cmd.fill.is_some() || cmd.copy.is_some());
     // A held-back non-fill command pushes first so its spans register
     // ahead of the hazard check — the check must see every command that
@@ -7260,6 +7299,10 @@ fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
         && let Some(p) = p_opt.take()
     {
         push_cmd(mem, p);
+        // The held-back slot is empty now — clear the flag before the
+        // hazard flush below, whose exit check spins on a stale
+        // `PENDING_ACTIVE` when nothing is actually pending.
+        PENDING_ACTIVE.store(false, Ordering::Release);
     }
     let overlap =
         |a: &std::ops::Range<u32>, b: &std::ops::Range<u32>| a.start < b.end && b.start < a.end;
@@ -7270,10 +7313,38 @@ fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
             .raster_tex_spans
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        w_spans.iter().any(|s| q_texs.iter().any(|t| overlap(s, t)))
-            || r_spans.iter().any(|s| q_rts.iter().any(|t| overlap(s, t)))
+        // `w`: our writes vs queued UNORDERED reads — a class-aligned
+        // copy's read of our dst already ran in that row's class ahead
+        // of our write. `r`: our reads vs queued writes — each read span
+        // carries its own unordered flag (misaligned copies only).
+        let w = w_spans
+            .iter()
+            .any(|s| q_texs.iter().any(|(t, unord)| *unord && overlap(s, t)));
+        let r = r_spans
+            .iter()
+            .any(|(s, unord)| *unord && q_rts.iter().any(|t| overlap(s, t)));
+        if ENV_KNOBS.flush_stats {
+            if w {
+                FILL_HAZ_W.fetch_add(1, Ordering::Relaxed);
+            }
+            if r {
+                FILL_HAZ_R.fetch_add(1, Ordering::Relaxed);
+            }
+            if (w || r)
+                && cmd
+                    .fill
+                    .as_ref()
+                    .is_some_and(|j| j.iter().any(|j| matches!(j.mode, FillMode::Copy { .. })))
+            {
+                FILL_HAZ_COPY.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        w || r
     };
     if hazard {
+        if ENV_KNOBS.flush_stats {
+            FILL_HAZ.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(p) = p_opt.take() {
             push_cmd(mem, p);
         }
@@ -7304,8 +7375,12 @@ fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
             // cross terms must stay disjoint.
             let disjoint = PENDING_FILL_SPANS.with(|s| {
                 let s = s.borrow();
-                w_spans.iter().all(|x| s.1.iter().all(|t| !overlap(x, t)))
-                    && r_spans.iter().all(|x| s.0.iter().all(|t| !overlap(x, t)))
+                w_spans
+                    .iter()
+                    .all(|x| s.1.iter().all(|t| !overlap(x, &t.0)))
+                    && r_spans
+                        .iter()
+                        .all(|x| s.0.iter().all(|t| !overlap(&x.0, t)))
             });
             if disjoint && pf.len() + cf.len() <= MERGE_FILL_CAP {
                 pf.append(cf);
@@ -7402,9 +7477,12 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
                     q_rts.push(s);
                 }
             }
-            for s in reads {
-                if !q_texs.contains(&s) {
-                    q_texs.push(s);
+            for (s, unord) in reads {
+                // Same span seen twice: a later unordered reader upgrades
+                // the flag — a write then must flush for it either way.
+                match q_texs.iter_mut().find(|(r, _)| *r == s) {
+                    Some(e) => e.1 |= unord,
+                    None => q_texs.push((s, unord)),
                 }
             }
         }
@@ -7993,6 +8071,14 @@ pub(crate) fn flush_raster_at(mem: &mut Memory, site: &'static str) {
         DEFER_PEND.swap(0, Ordering::Relaxed) as f64 / ok.max(1) as f64,
         PROD_BUSY_NS.swap(0, Ordering::Relaxed) / 1_000_000,
     );
+    log::warn!(
+        "flushstats fills: calls={} haz={} copy={} w={} r={}",
+        FILL_CALLS.swap(0, Ordering::Relaxed),
+        FILL_HAZ.swap(0, Ordering::Relaxed),
+        FILL_HAZ_COPY.swap(0, Ordering::Relaxed),
+        FILL_HAZ_W.swap(0, Ordering::Relaxed),
+        FILL_HAZ_R.swap(0, Ordering::Relaxed)
+    );
 }
 
 pub(crate) fn flush_raster(mem: &mut Memory) {
@@ -8169,11 +8255,15 @@ pub(crate) fn defer_flip_copy(
 /// exactly the pipeline position a synchronous copy would — without
 /// draining the queue the way a direct `blit_copy` flush does. `row0` is
 /// the destination's absolute first covered row, the same residue key
-/// draws bucket by. Returns false when the deferred raster pipeline is
-/// off — the caller falls back to the synchronous copy.
+/// draws bucket by. `src_row0` is the source surface's absolute first
+/// covered row — when it matches `row0`'s residue mod PLAN_MOD the
+/// copy's reads run in the same classes its writers did, so the hazard
+/// check can skip the drain. Returns false when the deferred raster
+/// pipeline is off — the caller falls back to the synchronous copy.
 pub(crate) fn defer_blit(
     mem: &mut Memory,
     src: u32,
+    src_row0: u32,
     src_pitch: u32,
     dst: u32,
     dst_pitch: u32,
@@ -8207,6 +8297,7 @@ pub(crate) fn defer_blit(
             row0,
             mode: FillMode::Copy {
                 src,
+                src_row0,
                 src_pitch,
                 bpp,
                 key,
@@ -8222,12 +8313,14 @@ pub(crate) fn defer_blit(
     };
     // Write span: a queued draw sampling these rows must land its reads
     // first (submit_fill hazards it). Read span: a queued writer of the
-    // source must flush — the blit's row-class reads can't order against
-    // another command's writes to a different surface's rows.
+    // source must flush only when the copy's row partition is offset
+    // from the source's — aligned copies already read each src row in
+    // the same class its writers ran in.
     let w = dst..dst.saturating_add(rows * dst_pitch);
     let r = src..src.saturating_add(rows * src_pitch);
+    let r_unord = (row0 ^ src_row0) & (PLAN_MOD as u32 - 1) != 0;
     if ENV_KNOBS.no_producer {
-        submit_fill(mem, cmd, (vec![w], vec![r]));
+        submit_fill(mem, cmd, (vec![w], vec![(r, r_unord)]));
     } else {
         // Cmd jobs skip the Draw path's expansion queue but still count
         // toward the pending backlog — without backpressure a blit flood
@@ -8236,7 +8329,10 @@ pub(crate) fn defer_blit(
         // flush then has to drain the whole backlog while the guest
         // waits on it.
         wait_backpressure();
-        dispatch_job(mem, ProdJob::Cmd(Box::new(cmd), (vec![w], vec![r])));
+        dispatch_job(
+            mem,
+            ProdJob::Cmd(Box::new(cmd), (vec![w], vec![(r, r_unord)])),
+        );
     }
     true
 }
@@ -8615,6 +8711,7 @@ fn render_fill(jobs: &[FillJob], m: PixMem, slot: i32) {
                 src_pitch,
                 bpp,
                 key,
+                ..
             } = j.mode
             {
                 let s = src.wrapping_add(y * src_pitch);
@@ -11050,6 +11147,152 @@ mod tests {
         assert!(
             mem_a.bytes[..] == mem_b.bytes[..],
             "merged queue output differs from the serial sequence"
+        );
+    }
+
+    #[test]
+    fn aligned_copy_reads_queued_writes_without_flush() {
+        // A deferred blit whose src row0 shares the dst row0's residue
+        // reads each src row in the same class its queued writers ran
+        // in — the hazard check must not flush, and per-class order
+        // still delivers the drawn pixels to the copy. The misaligned
+        // variant flushes first (drained queue before its push).
+        const RT: u32 = 0x18_0000;
+        const DST: u32 = 0x30_0000;
+        const RW: u32 = 64;
+        const RH: u32 = 64;
+        let mk_draw = || {
+            let mut t = raster_targets();
+            t.rt_addr = RT;
+            t.rt_width = RW;
+            t.rt_height = RH;
+            let v = |x: f32, y: f32| RhwVertex {
+                x,
+                y,
+                z: 0.5,
+                w: 1.0,
+                diffuse: 0xff12_3456,
+                specular: 0,
+                u: 0.0,
+                v: 0.0,
+                u_w: 0.0,
+                v_w: 0.0,
+            };
+            let tris: Vec<TriSetup> = [
+                [v(0.0, 0.0), v(64.0, 0.0), v(0.0, 64.0)],
+                [v(64.0, 0.0), v(64.0, 64.0), v(0.0, 64.0)],
+            ]
+            .iter()
+            .filter_map(|&[a, b, c]| tri_setup(a, b, c, &t))
+            .collect();
+            let (min_y, max_y) = row_range(&tris, &[], RH);
+            let (cls_tris, cls_off) = bucket_tris(&tris, Vec::new());
+            DrawCmd {
+                prim: 4,
+                fvf: 0x1c4,
+                vcount: 6,
+                t,
+                zbuf_addr: 0,
+                zbuf_mask: 0,
+                zstride: 0,
+                stride: RW * 2,
+                tris,
+                seg_verts: Vec::new(),
+                cls_tris,
+                cls_off,
+                fill: None,
+                copy: None,
+                min_y,
+                max_y,
+                pixels_written: AtomicU32::new(0),
+                last_color: AtomicU32::new(0),
+                probe_hit: AtomicBool::new(false),
+                probe_miss: AtomicBool::new(false),
+            }
+        };
+        let mk_copy = |src_row0: u32| DrawCmd {
+            prim: 0,
+            fvf: 0,
+            vcount: 0,
+            t: RastTargets::default(),
+            zbuf_addr: 0,
+            zbuf_mask: 0,
+            zstride: 0,
+            stride: 0,
+            tris: Vec::new(),
+            seg_verts: Vec::new(),
+            cls_tris: Vec::new(),
+            cls_off: [0; PLAN_MOD + 1],
+            fill: Some(vec![FillJob {
+                addr: DST,
+                pitch: RW * 2,
+                row_bytes: RW * 2,
+                rows: RH,
+                row0: 0,
+                mode: FillMode::Copy {
+                    src: RT,
+                    src_row0,
+                    src_pitch: RW * 2,
+                    bpp: 2,
+                    key: None,
+                },
+            }]),
+            copy: None,
+            min_y: 0,
+            max_y: RH as i32,
+            pixels_written: AtomicU32::new(0),
+            last_color: AtomicU32::new(0),
+            probe_hit: AtomicBool::new(false),
+            probe_miss: AtomicBool::new(false),
+        };
+        let w = DST..DST + RH * RW * 2;
+        let r = RT..RT + RH * RW * 2;
+
+        // Aligned: no flush — the pending draw pushes (its RT write span
+        // registers) and the copy holds back in the pending slot; a
+        // flush would have cleared the draw's span first.
+        let mut mem = Memory::leak_new(0x40_0000);
+        submit_draw(&mut mem, mk_draw());
+        submit_fill(
+            &mut mem,
+            mk_copy(0),
+            (vec![w.clone()], vec![(r.clone(), false)]),
+        );
+        let q_rts = d3d_state()
+            .raster_rt_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            q_rts.iter().any(|s| s.start == RT),
+            "aligned copy flushed the queued draw"
+        );
+        drop(q_rts);
+        flush_raster(&mut mem);
+        assert!(
+            mem.bytes[DST as usize..(DST + RH * RW * 2) as usize]
+                == mem.bytes[RT as usize..(RT + RH * RW * 2) as usize],
+            "aligned copy did not see the queued draw's output"
+        );
+
+        // Misaligned: the hazard flushes the queued draw — its RT span
+        // is gone, and the pushed copy registered only its own dst span.
+        let mut mem = Memory::leak_new(0x40_0000);
+        submit_draw(&mut mem, mk_draw());
+        submit_fill(&mut mem, mk_copy(8), (vec![w], vec![(r, true)]));
+        let q_rts = d3d_state()
+            .raster_rt_spans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            q_rts.iter().all(|s| s.start == DST),
+            "misaligned copy shared the queue with the draw"
+        );
+        drop(q_rts);
+        flush_raster(&mut mem);
+        assert!(
+            mem.bytes[DST as usize..(DST + RH * RW * 2) as usize]
+                == mem.bytes[RT as usize..(RT + RH * RW * 2) as usize],
+            "misaligned copy lost the queued draw's output"
         );
     }
 

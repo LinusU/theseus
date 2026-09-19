@@ -1924,6 +1924,7 @@ pub fn blit_copy(
                 && crate::ddraw::d3d7::defer_blit(
                     &mut ctx.memory,
                     src_lo,
+                    srect.top as u32 + skip_y as u32,
                     sstride,
                     dst_lo,
                     pitch,

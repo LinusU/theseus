@@ -1342,3 +1342,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   `Load` runs ~3.6k calls/s through `blit_copy`, so invalidation would
   thrash unless Load's writes prove mostly no-ops — measure before
   building it.
+- 2026-09-19 aligned-copy reads skip the submitter hazard flush: What:
+  the submitter spent ~90% of samples in `submit_fill -> flush_raster ->
+  run_class`: ~2-4k fill calls/5s with ~1.3-7.4k hazard flushes/5s.
+  Counters showed every hazard was a `FillMode::Copy` (deferred blit)
+  firing both directions — the game Blts full frames back->stage->front
+  per frame (`src=0x6b6470 dst=0x750488` / `src=0x750488 dst=0x7e6490`,
+  480x1280). A copy whose `dst_row0 == src_row0 (mod PLAN_MOD)` reads
+  each src row in the same residue class its queued writers ran in —
+  already ordered — so the drain was spurious. Read spans now carry an
+  `unordered` flag (draws always true; copies true only when misaligned);
+  `q_texs` stores it, merge-upgrades on range repeat, and both hazard
+  directions skip ordered entries. Also fixed a latent deadlock: a fill
+  pushing the pending draw left `PENDING_ACTIVE` true with the slot
+  empty — a non-producer-thread flush looped forever (submitter only
+  escaped via `is_producer`); the flag now clears right after the push.
+  Repro: `THESEUS_FLUSH_STATS=1` SF scripted run — haz 7344->2/5s, all
+  remaining hazards are real misaligned 1-row blits. New test
+  `aligned_copy_reads_queued_writes_without_flush` covers both arms.
+  Bench: shape_bench serial 163.7 vs 161.5 (unchanged — the bench is
+  per-shape, not the queue). Check: `check.sh: OK (fmt 2 files,
+  clippy+test winapi, build mm2, whitespace)`; 277 tests pass; SF run
+  reached `AIMAP.Init: Done!`, no missing addrs. Change:
+  `win32/winapi/src/ddraw/{d3d7,ddraw}.rs`. Next: re-sample in-race —
+  producer `wait_backpressure` and `call32_x86` dispatch are the next
+  suspects; also whether the ~2k fills/s themselves can shrink.
