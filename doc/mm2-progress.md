@@ -1080,3 +1080,23 @@ Suspects worth a look when the backlog is otherwise blocked:
   rate is paced, so guest-dispatch wins no longer move RPL there —
   next lever is the paced path itself or remaining `call32_x86`
   entry/indirect-dispatch overhead.
+- 2026-09-19 In-race world draws never took the NEON span kernel: What:
+  every in-race `DrawIndexedPrimitive` programs the texture stage as
+  `SELECTARG1(TEXTURE)` on both pipes (`cop=2 ca1=2 aop=2 aa1=2`, blend
+  pairs 5/6 or 2/2, flat, 16bpp RGB565+Z16), but the fast-path gate only
+  accepted `tex_mod_diff` — so `neon_px` was 0 and all ~160M px/frame ran
+  the scalar loop at ~60-100 cyc/px, leaving the main thread ~39% parked
+  in `wait_backpressure`. Added a `tex_only` mode to `FastSpan`: texel
+  is the color and texel alpha is `sa`; the diffuse interpolation and
+  the *d/255 product become dead work and are skipped. Gate now accepts
+  `tex_mod_diff || (color_op==2 && color_arg1==2 && alpha_op==2 &&
+  alpha_arg1==2)` — arg modifiers/other ops still route scalar.
+  Repro/A-B: same scripted London drive with `THESEUS_INJECT_HOLD=
+  "0x26@55000"` (VK_UP held, car drives) — in-race flip rate ~108/s ->
+  ~170/s; `THESEUS_FLUSH_PROF=1` shows `neon_px~160M scalar_px=0`; a
+  frame dump at t~85s renders the correct cab/buildings/HUD. Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (`tex_only` field + gate + kernel
+  skip, `THESEUS_NEON_DIAG` knob, both bit-exact tests now alternate
+  MODULATE/SELECTARG1). Check: `cargo test -p winapi --lib bit_for_bit`
+  2/2 pass byte-identical. Next: residual ~30% main-thread backpressure
+  vs queue depth, or `call32_x86` entry/indirect-dispatch overhead.

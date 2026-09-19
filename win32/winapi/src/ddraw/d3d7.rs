@@ -41,6 +41,9 @@ pub(crate) struct EnvKnobs {
     /// THESEUS_FLUSH_PROF=1 enables the per-claim wall-clock timing that
     /// fills `band_ns`; the clock reads are skipped otherwise.
     flush_prof: bool,
+    /// THESEUS_NEON_DIAG=1 logs each distinct draw-state combination that
+    /// misses the NEON fast-path gate, once.
+    neon_diag: bool,
     /// Scanline-band workers for the deferred raster queue; <= 1 renders
     /// every draw inline exactly as before.
     pub(crate) par_threads: usize,
@@ -89,6 +92,7 @@ pub(crate) static ENV_KNOBS: LazyLock<EnvKnobs> = LazyLock::new(|| EnvKnobs {
     no_producer: std::env::var("THESEUS_NO_PRODUCER").is_ok(),
     no_steal: std::env::var("THESEUS_NO_STEAL").is_ok(),
     flush_prof: std::env::var("THESEUS_FLUSH_PROF").is_ok(),
+    neon_diag: std::env::var("THESEUS_NEON_DIAG").is_ok(),
     line_debug: std::env::var("THESEUS_LINE_DEBUG").is_ok(),
     par_threads: std::env::var("THESEUS_PAR_RASTER")
         .ok()
@@ -4186,6 +4190,10 @@ pub(crate) mod neon {
         pub tex_ok: bool,
         pub flat: bool,
         pub textured: bool,
+        /// SELECTARG1(TEXTURE) on both pipes: the texel is the color and
+        /// its alpha is the source alpha — vertex colors never enter, so
+        /// the diffuse interpolation and the *d/255 product are skipped.
+        pub tex_only: bool,
     }
 
     impl FastSpan<'_> {
@@ -4527,10 +4535,19 @@ pub(crate) mod neon {
                     let vnum = vaddq_f32(vdupq_n_f32(vnum_b), vmulq_f32(dxf, gvw));
                     let uaff = vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu));
                     let vaff = vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv));
-                    let dfr = vaddq_f32(vdupq_n_f32(diff_b.0), vmulq_f32(dxf, gdr));
-                    let dfg = vaddq_f32(vdupq_n_f32(diff_b.1), vmulq_f32(dxf, gdg));
-                    let dfb = vaddq_f32(vdupq_n_f32(diff_b.2), vmulq_f32(dxf, gdb));
-                    let dfa = vaddq_f32(vdupq_n_f32(diff_b.3), vmulq_f32(dxf, gda));
+                    // The diffuse interpolation is only consumed by the
+                    // MODULATE product; SELECTARG1(TEXTURE) passthrough
+                    // never touches it.
+                    let diff = if self.tex_only {
+                        None
+                    } else {
+                        Some((
+                            vaddq_f32(vdupq_n_f32(diff_b.0), vmulq_f32(dxf, gdr)),
+                            vaddq_f32(vdupq_n_f32(diff_b.1), vmulq_f32(dxf, gdg)),
+                            vaddq_f32(vdupq_n_f32(diff_b.2), vmulq_f32(dxf, gdb)),
+                            vaddq_f32(vdupq_n_f32(diff_b.3), vmulq_f32(dxf, gda)),
+                        ))
+                    };
 
                     // Perspective or affine texture coordinates per lane.
                     let wnz = vmvnq_u32(vceqq_f32(wsum, zero4));
@@ -4657,24 +4674,31 @@ pub(crate) mod neon {
                         }
                     };
 
-                    // Interpolated diffuse channels clamped to u8, matching
-                    // `(x as u32).min(255)`.
-                    let c255 =
-                        |v: float32x4_t| vmovn_u32(vminq_u32(vcvtq_u32_f32(v), vdupq_n_u32(255)));
-                    let (dr, dg, db, da) = if self.flat {
+                    let (mut ro, mut go, mut bo, sa) = if let Some((dfr, dfg, dfb, dfa)) = diff {
+                        // Interpolated diffuse channels clamped to u8, matching
+                        // `(x as u32).min(255)`.
+                        let c255 = |v: float32x4_t| {
+                            vmovn_u32(vminq_u32(vcvtq_u32_f32(v), vdupq_n_u32(255)))
+                        };
+                        let (dr, dg, db, da) = if self.flat {
+                            (
+                                vdup_n_u16(((tri.a.diffuse >> 16) & 0xff) as u16),
+                                vdup_n_u16(((tri.a.diffuse >> 8) & 0xff) as u16),
+                                vdup_n_u16((tri.a.diffuse & 0xff) as u16),
+                                vdup_n_u16((tri.a.diffuse >> 24) as u16),
+                            )
+                        } else {
+                            (c255(dfr), c255(dfg), c255(dfb), c255(dfa))
+                        };
                         (
-                            vdup_n_u16(((tri.a.diffuse >> 16) & 0xff) as u16),
-                            vdup_n_u16(((tri.a.diffuse >> 8) & 0xff) as u16),
-                            vdup_n_u16((tri.a.diffuse & 0xff) as u16),
-                            vdup_n_u16((tri.a.diffuse >> 24) as u16),
+                            unsafe { div255(vmul_u16(tr, dr)) },
+                            unsafe { div255(vmul_u16(tg, dg)) },
+                            unsafe { div255(vmul_u16(tb, db)) },
+                            unsafe { div255(vmul_u16(tal, da)) },
                         )
                     } else {
-                        (c255(dfr), c255(dfg), c255(dfb), c255(dfa))
+                        (tr, tg, tb, tal)
                     };
-                    let mut ro = unsafe { div255(vmul_u16(tr, dr)) };
-                    let mut go = unsafe { div255(vmul_u16(tg, dg)) };
-                    let mut bo = unsafe { div255(vmul_u16(tb, db)) };
-                    let sa = unsafe { div255(vmul_u16(tal, da)) };
 
                     // Linear fog: rgb -> rgb*f + fc*(1-f), same op order as
                     // the scalar; lanes with w_sum == 0 keep the unfogged
@@ -8541,16 +8565,18 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
     // submission order inside the bucket — instead of scanning the whole
     // list and missing ~31/32 of the visits. The serial pass walks the
     // list directly with step-1 rows.
-    // On aarch64 the dominant texture*diffuse RGB565+Z16 span runs
-    // through a 4-wide NEON kernel (dither and the SRCALPHA/
-    // INVSRCALPHA blend pair are vectorized); anything with other
-    // blends, specular, a non-16-bit z-buffer, or a probe stays on
-    // the scalar loop below. The context is draw-level, so it is
-    // built once here rather than per triangle.
+    // On aarch64 the dominant texture*diffuse and SELECTARG1(TEXTURE)
+    // RGB565+Z16 spans run through a 4-wide NEON kernel (dither and the
+    // SRCALPHA/INVSRCALPHA blend pair are vectorized); anything with
+    // other stage ops or blends, specular, a non-16-bit z-buffer, or a
+    // probe stays on the scalar loop below. The context is draw-level,
+    // so it is built once here rather than per triangle.
+    #[cfg(target_arch = "aarch64")]
+    let tex_only = t.color_op == 2 && t.color_arg1 == 2 && t.alpha_op == 2 && t.alpha_arg1 == 2;
     #[cfg(target_arch = "aarch64")]
     let fast = if simd
         && t.rt_bpp == 2
-        && t.tex_mod_diff
+        && (t.tex_mod_diff || tex_only)
         && !t.uses_specular
         && (t.alpha_blend == 0 || matches!((t.src_blend, t.dst_blend), (5, 6) | (2, 2)))
         && (zbuf_addr == 0 || t.zbuf_bpp == 2)
@@ -8576,10 +8602,59 @@ fn render_band_sel(cmd: &DrawCmd, m: PixMem, slot: i32, simd: bool) {
             tex_ok,
             flat: t.flat_shade,
             textured: t.tex_addr != 0,
+            tex_only,
         })
     } else {
         None
     };
+    #[cfg(target_arch = "aarch64")]
+    if fast.is_none() && simd && probe.is_none() && ENV_KNOBS.neon_diag {
+        // Deduped gate-failure dump: which input combination keeps this
+        // draw on the scalar path.
+        static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        let key = (t.rt_bpp as u64)
+            | (t.tex_bpp as u64) << 4
+            | (t.tex_mod_diff as u64) << 8
+            | (t.uses_specular as u64) << 9
+            | (t.alpha_blend as u64) << 10
+            | (t.src_blend as u64) << 14
+            | (t.dst_blend as u64) << 18
+            | (t.zbuf_bpp as u64) << 22
+            | (t.tex_fmt as u64) << 26
+            | ((t.tex_addr != 0) as u64) << 30
+            | (t.fog_linear as u64) << 31
+            | (t.flat_shade as u64) << 32
+            | (t.dither as u64) << 33;
+        if SEEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(key)
+        {
+            log::warn!(
+                "NEON diag rt_bpp={} tex_bpp={} mod_diff={} spec={} ablend={} sb={} db={} zbpp={} tfmt={} tex={} fog={} flat={} dither={} cop={} ca1={:#x} ca2={:#x} aop={} aa1={:#x} aa2={:#x}",
+                t.rt_bpp,
+                t.tex_bpp,
+                t.tex_mod_diff,
+                t.uses_specular,
+                t.alpha_blend,
+                t.src_blend,
+                t.dst_blend,
+                t.zbuf_bpp,
+                t.tex_fmt,
+                t.tex_addr != 0,
+                t.fog_linear,
+                t.flat_shade,
+                t.dither,
+                t.color_op,
+                t.color_arg1,
+                t.color_arg2,
+                t.alpha_op,
+                t.alpha_arg1,
+                t.alpha_arg2
+            );
+        }
+    }
     let nt = if slot < 0 {
         cmd.tris.len()
     } else {
@@ -10197,6 +10272,15 @@ mod tests {
             t.dst_blend = db;
             t.dither = r.u().is_multiple_of(2);
             t.flat_shade = r.u().is_multiple_of(4);
+            // Alternate the texture stage between MODULATE(tex*diff) and
+            // SELECTARG1(TEXTURE) — both NEON-eligible paths.
+            if r.u().is_multiple_of(2) {
+                t.color_op = 2;
+                t.color_arg1 = 2;
+                t.alpha_op = 2;
+                t.alpha_arg1 = 2;
+                t.tex_mod_diff = false;
+            }
             t.fog_linear = r.u().is_multiple_of(3);
             t.fog_rgb = (r.u() as u8, r.u() as u8, r.u() as u8);
             t.fog_start = r.f(0.0, 3.0);
@@ -10489,6 +10573,15 @@ mod tests {
             t.dst_blend = db;
             t.dither = r.u().is_multiple_of(2);
             t.flat_shade = r.u().is_multiple_of(4);
+            // Alternate the texture stage between MODULATE(tex*diff) and
+            // SELECTARG1(TEXTURE) — both NEON-eligible paths.
+            if r.u().is_multiple_of(2) {
+                t.color_op = 2;
+                t.color_arg1 = 2;
+                t.alpha_op = 2;
+                t.alpha_arg1 = 2;
+                t.tex_mod_diff = false;
+            }
             t.fog_linear = r.u().is_multiple_of(3);
             t.fog_rgb = (r.u() as u8, r.u() as u8, r.u() as u8);
             t.fog_start = r.f(0.0, 3.0);
