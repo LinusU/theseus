@@ -4442,12 +4442,6 @@ pub(crate) mod neon {
                         vcleq_s32(vaddq_s32(vdupq_n_s32(px), iota_i), vdupq_n_s32(px_hi))
                     };
                     let dxf = vaddq_f32(vdupq_n_f32((px - px_lo) as f32), iota);
-                    let w0v = vaddq_f32(vdupq_n_f32(w0b), vmulq_f32(dxf, dw0dx_v));
-                    let w1v = vaddq_f32(vdupq_n_f32(w1b), vmulq_f32(dxf, dw1dx_v));
-                    let w2v = vsubq_f32(vsubq_f32(area_v, w0v), w1v);
-                    let alpha = vmulq_f32(w0v, inv_area_v);
-                    let beta = vmulq_f32(w1v, inv_area_v);
-                    let gamma = vmulq_f32(w2v, inv_area_v);
                     // Depth field for all lanes, then a per-lane eligibility
                     // and pass mask matching `z_in`/`z_passes`. With no live
                     // z the whole block collapses to an all-pass mask. An
@@ -4469,6 +4463,15 @@ pub(crate) mod neon {
                     let mut zin_a = [0u32; 4];
                     let mut pass = lane_ok;
                     if zrow_ok {
+                        // The barycentric weights only feed `znum` — keep
+                        // them inside the z-live block so a z-less draw
+                        // skips them entirely.
+                        let w0v = vaddq_f32(vdupq_n_f32(w0b), vmulq_f32(dxf, dw0dx_v));
+                        let w1v = vaddq_f32(vdupq_n_f32(w1b), vmulq_f32(dxf, dw1dx_v));
+                        let w2v = vsubq_f32(vsubq_f32(area_v, w0v), w1v);
+                        let alpha = vmulq_f32(w0v, inv_area_v);
+                        let beta = vmulq_f32(w1v, inv_area_v);
+                        let gamma = vmulq_f32(w2v, inv_area_v);
                         let znum = vaddq_f32(
                             vaddq_f32(vmulq_f32(alpha, az), vmulq_f32(beta, bz)),
                             vmulq_f32(gamma, cz),
@@ -4535,11 +4538,37 @@ pub(crate) mod neon {
                         continue;
                     }
 
-                    let wsum = vaddq_f32(vdupq_n_f32(wsum_b), vmulq_f32(dxf, gwsum));
+                    // `wsum` feeds the `1/wsum` divide (only when vertex w
+                    // isn't uniform) and the per-pixel fog gate; `uaff`/`vaff`
+                    // are the non-perspective texcoords, selected only where
+                    // `persp_m` has a clear lane — impossible for a const_w
+                    // tri. Skip all four when they're provably dead.
+                    let need_w = tri.const_w == 0.0 || (t.fog_linear && fog_f.is_none());
+                    let wsum = if need_w {
+                        vaddq_f32(vdupq_n_f32(wsum_b), vmulq_f32(dxf, gwsum))
+                    } else {
+                        zero4
+                    };
+                    // const_w means wsum == w != 0 on every lane, so the
+                    // w!=0 mask is constant all-ones (the fog mix still
+                    // consumes it in the fog_f=Some arm).
+                    let wnz = if need_w {
+                        vmvnq_u32(vceqq_f32(wsum, zero4))
+                    } else {
+                        vdupq_n_u32(u32::MAX)
+                    };
                     let unum = vaddq_f32(vdupq_n_f32(unum_b), vmulq_f32(dxf, guw));
                     let vnum = vaddq_f32(vdupq_n_f32(vnum_b), vmulq_f32(dxf, gvw));
-                    let uaff = vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu));
-                    let vaff = vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv));
+                    let uaff = if tri.const_w == 0.0 {
+                        vaddq_f32(vdupq_n_f32(uaff_b), vmulq_f32(dxf, gu))
+                    } else {
+                        zero4
+                    };
+                    let vaff = if tri.const_w == 0.0 {
+                        vaddq_f32(vdupq_n_f32(vaff_b), vmulq_f32(dxf, gv))
+                    } else {
+                        zero4
+                    };
                     // The diffuse interpolation is only consumed by the
                     // MODULATE product; SELECTARG1(TEXTURE) passthrough
                     // never touches it.
@@ -4555,7 +4584,6 @@ pub(crate) mod neon {
                     };
 
                     // Perspective or affine texture coordinates per lane.
-                    let wnz = vmvnq_u32(vceqq_f32(wsum, zero4));
                     let mut pass_a = [0u32; 4];
                     unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                     let (tr, tg, tb, tal) = if !self.textured {

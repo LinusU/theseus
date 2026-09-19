@@ -1295,3 +1295,27 @@ Suspects worth a look when the backlog is otherwise blocked:
   bound; the `vdivq` for `1/wsum` and the per-lane `mip_pick` calls
   (tri_tex=None path) are the remaining fixed costs, or the
   `wait_backpressure` pure-yield tail (~4% of main) could park on a CV.
+- 2026-09-19 NEON span kernel: dead per-chunk values skipped for
+  const_w/no-z draws: What: measured `THESEUS_FLUSH_PROF` in-race —
+  `neon_px_pp` (per-pixel mip pick, `tri_tex=None`) is <0.5% of NEON
+  pixels, so ~all in-race tris have uniform w (`tri_tex=Some`). In that
+  common chunk `wsum`/`uaff`/`vaff`/`wnz` were computed but dead
+  (persp is uniform; fog_f is row-constant), and `w0v..gamma` fed only
+  `znum` inside `if zrow_ok`. Now `wsum`/`wnz` compute only when
+  `const_w==0 || (fog_linear && fog_f.is_none())` (for const_w, wnz is
+  the all-ones constant — the fog mix still consumes it), `uaff`/`vaff`
+  only when `const_w==0`, and the barycentric weight block moved inside
+  `if zrow_ok`. Caught by the bit-exact test once: the first attempt
+  zeroed `wnz` for const_w tris, but `vbsl(wnz16, mix, c)` in the
+  fog_f=Some arm needs all-ones — fixed. Repro/A-B:
+  `cargo test -p winapi --lib raster_mm2_shape_bench --release
+  -- --ignored --nocapture` — serial 171.3 -> 168.6/168.5 ms/iter
+  (+~1.6%, stable across runs); `simd_span_kernel_matches_scalar_
+  bit_for_bit` passes (62-diff regression caught + fixed pre-commit).
+  Change: `win32/winapi/src/ddraw/d3d7.rs` (gated wsum/wnz/uaff/vaff,
+  w-block inside zrow_ok). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 276 tests pass. Next:
+  the 16 dependent texel+LUT loads per linear chunk are the largest
+  single kernel cost — a shadow decoded-RGBA texture copy (dirty-marked
+  on Unlock/Blt/Load) would halve them, but needs write-invalidation
+  tracking; in-race `Load` call rate must be checked first.
