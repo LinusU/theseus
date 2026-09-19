@@ -976,9 +976,16 @@ Suspects worth a look when the backlog is otherwise blocked:
   (vbbox ~(215,130)-(286,190)) to the SAME presented rt (0x6b6430) as
   the minimap/HUD which DO appear — yet produce zero pixels. Not a
   depth issue (THESEUS_NOZ still all-sky), not fog (FOGENABLE=0),
-  not cull (CULLMODE=NONE). Candidate next probes: whether the draws
-  rasterize any pixels at all (pixels_written), whether a later
-  sky/clear covers them, or whether the world uses a separate
-  render target that never composites. Likely a regression in the
-  recent deferred-present/expand-pool pipeline work, not the flush
-  fix — in-race "cab, buildings" was verified at those entries.
+  not cull (CULLMODE=NONE). Root cause narrowed: the guest does
+  ~24 `BeginScene -> Clear -> EndScene` cycles PER FRAME (~130k/run),
+  most EMPTY of draws, each Clear wiping rt=0x6b6430 to the fog
+  color (0xffead6c6). World meshes DO rasterize (textured, 400-5000
+  px each, correct screen coords) but land between the clears and
+  get wiped before present. The Clear skip (`skip = in_scene &&
+  drew`, d3d7.rs:1388) only fires mid-scene — the wiping Clears run
+  AFTER EndScene (in_scene=false), so skip stays false and each
+  does a full color fill. Next: figure out why the guest loops empty
+  BeginScene/Clear/EndScene (a render-state or surface-return value
+  the guest polls may be wrong, or a deferred-pipeline ordering
+  regression), and whether the world pass should be a single scene
+  whose draws survive to present.
