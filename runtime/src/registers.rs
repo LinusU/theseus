@@ -1,5 +1,9 @@
+/// `Copy` so generated blocks can snapshot the whole register file into
+/// a `let mut __r = ctx.cpu.regs;` local — plain locals can't be aliased
+/// by guest stores, so LLVM keeps the hot fields in registers instead of
+/// reloading `ctx.cpu.regs.*` after every `__mem` access.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Regs {
     pub eax: u32,
     pub ecx: u32,
