@@ -227,7 +227,15 @@ impl<'a> CodeGen<'a> {
                             tail.into_cont()
                         ));
                     } else {
-                        self.line(format!("ctx.push{bitness}({ret});"));
+                        // `push32_flat` drops the dead real-mode stack path
+                        // for Windows modules — see the `Push` emission.
+                        let push = match (bitness, self.module.is_dos()) {
+                            (32, false) => "push32_flat",
+                            (32, true) => "push32",
+                            (16, _) => "push16",
+                            _ => unreachable!(),
+                        };
+                        self.line(format!("ctx.{push}({ret});"));
                         self.emit_tail(tail);
                     }
                 }
@@ -256,10 +264,11 @@ impl<'a> CodeGen<'a> {
                 // invoking it. (Chaining them also measured flat-to-worse:
                 // the inline expansion at 12.7k sites outweighs the saved
                 // bounce.)
-                self.line(format!(
-                    "ctx.{name}{bitness}({n})",
-                    name = instr_name(&instr.iced),
-                ));
+                let mut name = format!("{}{}", instr_name(&instr.iced), bitness);
+                if !self.module.is_dos() && name == "ret32" {
+                    name = "ret32_flat".into();
+                }
+                self.line(format!("ctx.{name}({n})"));
             }
             Iret | Iretd => {
                 let bitness = match instr.iced.code() {

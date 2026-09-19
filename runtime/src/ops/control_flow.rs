@@ -175,6 +175,14 @@ impl Context {
         self.indirect(ret)
     }
 
+    /// Flat-module ret32 — see `Context::push32_flat`.
+    #[inline]
+    pub fn ret32_flat(&mut self, n: u16) -> Cont {
+        let ret = self.pop32_flat();
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(n as u32);
+        self.indirect(ret)
+    }
+
     #[inline]
     pub fn ret16(&mut self, n: u16) -> Cont {
         let ret = self.pop16();

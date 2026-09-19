@@ -1719,9 +1719,9 @@ mod tests {
         let mut codegen = super::CodeGen::new(&state, false);
 
         for (bytes, want) in [
-            (&[0xc3][..], "ctx.ret32(0)"),
+            (&[0xc3][..], "ctx.ret32_flat(0)"),
             (&[0x66, 0xc3][..], "ctx.ret16(0)"),
-            (&[0xc2, 0x04, 0x00][..], "ctx.ret32(4)"),
+            (&[0xc2, 0x04, 0x00][..], "ctx.ret32_flat(4)"),
             (&[0x66, 0xc2, 0x04, 0x00][..], "ctx.ret16(4)"),
             (&[0xcb][..], "ctx.retf32(0)"),
             (&[0x66, 0xcb][..], "ctx.retf16(0)"),
@@ -2836,9 +2836,9 @@ mod tests {
 
         for (bytes, want) in [
             // push 0x12
-            (&[0x6a, 0x12][..], "ctx.push32(0x12u32);"),
+            (&[0x6a, 0x12][..], "ctx.push32_flat(0x12u32);"),
             // push 0xff (sign-extended by the decoder to 0xffffffffu32)
-            (&[0x6a, 0xff], "ctx.push32(0xffffffffu32);"),
+            (&[0x6a, 0xff], "ctx.push32_flat(0xffffffffu32);"),
         ] {
             codegen.buf.clear();
             let mut decoder =
@@ -3389,7 +3389,7 @@ mod tests {
             (32, &[0x66, 0x61], "ctx.popa();"),
             // 66 c9 in 32-bit code is leavew; plain c9 is leaved.
             (32, &[0x66, 0xc9], "ctx.leave16();"),
-            (32, &[0xc9], "ctx.leave();"),
+            (32, &[0xc9], "ctx.leave_flat();"),
             // 66 c8 is enterw.
             (32, &[0x66, 0xc8, 0x04, 0x00, 0x00], "ctx.enter16("),
             (32, &[0xc8, 0x04, 0x00, 0x00], "ctx.enter("),
@@ -3976,7 +3976,11 @@ mod tests {
                 &[0xff, 0x25, 0x34, 0x12, 0x00, 0x00][..],
                 "ctx.indirect32(",
             ),
-            (32, &[0xff, 0x15, 0x34, 0x12, 0x00, 0x00][..], "ctx.push32("),
+            (
+                32,
+                &[0xff, 0x15, 0x34, 0x12, 0x00, 0x00][..],
+                "ctx.push32_flat(",
+            ),
             // 32-bit far indirect JMP/CALL: read a 32:16 seg:ptr.
             (
                 32,
@@ -4294,7 +4298,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.push32(ctx.cpu.flags.bits() | 2);")
+                .contains("ctx.push32_flat(ctx.cpu.flags.bits() | 2);")
         );
     }
 
@@ -4317,7 +4321,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.flags = Flags::from_bits_truncate(ctx.pop32() & !2);")
+                .contains("ctx.cpu.flags = Flags::from_bits_truncate(ctx.pop32_flat() & !2);")
         );
     }
 

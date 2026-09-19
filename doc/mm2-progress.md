@@ -1265,3 +1265,33 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`. Next: `call32_x86` trampoline dispatch is the remaining
   main-thread bulk — superblocks or a tighter Cont fast path are the
   structural options.
+- 2026-09-19 Flat-module stack helpers drop the dead real_mode branch at
+  ~150k sites: What: `push32`/`pop32`/`ret32`/`leave` all open with
+  `if self.cpu.real_mode { ss:sp path }` — a field load + never-taken
+  branch plus a whole inlined cold arm at every site (disasm of an
+  outlined `push32` copy: `ldrb real_mode; tbz` gate + ~136 bytes of
+  dead ss:sp path, ~60% of the function). `cpu.real_mode` is only set
+  by `dos/` targets — a Windows module can never enter it (winapi even
+  `assert!(!real_mode)` at start). Added `push32_flat`/`pop32_flat`/
+  `ret32_flat`/`leave_flat` (esp-only bodies) in `runtime/src/ops/` and
+  tc now emits them for `!module.is_dos()`: generated mm2 code went from
+  110,862 `push32` + 26,261 `pop32` + 12,758 `ret32` + 134 `leave` to
+  100% `*_flat` (0 non-flat sites remain). DOS modules unchanged —
+  `push16`/`pop16`/`ret16`/`retf*`/`iret*`/`enter`/`pushad` keep the
+  shared forms (near-absent in mm2: 1 push16, 1 popad, 0 ret16).
+  Repro/A-B: scripted SF roam (vkey 0x28@15s,0x0d@17.5s; clicks
+  62,73@25s 535,447@43s 530,440@45s; hold 0x26@55s), timestamped 95s —
+  menu phase ~4726 flips/s, race reached at ~51s, in-race ~194 flips/s
+  with `car=` tracking under load ~11.7 (baseline ~204k RPL total vs
+  ~198k here — within load noise; the win is the removed
+  load+branch+cold-arm per op, not a measured rate). Correctness:
+  tc tests updated for the new names, `cargo test -p tc -p runtime`
+  339/339 pass, full run plays end-to-end. Change:
+  `runtime/src/ops/{misc,control_flow}.rs` (+4 flat helpers),
+  `tc/src/codegen/{misc,control_flow,mod}.rs` (name selection on
+  `!is_dos()` + test expectations). Check: `check.sh: OK (fmt 5 files,
+  clippy+test runtime tc, translate, build mm2, whitespace)`. Next:
+  per-4px-chunk costs in `FastSpan::run_rows` are the ~81% all-CPU
+  bound; the `vdivq` for `1/wsum` and the per-lane `mip_pick` calls
+  (tri_tex=None path) are the remaining fixed costs, or the
+  `wait_backpressure` pure-yield tail (~4% of main) could park on a CV.

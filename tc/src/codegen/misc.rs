@@ -5,9 +5,12 @@ impl<'a> CodeGen<'a> {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
             Push => {
+                // A Windows module never sets `cpu.real_mode`, so the
+                // `*_flat` stack helpers (no ss:sp path) apply.
                 let func = match op_size(instr, 0) {
                     16 => "push16",
-                    32 => "push32",
+                    32 if self.module.is_dos() => "push32",
+                    32 => "push32_flat",
                     _ => return false,
                 };
                 self.line(format!("ctx.{func}({});", self.get_op(instr, 0)));
@@ -15,7 +18,8 @@ impl<'a> CodeGen<'a> {
             Pop => {
                 let func = match op_size(instr, 0) {
                     16 => "pop16",
-                    32 => "pop32",
+                    32 if self.module.is_dos() => "pop32",
+                    32 => "pop32_flat",
                     _ => return false,
                 };
                 self.line(format!("let x = ctx.{func}();"));
@@ -104,8 +108,10 @@ impl<'a> CodeGen<'a> {
             Leave => {
                 let func = if instr.code() == iced_x86::Code::Leavew {
                     "leave16"
-                } else {
+                } else if self.module.is_dos() {
                     "leave"
+                } else {
+                    "leave_flat"
                 };
                 self.line(format!("ctx.{func}();"));
             }
@@ -250,8 +256,12 @@ impl<'a> CodeGen<'a> {
             Popf => {
                 self.line("ctx.cpu.flags = Flags::from_bits_truncate(ctx.pop16() as u32 & !2);")
             }
-            Pushfd => self.line("ctx.push32(ctx.cpu.flags.bits() | 2);"),
-            Popfd => self.line("ctx.cpu.flags = Flags::from_bits_truncate(ctx.pop32() & !2);"),
+            Pushfd if self.module.is_dos() => self.line("ctx.push32(ctx.cpu.flags.bits() | 2);"),
+            Pushfd => self.line("ctx.push32_flat(ctx.cpu.flags.bits() | 2);"),
+            Popfd if self.module.is_dos() => {
+                self.line("ctx.cpu.flags = Flags::from_bits_truncate(ctx.pop32() & !2);")
+            }
+            Popfd => self.line("ctx.cpu.flags = Flags::from_bits_truncate(ctx.pop32_flat() & !2);"),
             Cpuid => {
                 self.line(
                     "let (cpuid_eax, cpuid_ebx, cpuid_ecx, cpuid_edx) = cpuid(ctx.cpu.regs.eax, ctx.cpu.regs.ecx);",

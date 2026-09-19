@@ -25,6 +25,15 @@ impl Context {
         }
     }
 
+    /// Flat-module push32: `cpu.real_mode` is statically false for a
+    /// Windows module, so the ss:sp stack path is dead code. tc emits this
+    /// instead of `push32` for modules where the flag can't be set.
+    #[inline]
+    pub fn push32_flat(&mut self, x: u32) {
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(4);
+        self.memory.write::<u32>(self.cpu.regs.esp, x);
+    }
+
     #[inline]
     pub fn pop32(&mut self) -> u32 {
         if self.cpu.real_mode {
@@ -37,6 +46,14 @@ impl Context {
             self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(4);
             x
         }
+    }
+
+    /// Flat-module pop32 — see `push32_flat`.
+    #[inline]
+    pub fn pop32_flat(&mut self) -> u32 {
+        let x = self.memory.read::<u32>(self.cpu.regs.esp);
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(4);
+        x
     }
 
     #[inline]
@@ -179,6 +196,12 @@ impl Context {
     pub fn leave(self: &mut Context) {
         self.cpu.regs.esp = self.cpu.regs.ebp;
         self.cpu.regs.ebp = self.pop32();
+    }
+
+    /// Flat-module LEAVE — see `push32_flat`.
+    pub fn leave_flat(&mut self) {
+        self.cpu.regs.esp = self.cpu.regs.ebp;
+        self.cpu.regs.ebp = self.pop32_flat();
     }
 
     pub fn sete(self: &Context) -> u8 {
