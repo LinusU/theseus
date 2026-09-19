@@ -4140,6 +4140,25 @@ pub(crate) mod neon {
         unsafe { vld1q_s32(a.as_ptr()) }
     }
 
+    /// `remap_axis` for the adjacent tap pair `lo`/`lo+1`: both are the
+    /// identity when `lo` is in `[0, n-2]`, which is one mask compare
+    /// for the pair instead of one per tap. Anything else remaps each
+    /// tap through `remap_axis` (correct for every mode).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn remap_axis_pair(lo: int32x4_t, n: u32, mode: u32) -> (int32x4_t, int32x4_t) {
+        let inr = vandq_u32(
+            vcgeq_s32(lo, vdupq_n_s32(0)),
+            vcltq_s32(lo, vdupq_n_s32(n as i32 - 1)),
+        );
+        if matches!(mode, 1..=3) && vminvq_u32(inr) == u32::MAX {
+            return (lo, vaddq_s32(lo, vdupq_n_s32(1)));
+        }
+        (unsafe { remap_axis(lo, n, mode) }, unsafe {
+            remap_axis(vaddq_s32(lo, vdupq_n_s32(1)), n, mode)
+        })
+    }
+
     /// RGB565 → RGBA conversion, 8 pixels per iteration. Lane-identical
     /// to the scalar `(r<<3|r>>2)` expansion — `vst4_u8` interleaves the
     /// four channel vectors straight into RGBA order.
@@ -4216,7 +4235,7 @@ pub(crate) mod neon {
             ta: u32,
             tw: u32,
             th: u32,
-            pass_a: &[u32; 4],
+            pass: uint32x4_t,
         ) -> (uint16x4_t, uint16x4_t, uint16x4_t, uint16x4_t) {
             let t = self.t;
             let m = self.m;
@@ -4251,6 +4270,8 @@ pub(crate) mod neon {
                     dec[i] = lut[base | p as usize];
                 }
             } else {
+                let mut pass_a = [0u32; 4];
+                unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                 for i in 0..4 {
                     if pass_a[i] != 0 {
                         let p = m.rd16(ta.wrapping_add(o[i])).unwrap_or(0);
@@ -4274,7 +4295,7 @@ pub(crate) mod neon {
             ta: u32,
             tw: u32,
             th: u32,
-            pass_a: &[u32; 4],
+            pass: uint32x4_t,
         ) -> (uint16x4_t, uint16x4_t, uint16x4_t, uint16x4_t) {
             let t = self.t;
             let m = self.m;
@@ -4285,11 +4306,8 @@ pub(crate) mod neon {
             let y0 = vcvtmq_s32_f32(fy);
             let dx = vsubq_f32(fx, vcvtq_f32_s32(x0));
             let dy = vsubq_f32(fy, vcvtq_f32_s32(y0));
-            let one_i = vdupq_n_s32(1);
-            let xa = unsafe { remap_axis(x0, tw, t.addr_u) };
-            let xb = unsafe { remap_axis(vaddq_s32(x0, one_i), tw, t.addr_u) };
-            let ya = unsafe { remap_axis(y0, th, t.addr_v) };
-            let yb = unsafe { remap_axis(vaddq_s32(y0, one_i), th, t.addr_v) };
+            let (xa, xb) = unsafe { remap_axis_pair(x0, tw, t.addr_u) };
+            let (ya, yb) = unsafe { remap_axis_pair(y0, th, t.addr_v) };
             let twv = vdupq_n_u32(tw);
             let rowa = vmulq_u32(vreinterpretq_u32_s32(ya), twv);
             let rowb = vmulq_u32(vreinterpretq_u32_s32(yb), twv);
@@ -4322,6 +4340,8 @@ pub(crate) mod neon {
                     }
                 }
             } else {
+                let mut pass_a = [0u32; 4];
+                unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                 for i in 0..4 {
                     if pass_a[i] != 0 {
                         for (t_, o) in taps.iter_mut().zip(oa.iter()) {
@@ -4584,8 +4604,9 @@ pub(crate) mod neon {
                     };
 
                     // Perspective or affine texture coordinates per lane.
-                    let mut pass_a = [0u32; 4];
-                    unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
+                    // `pass` is spilled to `pass_a` only where a caller
+                    // actually needs the lanes (out-of-bounds gathers, the
+                    // mixed mip-selection fallback) — not on every chunk.
                     let (tr, tg, tb, tal) = if !self.textured {
                         // Failed lanes keep 0 like the scalar path's
                         // untouched arrays; passing lanes sample white.
@@ -4663,13 +4684,15 @@ pub(crate) mod neon {
                                     vand_u16(vdup_n_u16(0xff), pm),
                                 )
                             } else if lin {
-                                unsafe { self.gather_linear(uu, vv, ta, tw, th, &pass_a) }
+                                unsafe { self.gather_linear(uu, vv, ta, tw, th, pass) }
                             } else {
-                                unsafe { self.gather_point(uu, vv, ta, tw, th, &pass_a) }
+                                unsafe { self.gather_point(uu, vv, ta, tw, th, pass) }
                             }
                         } else {
                             // The four lanes picked different mip levels or
                             // filters — rare; keep the scalar per-lane path.
+                            let mut pass_a = [0u32; 4];
+                            unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                             let mut ua = [0f32; 4];
                             let mut va = [0f32; 4];
                             unsafe { vst1q_f32(ua.as_mut_ptr(), uu) };
@@ -4849,6 +4872,8 @@ pub(crate) mod neon {
                                 Some(w) => unsafe { vld1_u16(w.as_ptr()) },
                                 None => {
                                     let mut da = [0u16; 4];
+                                    let mut pass_a = [0u32; 4];
+                                    unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                                     for (i, d) in da.iter_mut().enumerate() {
                                         if pass_a[i] != 0 {
                                             *d = depth_read(
@@ -4935,6 +4960,7 @@ pub(crate) mod neon {
                             }
                         } else {
                             let mut zf_a = [0u32; 4];
+                            let mut pass_a = [0u32; 4];
                             unsafe { vst1q_u32(zf_a.as_mut_ptr(), zfin) };
                             unsafe { vst1q_u32(zin_a.as_mut_ptr(), zin) };
                             unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
@@ -4962,6 +4988,7 @@ pub(crate) mod neon {
                         lc = vget_lane_u16(col, 3) as u32;
                     } else {
                         let mut col_a = [0u16; 4];
+                        let mut pass_a = [0u32; 4];
                         unsafe { vst1_u16(col_a.as_mut_ptr(), col) };
                         unsafe { vst1q_u32(pass_a.as_mut_ptr(), pass) };
                         for i in 0..4 {

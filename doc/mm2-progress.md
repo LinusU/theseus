@@ -1319,3 +1319,26 @@ Suspects worth a look when the backlog is otherwise blocked:
   single kernel cost — a shadow decoded-RGBA texture copy (dirty-marked
   on Unlock/Blt/Load) would halve them, but needs write-invalidation
   tracking; in-race `Load` call rate must be checked first.
+- 2026-09-19 remap_axis_pair fusion + deferred pass spill: What: two
+  per-chunk fixed costs in `FastSpan::run_rows`. (a) `gather_linear`
+  called `remap_axis` four times (x0/x0+1/y0/y0+1) — each ~4 mask ops +
+  a `vminvq` all-lanes check. `remap_axis_pair` now proves both taps
+  in-range with one mask (`lo in [0, n-2]`) and returns `(lo, lo+1)`;
+  the slow path still calls `remap_axis` per tap. ~8 vec ops saved per
+  linear chunk. (b) `pass` spilled to `pass_a` on every chunk though
+  only the out-of-bounds gather arms and the mixed-mip fallback read
+  it — the store now lives inside those arms (gathers take `pass` by
+  value), and the three cold write-path arms (per-lane rd16 fallback,
+  non-contiguous z-write, narrow store) declare their own. Repro/A-B:
+  `raster_mm2_shape_bench` serial 168.6 -> 160.6/160.5 ms/iter (+~4.7%
+  on top of the prior +1.6%; cumulative ~6.6% vs the 171.3 baseline);
+  `simd_span_kernel_matches_scalar_bit_for_bit` passes; scripted SF
+  roam reached `Loading level 'sf'`/`AIMAP.Init`/`car=` tracking to
+  RPL ~204k@100s, no wedge. Change: `win32/winapi/src/ddraw/d3d7.rs`
+  (+remap_axis_pair, pass_a into cold arms). Check: `check.sh: OK
+  (fmt 1 files, clippy+test winapi, build mm2, whitespace)`. Next:
+  the remaining per-chunk bulk is the 16 dependent texel+LUT loads;
+  a decoded-RGBA shadow tex copy is the structural option but in-race
+  `Load` runs ~3.6k calls/s through `blit_copy`, so invalidation would
+  thrash unless Load's writes prove mostly no-ops — measure before
+  building it.
