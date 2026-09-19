@@ -6738,8 +6738,11 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                         burst.push(*unsafe { Box::from_raw(p) });
                         next += 1;
                     }
+                    let n = burst.len() as u64;
                     for job in burst.drain(..) {
-                        let t0 = std::time::Instant::now();
+                        // Two clock reads per job are pure overhead when the
+                        // knob is off — `PROD_BUSY_NS` is only read under it.
+                        let t0 = ENV_KNOBS.flush_prof.then(std::time::Instant::now);
                         let r =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                                 ReadyJob::Draw(cmd) => submit_draw(&mut mem, cmd),
@@ -6749,11 +6752,15 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                         if r.is_err() {
                             log::error!("raster submitter: job panicked");
                         }
-                        PROD_BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        // Posted (or dropped on panic) — either way the job is
-                        // no longer in flight.
-                        PEND_DONE.fetch_add(1, Ordering::Release);
+                        if let Some(t0) = t0 {
+                            PROD_BUSY_NS
+                                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
+                    // Posted (or dropped on panic) — either way the jobs are
+                    // no longer in flight. One bump per burst: waiters only
+                    // observe the total.
+                    PEND_DONE.fetch_add(n, Ordering::Release);
                 }
             })
             .expect("raster submitter spawn");

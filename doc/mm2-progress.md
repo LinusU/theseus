@@ -1251,3 +1251,17 @@ Suspects worth a look when the backlog is otherwise blocked:
   `call32_x86` guest dispatch still dominates the
   main thread; `producer_barrier`'s yield loop and submitter burst size
   are the remaining queue-side tail.
+- 2026-09-19 submitter per-job clock reads + per-job PEND_DONE bump
+  removed: What: the raster submitter ran `Instant::now()` twice per
+  dispatched job for `PROD_BUSY_NS`, which is only consumed under
+  `THESEUS_FLUSH_PROF`, and bumped `PEND_DONE` once per job — a fetch_add
+  RMW against the barrier's polling loop. The clock reads now gate
+  behind `ENV_KNOBS.flush_prof` and `PEND_DONE` bumps once per drained
+  burst (waiters only observe the total, and a burst drain is bounded
+  by `SUBMIT_BURST_CAP`). Repro: scripted SF roam on the post-fence
+  build — GameLoop reached, `AIMAP.Init: Done!`, in-race car tracking,
+  RPL ~203k at ~95s; no wedge, no null jump. Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (submitter drain loop). Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: `call32_x86` trampoline dispatch is the remaining
+  main-thread bulk — superblocks or a tighter Cont fast path are the
+  structural options.
