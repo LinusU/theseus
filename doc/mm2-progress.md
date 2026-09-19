@@ -1205,3 +1205,49 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test runtime, build mm2, whitespace)`. Next: per-block
   `st_top`/`st` caching in tc codegen (same shape as `GuestMem`), or
   the remaining `rasterize` verts_raw snapshot copies.
+- 2026-09-19 `__fpu` block-local FPU snapshot + raster-queue lost-wakeup
+  fence: What: generated blocks that touch the FPU now emit
+  `let mut __fpu = ctx.cpu.fpu;` (`FPU` is `Clone + Copy`) and run every
+  fld/fmul/fstp/get/set against the local, so `st_top`/`st[]` stay in
+  host registers — disasm of the hot 3x4-transform block shows `fmul
+  d8,d8,d0`/`fadd d8,d8,d9` across ops instead of reloading `ctx` per
+  instruction. `line()` wraps any emitted line that can observe ctx —
+  `(ctx)`-arg calls, `Cont(`/returns, `ctx.call_builtin`/trace dumps,
+  and bare `ctx.<method>(..)` tail expressions — in
+  `ctx.cpu.fpu = __fpu;`/`__fpu = ctx.cpu.fpu;` (flush-only at exits).
+  Two failed steps inside the milestone, both reproduced and fixed:
+  (1) an all-`ctx.<method>` observer set flushed/reloaded around every
+  `push32`/`pop32`/`ret32` — ~150k extra struct copies, a propulator
+  loop ran ~100x slow (99% CPU, no progress); (2) the narrowed set
+  missed `ctx.ret32(0)`-style bare tail expressions — ret exits skipped
+  the flush, the next block snapshotted stale FPU state, and the menu
+  path deterministically hit `call [ecx+14h]` on a null vtable
+  (`jmp to null ptr`, frames `00532931 004ed30a 005047e8 ...`).
+  Separately, an lldb attach on a wedged run (main thread yield-looping
+  in `producer_barrier`, all workers parked) showed READY[11] holding a
+  posted job while the submitter slept on `READY_CV`: the classic
+  Dekker hole — `slot.store(Release)` can still be in the store buffer
+  when a relaxed `WAITING`-count load completes, so the poster skips
+  `notify` while the waiter already rechecked-and-slept. `fence(SeqCst)`
+  now orders the slot/`qlen` store before the waiter-count check at
+  `ready_post`, the EXPAND post in `dispatch_job`, the producer push,
+  and the `drain_queued` wake gate. Repro: scripted SF roam
+  (vkey 0x28@15s,0x0d@17.5s; clicks 62,73@25s 535,447@43s 530,440@45s;
+  hold 0x26@55s) — pre-fix builds hung in propulator (broad observers)
+  or crashed at 0x4ae598 (missed ret-tails); this build completed
+  propulator in ~5s, `AIMAP.Init: Done!`, `Just before GameLoop:
+  13.7M`, in-race ~96 flips/s sustained with `car=` tracking and a
+  correct frame dump (SF police car, license plate, fog, textured
+  buildings). Idle-menu flip rate ~4930-5040/s under residual load
+  (load ~9, cooling from 31); earlier clean-machine A/B had the
+  over-flush build at ~5640/s vs ~5110/s baseline, so the local-op win
+  holds and the fences cost ~nothing. Change: `runtime/src/fpu.rs`
+  (`#[derive(Clone, Copy)]`), `tc/src/codegen/fpu.rs` (all emissions ->
+  `__fpu`, `is_fpu_mnemonic`), `tc/src/codegen/mod.rs` (`fpu_local`,
+  `fpu_observer`, decl emission, test expectations),
+  `win32/winapi/src/ddraw/d3d7.rs` (four `fence(SeqCst)` sites).
+  Check: `check.sh: OK (fmt 4 files, clippy+test runtime tc winapi,
+  translate 93.8%/99345 blocks, build mm2, whitespace)`. Next:
+  `call32_x86` guest dispatch still dominates the
+  main thread; `producer_barrier`'s yield loop and submitter burst size
+  are the remaining queue-side tail.

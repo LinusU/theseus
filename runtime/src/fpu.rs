@@ -80,6 +80,11 @@ bitflags! {
     }
 }
 
+/// `Copy` so generated blocks can snapshot the whole register file into
+/// a `let mut __fpu = ctx.cpu.fpu;` local — plain locals can't be aliased
+/// by guest stores, so LLVM keeps `st_top`/`st[]` in registers instead of
+/// reloading `ctx.cpu.fpu` fields after every `__mem.write`.
+#[derive(Clone, Copy)]
 pub struct FPU {
     /// FPU ST0 through ST7 registers.
     pub st: [f64; 8],
@@ -588,7 +593,7 @@ impl FPU {
     /// `truncate` picks FISTTP's truncation over the rounding-control field,
     /// and a NaN or out-of-range input produces the integer-indefinite
     /// value (the sign bit alone), not Rust `as` semantics.
-    pub fn to_int(&self, val: f64, truncate: bool, bits: u32) -> u64 {
+    pub fn to_int(self, val: f64, truncate: bool, bits: u32) -> u64 {
         let f = if truncate {
             val.trunc()
         } else {

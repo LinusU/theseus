@@ -532,6 +532,10 @@ pub struct CodeGen<'a> {
     flags_live: u32,
     /// Flags live at each block's exit, from `flag_live_exit`.
     live_exit: HashMap<u32, u32>,
+    /// Whether the block being emitted holds a `__fpu` local — an
+    /// instruction-local copy of `ctx.cpu.fpu` that `line` flushes back
+    /// before any emitted call could observe ctx.
+    fpu_local: bool,
     /// Output buffer.
     buf: String,
 }
@@ -546,12 +550,55 @@ impl<'a> CodeGen<'a> {
             unknown: Default::default(),
             flags_live: 0,
             live_exit: flag_live_exit(&state.blocks, state.module.segment_addressed()),
+            fpu_local: false,
             buf: Default::default(),
         }
     }
 
+    /// Whether an emitted line hands `ctx` to code that could observe or
+    /// mutate `ctx.cpu.fpu`. Only these shapes can: calls taking ctx as
+    /// a whole argument (`f(ctx)` tail calls, `externs::f(ctx)`,
+    /// `dos::int(ctx, ...)`), `call_builtin` (the builtin runs `func(self)`
+    /// inline — WinAPI code can touch the FPU, e.g. ftol), trace dumps,
+    /// `Cont`/`return` exits, and bare `ctx.<method>(..)` tail expressions
+    /// (`ret`/`iret`/`callf` end the block without `;` or `return` — the
+    /// next block re-snapshots, so they must see the flushed file).
+    /// Every other `ctx.<method>` (push/pop/rep/indirect/setcc/string ops)
+    /// provably only touches guest memory, regs, or flags — flushing
+    /// around them cost ~150k struct copies and slowed a propulator loop
+    /// ~100x. `(ctx.` in a `__mem` access is a field read, not an
+    /// observer; multi-line continuation lines never start with `ctx.`.
+    fn fpu_observer(s: &str) -> bool {
+        let t = s.trim_end();
+        (t.starts_with("ctx.") && t.ends_with(')'))
+            || s.contains("(ctx)")
+            || s.contains("(ctx,")
+            || s.contains("Cont(")
+            || s.contains("return")
+            || s.contains("ctx.call_builtin(")
+            || s.contains("ctx.dump_trace(")
+            || s.contains("ctx.dump_dosbox(")
+    }
+
     fn line(&mut self, s: impl AsRef<str>) {
-        self.buf.push_str(s.as_ref());
+        let s = s.as_ref();
+        // With a `__fpu` snapshot live, any ctx-observing call must see
+        // the flushed register file and any callee mutations must land
+        // back in the local — flush before, reload after. Exiting lines
+        // get the flush only; dead reloads would warn unreachable.
+        if self.fpu_local && Self::fpu_observer(s) {
+            self.buf.push_str("ctx.cpu.fpu = __fpu;\n");
+            self.buf.push_str(s);
+            self.buf.push('\n');
+            // Exits (returns and bare tail expressions like
+            // `ctx.callf32(..)`) get the flush only — a reload after a
+            // tail expr would turn it into a non-returning statement.
+            if s.trim_end().ends_with(';') && !s.contains("return") {
+                self.buf.push_str("__fpu = ctx.cpu.fpu;\n");
+            }
+            return;
+        }
+        self.buf.push_str(s);
         self.buf.push('\n');
     }
 
@@ -667,6 +714,7 @@ impl<'a> CodeGen<'a> {
     }
 
     fn gen_block(&mut self, block: &Block) {
+        self.fpu_local = false;
         match &block.ty {
             BlockType::Instrs(instrs) => {
                 self.line(format!(
@@ -678,6 +726,15 @@ impl<'a> CodeGen<'a> {
                 // them in registers instead of reloading ctx.memory's
                 // fields after every write it can't prove disjoint.
                 self.line("let __mem = GuestMem::of(&ctx.memory);");
+                // Same trick for the FPU register file: `__fpu.*` ops in
+                // this block run on the local, and `line` flushes it back
+                // around any emitted call that could observe ctx.
+                self.fpu_local = instrs
+                    .iter()
+                    .any(|i| Self::is_fpu_mnemonic(i.iced.mnemonic()));
+                if self.fpu_local {
+                    self.line("let mut __fpu = ctx.cpu.fpu;");
+                }
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
                 let flag_live = Self::flag_live_marks(
                     instrs,
@@ -1113,7 +1170,7 @@ mod tests {
             ([0xdb, 0x28], "__mem.read::<F80>(ctx.cpu.regs.eax).to_f64()"),
             (
                 [0xdb, 0x38],
-                "__mem.write::<F80>(ctx.cpu.regs.eax, F80::from_f64(ctx.cpu.fpu.get(0)))",
+                "__mem.write::<F80>(ctx.cpu.regs.eax, F80::from_f64(__fpu.get(0)))",
             ),
         ] {
             let mut decoder =
@@ -1948,35 +2005,24 @@ mod tests {
             // fucomp st1
             (
                 &[0xdd, 0xe9][..],
-                vec![
-                    "ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), ctx.cpu.fpu.get(1));",
-                    "ctx.cpu.fpu.pop();",
-                ],
+                vec!["__fpu.compare(__fpu.get(0), __fpu.get(1));", "__fpu.pop();"],
             ),
             // ficom word ptr [eax]
             (
                 &[0xde, 0x10][..],
                 vec![
-                    "ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), __mem.read::<u16>(ctx.cpu.regs.eax) as i16 as f64);",
+                    "__fpu.compare(__fpu.get(0), __mem.read::<u16>(ctx.cpu.regs.eax) as i16 as f64);",
                 ],
             ),
             // ficomp dword ptr [eax]
-            (
-                &[0xda, 0x18][..],
-                vec!["as i32 as f64);", "ctx.cpu.fpu.pop();"],
-            ),
+            (&[0xda, 0x18][..], vec!["as i32 as f64);", "__fpu.pop();"]),
             // fcomi st0, st0
             (
                 &[0xdb, 0xf0][..],
-                vec![
-                    "ctx.cpu.fpu.compare_flags(ctx.cpu.fpu.get(0), ctx.cpu.fpu.get(0), &mut ctx.cpu.flags);",
-                ],
+                vec!["__fpu.compare_flags(__fpu.get(0), __fpu.get(0), &mut ctx.cpu.flags);"],
             ),
             // fucomip st0, st0
-            (
-                &[0xdf, 0xf0][..],
-                vec!["compare_flags(", "ctx.cpu.fpu.pop();"],
-            ),
+            (&[0xdf, 0xf0][..], vec!["compare_flags(", "__fpu.pop();"]),
         ] {
             codegen.buf.clear();
             let mut decoder =
@@ -2007,28 +2053,25 @@ mod tests {
         let mut codegen = super::CodeGen::new(&state, false);
 
         for (bytes, want) in [
-            (
-                &[0xd9, 0xe9][..],
-                "ctx.cpu.fpu.push(std::f64::consts::LOG2_10);",
-            ), // fldl2t
-            (&[0xd9, 0xed], "ctx.cpu.fpu.push(std::f64::consts::LN_2);"), // fldln2
-            (&[0xd9, 0xfb], "ctx.cpu.fpu.push(fsincos_t.cos());"),        // fsincos
-            (&[0xd9, 0xf9], "(ctx.cpu.fpu.get(0) + 1.0).log2()"),         // fyl2xp1
-            (&[0xd9, 0xf5], "ctx.cpu.fpu.prem(true);"),                   // fprem1
-            (&[0xd9, 0xf8], "ctx.cpu.fpu.prem(false);"),                  // fprem
+            (&[0xd9, 0xe9][..], "__fpu.push(std::f64::consts::LOG2_10);"), // fldl2t
+            (&[0xd9, 0xed], "__fpu.push(std::f64::consts::LN_2);"),        // fldln2
+            (&[0xd9, 0xfb], "__fpu.push(fsincos_t.cos());"),               // fsincos
+            (&[0xd9, 0xf9], "(__fpu.get(0) + 1.0).log2()"),                // fyl2xp1
+            (&[0xd9, 0xf5], "__fpu.prem(true);"),                          // fprem1
+            (&[0xd9, 0xf8], "__fpu.prem(false);"),                         // fprem
             (&[0xd9, 0xd0], ""), // fnop (no output beyond the comment)
             // feni/fdisi/fsetpm: 8087/287-era controls, no-ops on 387+
             (&[0xdb, 0xe0], ""),
             (&[0xdb, 0xe1], ""),
             (&[0xdb, 0xe4], ""),
-            (&[0xd9, 0xf6], "ctx.cpu.fpu.dec_top();"), // fdecstp
-            (&[0xd9, 0xf7], "ctx.cpu.fpu.inc_top();"), // fincstp
+            (&[0xd9, 0xf6], "__fpu.dec_top();"), // fdecstp
+            (&[0xd9, 0xf7], "__fpu.inc_top();"), // fincstp
             // fisubr dword ptr [eax]: int - st0
-            (&[0xda, 0x28], "as i32 as f64 - ctx.cpu.fpu.get(0)"),
+            (&[0xda, 0x28], "as i32 as f64 - __fpu.get(0)"),
             // fcmovb st0, st1
             (
                 &[0xda, 0xc1],
-                "if ctx.cpu.flags.contains(Flags::CF) { ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(1)); }",
+                "if ctx.cpu.flags.contains(Flags::CF) { __fpu.set(0, __fpu.get(1)); }",
             ),
             // fcmovne st0, st1
             (&[0xdb, 0xc9], "if !ctx.cpu.flags.contains(Flags::ZF)"),
@@ -2927,11 +2970,7 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(
-            codegen
-                .buf
-                .contains("ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0).abs());")
-        );
+        assert!(codegen.buf.contains("__fpu.set(0, __fpu.get(0).abs());"));
     }
 
     #[test]
@@ -2954,7 +2993,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.bld(&ctx.memory, ctx.cpu.regs.eax);")
+                .contains("__fpu.bld(&ctx.memory, ctx.cpu.regs.eax);")
         );
 
         // fbstp m80bcd ptr [eax] => DF /6
@@ -2970,7 +3009,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.bstp(&mut ctx.memory, ctx.cpu.regs.eax);")
+                .contains("__fpu.bstp(&mut ctx.memory, ctx.cpu.regs.eax);")
         );
     }
 
@@ -2993,7 +3032,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0).exp2() - 1.0);")
+                .contains("__fpu.set(0, __fpu.get(0).exp2() - 1.0);")
         );
     }
 
@@ -3046,7 +3085,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.store_env(&mut ctx.memory, ctx.cpu.regs.eax);")
+                .contains("__fpu.store_env(&mut ctx.memory, ctx.cpu.regs.eax);")
         );
     }
 
@@ -3069,7 +3108,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.load_env(&ctx.memory, ctx.cpu.regs.eax);")
+                .contains("__fpu.load_env(&ctx.memory, ctx.cpu.regs.eax);")
         );
     }
 
@@ -3084,11 +3123,11 @@ mod tests {
         for (bytes, want) in [
             (
                 [0xdd, 0x30],
-                "ctx.cpu.fpu.save(&mut ctx.memory, ctx.cpu.regs.eax);",
+                "__fpu.save(&mut ctx.memory, ctx.cpu.regs.eax);",
             ),
             (
                 [0xdd, 0x20],
-                "ctx.cpu.fpu.restore(&ctx.memory, ctx.cpu.regs.eax);",
+                "__fpu.restore(&ctx.memory, ctx.cpu.regs.eax);",
             ),
         ] {
             let mut decoder =
@@ -3146,7 +3185,7 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(codegen.buf.contains("ctx.cpu.fpu.init();"));
+        assert!(codegen.buf.contains("__fpu.init();"));
     }
 
     #[test]
@@ -3165,12 +3204,8 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(
-            codegen
-                .buf
-                .contains("ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0).tan());")
-        );
-        assert!(codegen.buf.contains("ctx.cpu.fpu.push(1.0);"));
+        assert!(codegen.buf.contains("__fpu.set(0, __fpu.get(0).tan());"));
+        assert!(codegen.buf.contains("__fpu.push(1.0);"));
     }
 
     #[test]
@@ -3189,7 +3224,7 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(codegen.buf.contains("ctx.cpu.fpu.extract();"));
+        assert!(codegen.buf.contains("__fpu.extract();"));
     }
 
     #[test]
@@ -3208,9 +3243,11 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(codegen.buf.contains(
-            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) * 2f64.powi(ctx.cpu.fpu.get(1).trunc() as i32));"
-        ));
+        assert!(
+            codegen
+                .buf
+                .contains("__fpu.set(0, __fpu.get(0) * 2f64.powi(__fpu.get(1).trunc() as i32));")
+        );
     }
 
     #[test]
@@ -3232,7 +3269,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.push(std::f64::consts::LOG2_E);")
+                .contains("__fpu.push(std::f64::consts::LOG2_E);")
         );
     }
 
@@ -3252,11 +3289,7 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(
-            codegen
-                .buf
-                .contains("ctx.cpu.fpu.push(std::f64::consts::PI);")
-        );
+        assert!(codegen.buf.contains("__fpu.push(std::f64::consts::PI);"));
     }
 
     #[test]
@@ -3278,7 +3311,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.push(std::f64::consts::LOG10_2);")
+                .contains("__fpu.push(std::f64::consts::LOG10_2);")
         );
     }
 
@@ -3301,7 +3334,7 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.set(0, ctx.cpu.fpu.round(ctx.cpu.fpu.get(0)));")
+                .contains("__fpu.set(0, __fpu.round(__fpu.get(0)));")
         );
     }
 
@@ -3395,11 +3428,7 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(
-            codegen
-                .buf
-                .contains("ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), 0.0);")
-        );
+        assert!(codegen.buf.contains("__fpu.compare(__fpu.get(0), 0.0);"));
     }
 
     #[test]
@@ -3418,7 +3447,7 @@ mod tests {
         };
 
         codegen.gen_instr(&instr).unwrap();
-        assert!(codegen.buf.contains("ctx.cpu.fpu.examine();"));
+        assert!(codegen.buf.contains("__fpu.examine();"));
     }
 
     #[test]
@@ -3440,10 +3469,10 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("let t = ctx.cpu.fpu.get(1) * ctx.cpu.fpu.get(0).log2();")
+                .contains("let t = __fpu.get(1) * __fpu.get(0).log2();")
         );
-        assert_eq!(codegen.buf.matches("ctx.cpu.fpu.pop();").count(), 1);
-        assert!(codegen.buf.contains("ctx.cpu.fpu.set(0, t);"));
+        assert_eq!(codegen.buf.matches("__fpu.pop();").count(), 1);
+        assert!(codegen.buf.contains("__fpu.set(0, t);"));
     }
 
     #[test]
@@ -3465,9 +3494,9 @@ mod tests {
         assert!(
             codegen
                 .buf
-                .contains("ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), ctx.cpu.fpu.get(1));")
+                .contains("__fpu.compare(__fpu.get(0), __fpu.get(1));")
         );
-        assert_eq!(codegen.buf.matches("ctx.cpu.fpu.pop();").count(), 2);
+        assert_eq!(codegen.buf.matches("__fpu.pop();").count(), 2);
     }
 
     #[test]
@@ -3487,7 +3516,7 @@ mod tests {
 
         codegen.gen_instr(&instr).unwrap();
         assert!(codegen.buf.contains(
-            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) - __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
+            "__fpu.set(0, __fpu.get(0) - __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
         ));
     }
 
@@ -3508,7 +3537,7 @@ mod tests {
 
         codegen.gen_instr(&instr).unwrap();
         assert!(codegen.buf.contains(
-            "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) + __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
+            "__fpu.set(0, __fpu.get(0) + __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);"
         ));
     }
 
@@ -3523,11 +3552,11 @@ mod tests {
         for (bytes, want) in [
             (
                 &[0xda, 0x30][..],
-                "ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0) / __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);",
+                "__fpu.set(0, __fpu.get(0) / __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64);",
             ),
             (
                 &[0xda, 0x38][..],
-                "ctx.cpu.fpu.set(0, __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64 / ctx.cpu.fpu.get(0));",
+                "__fpu.set(0, __mem.read::<u32>(ctx.cpu.regs.eax) as i32 as f64 / __fpu.get(0));",
             ),
         ] {
             let mut decoder =
@@ -3553,15 +3582,15 @@ mod tests {
         for (bytes, want_write) in [
             (
                 &[0xdb, 0x08][..],
-                "__mem.write::<u32>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 32) as u32);",
+                "__mem.write::<u32>(ctx.cpu.regs.eax, __fpu.to_int(__fpu.get(0), true, 32) as u32);",
             ),
             (
                 &[0xdd, 0x08][..],
-                "__mem.write::<u64>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 64));",
+                "__mem.write::<u64>(ctx.cpu.regs.eax, __fpu.to_int(__fpu.get(0), true, 64));",
             ),
             (
                 &[0xdf, 0x08][..],
-                "__mem.write::<u16>(ctx.cpu.regs.eax, ctx.cpu.fpu.to_int(ctx.cpu.fpu.get(0), true, 16) as u16);",
+                "__mem.write::<u16>(ctx.cpu.regs.eax, __fpu.to_int(__fpu.get(0), true, 16) as u16);",
             ),
         ] {
             let mut decoder =
@@ -3574,7 +3603,7 @@ mod tests {
             codegen.buf.clear();
             codegen.gen_instr(&instr).unwrap();
             assert!(codegen.buf.contains(want_write), "got {:?}", codegen.buf);
-            assert!(codegen.buf.contains("ctx.cpu.fpu.pop();"));
+            assert!(codegen.buf.contains("__fpu.pop();"));
         }
     }
 
@@ -4524,11 +4553,11 @@ mod tests {
         for (bytes, want) in [
             (
                 &[0x0f, 0xae, 0x01][..],
-                "ctx.cpu.fpu.fxsave(&mut ctx.memory, ctx.cpu.regs.ecx);",
+                "__fpu.fxsave(&mut ctx.memory, ctx.cpu.regs.ecx);",
             ),
             (
                 &[0x0f, 0xae, 0x09][..],
-                "ctx.cpu.fpu.fxrstor(&ctx.memory, ctx.cpu.regs.ecx);",
+                "__fpu.fxrstor(&ctx.memory, ctx.cpu.regs.ecx);",
             ),
         ] {
             let mut decoder =
@@ -4553,9 +4582,9 @@ mod tests {
         let mut codegen = super::CodeGen::new(&state, false);
 
         for (bytes, want) in [
-            (&[0xdd, 0xc1][..], "ctx.cpu.fpu.ffree(1);"),
-            (&[0xdf, 0xc1][..], "ctx.cpu.fpu.ffreep(1);"),
-            (&[0xd9, 0xf7][..], "ctx.cpu.fpu.inc_top();"),
+            (&[0xdd, 0xc1][..], "__fpu.ffree(1);"),
+            (&[0xdf, 0xc1][..], "__fpu.ffreep(1);"),
+            (&[0xd9, 0xf7][..], "__fpu.inc_top();"),
         ] {
             let mut decoder =
                 iced_x86::Decoder::with_ip(32, bytes, 0, iced_x86::DecoderOptions::NONE);

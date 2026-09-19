@@ -49,19 +49,19 @@ impl<'a> CodeGen<'a> {
     }
 
     fn fpu_get_reg(&self, index: usize) -> String {
-        format!("ctx.cpu.fpu.get({index})")
+        format!("__fpu.get({index})")
     }
 
     fn fpu_set_reg(&self, index: usize, expr: String) -> String {
-        format!("ctx.cpu.fpu.set({index}, {expr});")
+        format!("__fpu.set({index}, {expr});")
     }
 
     /// `to_int` already returns `u64`, so only the 16- and 32-bit stores need a cast.
     fn fpu_to_int_expr(&self, reg: String, truncate: bool, size: usize) -> String {
         if size == 64 {
-            format!("ctx.cpu.fpu.to_int({reg}, {truncate}, {size})")
+            format!("__fpu.to_int({reg}, {truncate}, {size})")
         } else {
-            format!("ctx.cpu.fpu.to_int({reg}, {truncate}, {size}) as u{size}")
+            format!("__fpu.to_int({reg}, {truncate}, {size}) as u{size}")
         }
     }
 
@@ -95,32 +95,143 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Whether codegen_fpu handles `m` — gen_block scans this to decide
+    /// whether the block gets a `__fpu` local. Any mnemonic emitted as
+    /// `__fpu.*` must be listed here or the block won't declare the
+    /// local (which fails to compile — loud, not silent).
+    pub(crate) fn is_fpu_mnemonic(m: iced_x86::Mnemonic) -> bool {
+        use iced_x86::Mnemonic::*;
+        matches!(
+            m,
+            Fld | Fild
+                | Fldz
+                | Fld1
+                | Fldl2e
+                | Fldl2t
+                | Fldln2
+                | Fldpi
+                | Fldlg2
+                | Fst
+                | Fstp
+                | Fist
+                | Fistp
+                | Fisttp
+                | Fbld
+                | Fbstp
+                | Fadd
+                | Faddp
+                | Fsub
+                | Fsubp
+                | Fsubr
+                | Fsubrp
+                | Fmul
+                | Fmulp
+                | Fdivp
+                | Fdivrp
+                | Fdivr
+                | Fdiv
+                | Fimul
+                | Fiadd
+                | Fisub
+                | Fisubr
+                | Fidiv
+                | Fidivr
+                | Fprem
+                | Fprem1
+                | Fchs
+                | Fscale
+                | Frndint
+                | Fabs
+                | F2xm1
+                | Fptan
+                | Fsin
+                | Fcos
+                | Fxtract
+                | Fsincos
+                | Fnop
+                | Feni
+                | Fdisi
+                | Fsetpm
+                | Fneni
+                | Fndisi
+                | Fnsetpm
+                | Fdecstp
+                | Fincstp
+                | Ffree
+                | Ffreep
+                | Fsqrt
+                | Fxch
+                | Ftst
+                | Fxam
+                | Fcom
+                | Fcomp
+                | Fucom
+                | Fucomp
+                | Fcompp
+                | Fucompp
+                | Ficom
+                | Ficomp
+                | Fcomi
+                | Fcomip
+                | Fucomi
+                | Fucomip
+                | Fstsw
+                | Fnstsw
+                | Fstenv
+                | Fnstenv
+                | Fldenv
+                | Fsave
+                | Fnsave
+                | Frstor
+                | Fxsave
+                | Fxrstor
+                | Fclex
+                | Fnclex
+                | Finit
+                | Fninit
+                | Fstcw
+                | Fnstcw
+                | Fldcw
+                | Fpatan
+                | Fyl2x
+                | Fyl2xp1
+                | Fcmovb
+                | Fcmovnb
+                | Fcmove
+                | Fcmovne
+                | Fcmovbe
+                | Fcmovnbe
+                | Fcmovu
+                | Fcmovnu
+        )
+    }
+
     pub fn codegen_fpu(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
             Fld => {
                 let expr = self.fpu_get_op(instr, 0);
-                self.line(format!("ctx.cpu.fpu.push({expr});"));
+                self.line(format!("__fpu.push({expr});"));
             }
             Fild => {
                 self.line(format!(
-                    "ctx.cpu.fpu.push({} as i{size} as f64);",
+                    "__fpu.push({} as i{size} as f64);",
                     self.get_op(instr, 0),
                     size = op_size(instr, 0)
                 ));
             }
-            Fldz => self.line("ctx.cpu.fpu.push(0.0);"),
-            Fld1 => self.line("ctx.cpu.fpu.push(1.0);"),
-            Fldl2e => self.line("ctx.cpu.fpu.push(std::f64::consts::LOG2_E);"),
-            Fldl2t => self.line("ctx.cpu.fpu.push(std::f64::consts::LOG2_10);"),
-            Fldln2 => self.line("ctx.cpu.fpu.push(std::f64::consts::LN_2);"),
-            Fldpi => self.line("ctx.cpu.fpu.push(std::f64::consts::PI);"),
-            Fldlg2 => self.line("ctx.cpu.fpu.push(std::f64::consts::LOG10_2);"),
+            Fldz => self.line("__fpu.push(0.0);"),
+            Fld1 => self.line("__fpu.push(1.0);"),
+            Fldl2e => self.line("__fpu.push(std::f64::consts::LOG2_E);"),
+            Fldl2t => self.line("__fpu.push(std::f64::consts::LOG2_10);"),
+            Fldln2 => self.line("__fpu.push(std::f64::consts::LN_2);"),
+            Fldpi => self.line("__fpu.push(std::f64::consts::PI);"),
+            Fldlg2 => self.line("__fpu.push(std::f64::consts::LOG10_2);"),
 
             Fst | Fstp => {
                 self.line(self.fpu_set_op(instr, 0, self.fpu_get_reg(0)));
                 if instr.mnemonic() == Fstp {
-                    self.line("ctx.cpu.fpu.pop();");
+                    self.line("__fpu.pop();");
                 }
             }
 
@@ -132,7 +243,7 @@ impl<'a> CodeGen<'a> {
                     self.fpu_to_int_expr(self.fpu_get_reg(0), false, size),
                 ));
                 if instr.mnemonic() == Fistp {
-                    self.line("ctx.cpu.fpu.pop();");
+                    self.line("__fpu.pop();");
                 }
             }
             Fisttp => {
@@ -142,18 +253,15 @@ impl<'a> CodeGen<'a> {
                     0,
                     self.fpu_to_int_expr(self.fpu_get_reg(0), true, size),
                 ));
-                self.line("ctx.cpu.fpu.pop();");
+                self.line("__fpu.pop();");
             }
 
             Fbld => {
-                self.line(format!(
-                    "ctx.cpu.fpu.bld(&ctx.memory, {});",
-                    self.gen_addr(instr)
-                ));
+                self.line(format!("__fpu.bld(&ctx.memory, {});", self.gen_addr(instr)));
             }
             Fbstp => {
                 self.line(format!(
-                    "ctx.cpu.fpu.bstp(&mut ctx.memory, {});",
+                    "__fpu.bstp(&mut ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
@@ -195,7 +303,7 @@ impl<'a> CodeGen<'a> {
                     instr.mnemonic(),
                     Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp
                 ) {
-                    self.line("ctx.cpu.fpu.pop();");
+                    self.line("__fpu.pop();");
                 }
             }
 
@@ -232,10 +340,10 @@ impl<'a> CodeGen<'a> {
             }
 
             Fprem => {
-                self.line("ctx.cpu.fpu.prem(false);");
+                self.line("__fpu.prem(false);");
             }
             Fprem1 => {
-                self.line("ctx.cpu.fpu.prem(true);");
+                self.line("__fpu.prem(true);");
             }
 
             Fchs => {
@@ -252,9 +360,7 @@ impl<'a> CodeGen<'a> {
                 ));
             }
             Frndint => {
-                self.line(
-                    self.fpu_set_reg(0, format!("ctx.cpu.fpu.round({})", self.fpu_get_reg(0))),
-                );
+                self.line(self.fpu_set_reg(0, format!("__fpu.round({})", self.fpu_get_reg(0))));
             }
             Fabs => {
                 self.line(self.fpu_set_reg(0, format!("{}.abs()", self.fpu_get_reg(0))));
@@ -265,7 +371,7 @@ impl<'a> CodeGen<'a> {
             }
             Fptan => {
                 self.line(self.fpu_set_reg(0, format!("{}.tan()", self.fpu_get_reg(0))));
-                self.line("ctx.cpu.fpu.push(1.0);");
+                self.line("__fpu.push(1.0);");
             }
             Fsin => {
                 self.line(self.fpu_set_reg(0, format!("{}.sin()", self.fpu_get_reg(0))));
@@ -273,11 +379,11 @@ impl<'a> CodeGen<'a> {
             Fcos => {
                 self.line(self.fpu_set_reg(0, format!("{}.cos()", self.fpu_get_reg(0))));
             }
-            Fxtract => self.line("ctx.cpu.fpu.extract();"),
+            Fxtract => self.line("__fpu.extract();"),
             Fsincos => {
-                self.line("let fsincos_t = ctx.cpu.fpu.get(0);");
-                self.line("ctx.cpu.fpu.set(0, fsincos_t.sin());");
-                self.line("ctx.cpu.fpu.push(fsincos_t.cos());");
+                self.line("let fsincos_t = __fpu.get(0);");
+                self.line("__fpu.set(0, fsincos_t.sin());");
+                self.line("__fpu.push(fsincos_t.cos());");
             }
             Fnop => {}
             // FENI/FDISI/FSETPM only did anything on the 8087/80287; on the
@@ -285,11 +391,11 @@ impl<'a> CodeGen<'a> {
             // prefixed forms (9B DB Ex) separate mnemonics from the bare
             // DB Ex encodings.
             Feni | Fdisi | Fsetpm | Fneni | Fndisi | Fnsetpm => {}
-            Fdecstp => self.line("ctx.cpu.fpu.dec_top();"),
-            Fincstp => self.line("ctx.cpu.fpu.inc_top();"),
+            Fdecstp => self.line("__fpu.dec_top();"),
+            Fincstp => self.line("__fpu.inc_top();"),
             Ffree | Ffreep => {
                 self.line(format!(
-                    "ctx.cpu.fpu.{}({});",
+                    "__fpu.{}({});",
                     instr_name(instr),
                     reg_to_index(instr.op_register(0))
                 ));
@@ -310,10 +416,10 @@ impl<'a> CodeGen<'a> {
             }
 
             Ftst => {
-                self.line("ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), 0.0);");
+                self.line("__fpu.compare(__fpu.get(0), 0.0);");
             }
             Fxam => {
-                self.line("ctx.cpu.fpu.examine();");
+                self.line("__fpu.examine();");
             }
             Fcom | Fcomp | Fucom | Fucomp => {
                 let (arg0, arg1) = match instr.op_count() {
@@ -321,24 +427,24 @@ impl<'a> CodeGen<'a> {
                     2 => (self.fpu_get_op(instr, 0), self.fpu_get_op(instr, 1)),
                     _ => unreachable!(),
                 };
-                self.line(format!("ctx.cpu.fpu.compare({arg0}, {arg1});"));
+                self.line(format!("__fpu.compare({arg0}, {arg1});"));
                 if matches!(instr.mnemonic(), Fcomp | Fucomp) {
-                    self.line("ctx.cpu.fpu.pop();");
+                    self.line("__fpu.pop();");
                 }
             }
             Fcompp | Fucompp => {
-                self.line("ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), ctx.cpu.fpu.get(1));");
-                self.line("ctx.cpu.fpu.pop();");
-                self.line("ctx.cpu.fpu.pop();");
+                self.line("__fpu.compare(__fpu.get(0), __fpu.get(1));");
+                self.line("__fpu.pop();");
+                self.line("__fpu.pop();");
             }
             Ficom | Ficomp => {
                 let size = op_size(instr, 0);
                 self.line(format!(
-                    "ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), {} as i{size} as f64);",
+                    "__fpu.compare(__fpu.get(0), {} as i{size} as f64);",
                     self.get_op(instr, 0)
                 ));
                 if instr.mnemonic() == Ficomp {
-                    self.line("ctx.cpu.fpu.pop();");
+                    self.line("__fpu.pop();");
                 }
             }
             // FCOMI family reports through EFLAGS (ZF/PF/CF), not the FPU
@@ -346,18 +452,18 @@ impl<'a> CodeGen<'a> {
             Fcomi | Fcomip | Fucomi | Fucomip => {
                 assert_eq!(instr.op_count(), 2);
                 self.line(format!(
-                    "ctx.cpu.fpu.compare_flags({}, {}, &mut ctx.cpu.flags);",
+                    "__fpu.compare_flags({}, {}, &mut ctx.cpu.flags);",
                     self.fpu_get_op(instr, 0),
                     self.fpu_get_op(instr, 1)
                 ));
                 if matches!(instr.mnemonic(), Fcomip | Fucomip) {
-                    self.line("ctx.cpu.fpu.pop();");
+                    self.line("__fpu.pop();");
                 }
             }
 
             Fstsw | Fnstsw => {
                 assert_eq!(instr.op_count(), 1);
-                self.line(self.set_op(instr, 0, "ctx.cpu.fpu.status()".into()));
+                self.line(self.set_op(instr, 0, "__fpu.status()".into()));
             }
             Fstenv | Fnstenv => {
                 let func = if is_16_bit_fpu_state(instr) {
@@ -366,7 +472,7 @@ impl<'a> CodeGen<'a> {
                     "store_env"
                 };
                 self.line(format!(
-                    "ctx.cpu.fpu.{func}(&mut ctx.memory, {});",
+                    "__fpu.{func}(&mut ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
@@ -377,7 +483,7 @@ impl<'a> CodeGen<'a> {
                     "load_env"
                 };
                 self.line(format!(
-                    "ctx.cpu.fpu.{func}(&ctx.memory, {});",
+                    "__fpu.{func}(&ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
@@ -388,7 +494,7 @@ impl<'a> CodeGen<'a> {
                     "save"
                 };
                 self.line(format!(
-                    "ctx.cpu.fpu.{func}(&mut ctx.memory, {});",
+                    "__fpu.{func}(&mut ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
@@ -399,19 +505,19 @@ impl<'a> CodeGen<'a> {
                     "restore"
                 };
                 self.line(format!(
-                    "ctx.cpu.fpu.{func}(&ctx.memory, {});",
+                    "__fpu.{func}(&ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
             Fxsave => {
                 self.line(format!(
-                    "ctx.cpu.fpu.fxsave(&mut ctx.memory, {});",
+                    "__fpu.fxsave(&mut ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
             Fxrstor => {
                 self.line(format!(
-                    "ctx.cpu.fpu.fxrstor(&ctx.memory, {});",
+                    "__fpu.fxrstor(&ctx.memory, {});",
                     self.gen_addr(instr)
                 ));
             }
@@ -419,32 +525,32 @@ impl<'a> CodeGen<'a> {
             // We don't model FPU exceptions, so clearing them is a no-op.
             Fclex | Fnclex => {}
 
-            Finit | Fninit => self.line("ctx.cpu.fpu.init();"),
+            Finit | Fninit => self.line("__fpu.init();"),
 
             Fstcw | Fnstcw => {
                 assert_eq!(instr.op_count(), 1);
-                self.line(self.set_op(instr, 0, "ctx.cpu.fpu.control".into()));
+                self.line(self.set_op(instr, 0, "__fpu.control".into()));
             }
 
             Fldcw => {
                 assert_eq!(instr.op_count(), 1);
-                self.line(format!("ctx.cpu.fpu.control = {};", self.get_op(instr, 0)));
+                self.line(format!("__fpu.control = {};", self.get_op(instr, 0)));
             }
 
             Fpatan => {
-                self.line("let t = ctx.cpu.fpu.get(0);");
-                self.line("ctx.cpu.fpu.pop();");
-                self.line("ctx.cpu.fpu.set(0, ctx.cpu.fpu.get(0).atan2(t));");
+                self.line("let t = __fpu.get(0);");
+                self.line("__fpu.pop();");
+                self.line("__fpu.set(0, __fpu.get(0).atan2(t));");
             }
             Fyl2x => {
-                self.line("let t = ctx.cpu.fpu.get(1) * ctx.cpu.fpu.get(0).log2();");
-                self.line("ctx.cpu.fpu.pop();");
-                self.line("ctx.cpu.fpu.set(0, t);");
+                self.line("let t = __fpu.get(1) * __fpu.get(0).log2();");
+                self.line("__fpu.pop();");
+                self.line("__fpu.set(0, t);");
             }
             Fyl2xp1 => {
-                self.line("let t = ctx.cpu.fpu.get(1) * (ctx.cpu.fpu.get(0) + 1.0).log2();");
-                self.line("ctx.cpu.fpu.pop();");
-                self.line("ctx.cpu.fpu.set(0, t);");
+                self.line("let t = __fpu.get(1) * (__fpu.get(0) + 1.0).log2();");
+                self.line("__fpu.pop();");
+                self.line("__fpu.set(0, t);");
             }
 
             // FCMOVcc: conditional floating-point move on CPU flags.
@@ -462,7 +568,7 @@ impl<'a> CodeGen<'a> {
                     _ => unreachable!(),
                 };
                 self.line(format!(
-                    "if {cond} {{ ctx.cpu.fpu.set(0, {}); }}",
+                    "if {cond} {{ __fpu.set(0, {}); }}",
                     self.fpu_get_op(instr, 1)
                 ));
             }

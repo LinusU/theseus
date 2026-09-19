@@ -6509,6 +6509,14 @@ fn ready_post(seq: u64, job: ReadyJob) {
     let slot = &READY_RING[(seq % READY_CAP as u64) as usize];
     slot.job
         .store(Box::into_raw(Box::new(job)), Ordering::Release);
+    // The Release slot store can still sit in the store buffer while a
+    // later relaxed `READY_WAITING` load completes — a waiter that
+    // rechecked the slot before the store went global then sleeps
+    // forever with its job posted (observed: READY slot filled,
+    // submitter parked, producer spinning in `producer_barrier`). The
+    // SeqCst fence orders the store before the waiter-count check —
+    // the classic Dekker flag+signal pair needs both directions.
+    std::sync::atomic::fence(Ordering::SeqCst);
     if READY_WAITING.load(Ordering::Relaxed) != 0 {
         // The lock orders the signal after the waiter's sleep — the
         // waiter re-checks the slot under the same lock.
@@ -6790,6 +6798,10 @@ fn dispatch_job(mem: &Memory, job: ProdJob) -> u64 {
                 Box::into_raw(Box::new(ExpandJob { seq, pd })),
                 Ordering::Release,
             );
+            // See `ready_post`: the Release store can still be buffered
+            // while a later relaxed `EXPAND_WAITING` load completes —
+            // the SeqCst fence closes the lost-wakeup window.
+            std::sync::atomic::fence(Ordering::SeqCst);
             if EXPAND_WAITING.load(Ordering::Relaxed) != 0 {
                 let _g = EXPAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 EXPAND_CV.notify_one();
@@ -7356,6 +7368,11 @@ fn push_cmd(mem: &mut Memory, mut cmd: DrawCmd) {
             // made a free class claimable. The parked count is a lock-free
             // read — a 0 means nobody can be sleeping on a stale view, so
             // the lock + span scan only run when a waiter actually exists.
+            // The SeqCst fence keeps the `qlen` store from trailing the
+            // `parked_n` check in the store buffer — a worker whose
+            // recheck ran before the store went global would otherwise
+            // sleep on claimable work (same Dekker pair as `ready_post`).
+            std::sync::atomic::fence(Ordering::SeqCst);
             if pool.parked_n.load(Ordering::Acquire) != 0 && pool.has_claimable() {
                 let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
                 pool.go.notify_all();
@@ -8262,7 +8279,10 @@ fn drain_queued(mem: &mut Memory) {
     pool.nbytes.store(m.b.len(), Ordering::Relaxed);
     {
         // Wake every parked worker — anything still queued is claimable
-        // now. Notified under `park` so a waiter's recheck sees it.
+        // now. Notified under `park` so a waiter's recheck sees it; the
+        // SeqCst fence orders the `bytes`/`nbytes` stores before the
+        // parked-count check (same Dekker pair as `ready_post`).
+        std::sync::atomic::fence(Ordering::SeqCst);
         if pool.parked_n.load(Ordering::Acquire) != 0 {
             let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
             pool.go.notify_all();
@@ -10812,6 +10832,7 @@ mod tests {
             let i = pool.qlen.load(Ordering::Relaxed);
             pool.slots[i].store(Box::into_raw(Box::new(c)) as usize, Ordering::Relaxed);
             pool.qlen.store(i + 1, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
             if pool.parked_n.load(Ordering::Acquire) != 0 && pool.has_claimable() {
                 let _p = pool.park.lock().unwrap_or_else(|e| e.into_inner());
                 pool.go.notify_all();
