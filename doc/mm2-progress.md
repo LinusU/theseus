@@ -1055,3 +1055,28 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`; 276 tests pass. Next: `ulock_*`/`vpcab_desc`/
   `ama_rank_desc` nodeGetBitmap misses verified absent from all 4
   archives — authentic content gap, not a Theseus bug.
+- 2026-09-19 GuestMem alloca escape blocked all tail calls: What: any
+  generated block containing `__mem.write()` inlined to a cold
+  `watch_log(&self)`/`watch_val_log(&self)` call that passed `&__mem`,
+  escaping the function's `%__mem` alloca — LLVM then refused to mark
+  ANY of that function's tail-position block dispatches `tail`. Result:
+  21,235 real `bl` edges to generated blocks (incl. 362 self-calls,
+  e.g. the hot x4b627c matrix loop) each building a native frame, kept
+  bounded only by the `cpu.hops` counter. Passing the watch fields by
+  value keeps `%__mem` local -> every tail gets `tail`, TRE folds
+  self-calls into internal `b` loops (x4b627c now `b.ne` to +0x38,
+  `__mem` loads hoisted out), and sibcalls cover the rest. Disasm
+  recount: `bl` to gen-fn start 21,235 -> 0, self-`bl` 362 -> 0,
+  sibcall `b` 56,967 -> 78,111. Repro/A-B: `RUST_LOG=warn
+  THESEUS_HEADLESS=1 THESEUS_RPL_PROBE=1 THESEUS_INJECT_VKEY=
+  "0x28@15000,0x0d@17500" THESEUS_INJECT_CLICK="62,73@25000;535,447@
+  43000;530,440@45000" ./target/fast/mm2 /tmp/mm2g` timestamped 100 s
+  idle-machine runs — guest-bound menu/setup phase 181,200 -> 185,400
+  flips (+2.3%, first 10 s bucket +8.5%); in-race identical ~110
+  flips/s (wall-paced idle car, not guest-bound). Change:
+  `runtime/src/memory.rs` (watch_log/watch_val_log now take base/len/
+  watch fields by value). Check: `check.sh: OK (fmt 1 files,
+  clippy+test runtime, build mm2, whitespace)`. Next: in-race flip
+  rate is paced, so guest-dispatch wins no longer move RPL there —
+  next lever is the paced path itself or remaining `call32_x86`
+  entry/indirect-dispatch overhead.

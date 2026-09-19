@@ -359,31 +359,35 @@ impl GuestMem {
     }
 
     /// Cold THESEUS_WATCH_MEM hit path — rebuilt as a slice only when a
-    /// watchpoint actually fires.
+    /// watchpoint actually fires. Takes the fields by value rather than
+    /// `&self`: passing `&GuestMem` would escape the generated block's
+    /// `__mem` alloca into a call, which blocks LLVM from marking that
+    /// function's tail-position block dispatch as a `tail` call.
     #[cold]
     #[inline(never)]
     #[track_caller]
-    fn watch_log(&self, start: usize, end: usize) {
-        let bytes = unsafe { std::slice::from_raw_parts(self.base, self.len) };
+    fn watch_log(base: *mut u8, len: usize, watch: u32, start: usize, end: usize) {
+        let bytes = unsafe { std::slice::from_raw_parts(base, len) };
         log::warn!(
             "watch {:#x}: {}-byte write of {:02x?} (caller {})",
-            self.watch,
+            watch,
             end - start,
             &bytes[start..end],
             std::panic::Location::caller()
         );
     }
 
-    /// Cold THESEUS_WATCH_MEMVAL hit path.
+    /// Cold THESEUS_WATCH_MEMVAL hit path — by-value fields for the same
+    /// tail-call reason as `watch_log`.
     #[cold]
     #[inline(never)]
     #[track_caller]
-    fn watch_val_log(&self, start: usize, end: usize) {
-        let bytes = unsafe { std::slice::from_raw_parts(self.base, self.len) };
-        if u32::from_le_bytes(bytes[start..end].try_into().unwrap()) == self.watch_val {
+    fn watch_val_log(base: *mut u8, len: usize, watch_val: u32, start: usize, end: usize) {
+        let bytes = unsafe { std::slice::from_raw_parts(base, len) };
+        if u32::from_le_bytes(bytes[start..end].try_into().unwrap()) == watch_val {
             log::warn!(
                 "watchval {:#x} written to {:#x} (caller {})",
-                self.watch_val,
+                watch_val,
                 start,
                 std::panic::Location::caller()
             );
@@ -423,10 +427,10 @@ impl GuestMem {
         }
         unsafe { std::ptr::write_unaligned(self.base.add(start) as *mut T, val) };
         if self.watch != 0 && start <= self.watch as usize && (self.watch as usize) < end {
-            self.watch_log(start, end);
+            Self::watch_log(self.base, self.len, self.watch, start, end);
         }
         if self.watch_val != 0 && size == 4 {
-            self.watch_val_log(start, end);
+            Self::watch_val_log(self.base, self.len, self.watch_val, start, end);
         }
     }
 }
