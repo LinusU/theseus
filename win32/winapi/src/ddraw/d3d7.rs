@@ -6368,7 +6368,8 @@ fn rasterize(
 /// unexpanded job and expand it here: `expand_draw` reads only the job's
 /// snapshot, the READY post mirrors the expander pool's, and the
 /// submitter drains in seq order — so finishing the oldest queued job
-/// shortens this wait directly. When EXPAND_Q is empty the remaining
+/// shortens this wait directly. When the expand ring is empty the
+/// remaining
 /// gap is submitter work only the producer can do, so fall back to
 /// yielding. This must not run on the producer thread (its own in-flight
 /// job is part of the count) or before the pipeline exists.
@@ -6391,7 +6392,7 @@ fn wait_backpressure() {
         }
         // Help the pipeline instead of yielding: expanding an oldest
         // queued job here shortens this wait directly (the submitter
-        // drains READY in seq order), and once EXPAND_Q is empty the
+        // drains READY in seq order), and once the expand ring is empty the
         // tail is raster drain — claim a free residue class and render
         // it, the same contract `drain_queued`'s MAIN_OWNER claimant uses.
         if !steal_expand_batch() && !steal_raster_class() {
@@ -6400,33 +6401,17 @@ fn wait_backpressure() {
     }
 }
 
-/// Steal a small batch of unexpanded jobs and post them ready: pops up
-/// to 8 under one lock, expands outside it, and posts under another —
-/// per-job lock/notify pairs would convoy against the submitter this
-/// wait is trying to feed. Returns false when nothing was queued.
+/// Steal a small batch of unexpanded jobs and post them ready: claims
+/// up to 8 ordinals off the ring, expands each, and posts to READY.
+/// Returns false when nothing was queued.
 fn steal_expand_batch() -> bool {
-    let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::new();
-    {
-        let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
-        while batch.len() < 8 {
-            let Some(j) = q.pop_front() else { break };
-            batch.push(j);
-        }
-        EXPAND_LEN.fetch_sub(batch.len() as u64, Ordering::Relaxed);
+    let mut did = false;
+    for _ in 0..8 {
+        let Some(job) = expand_claim() else { break };
+        expand_and_post(job.seq, job.pd);
+        did = true;
     }
-    if batch.is_empty() {
-        return false;
-    }
-    // Expand outside the lock — holding READY across expansion would
-    // stall the submitter for the whole batch's work.
-    let done: Vec<(u64, ReadyJob)> = batch
-        .into_iter()
-        .map(|(seq, pd)| (seq, expand_pd(pd)))
-        .collect();
-    for (seq, job) in done {
-        ready_post(seq, job);
-    }
-    true
+    did
 }
 
 /// A draw whose call-time inputs are fully snapshotted — the device
@@ -6547,17 +6532,55 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Snapshot draws awaiting expansion. Each entry carries its dispatch
-/// seq so the out-of-order completions can be reordered before submit.
-static EXPAND_Q: Mutex<std::collections::VecDeque<(u64, Box<PendingDraw>)>> =
-    Mutex::new(std::collections::VecDeque::new());
+/// Snapshot draws awaiting expansion, in a lock-free ring like
+/// `READY_RING`. Single producer — only the emulation thread pushes
+/// (`steal_expand_batch` claims, it never posts). Expanders claim the
+/// head ordinal by CAS and take that slot; the in-flight draw window is
+/// bounded by `PENDING_CAP`, so `EXPAND_CAP` slots can't collide. The
+/// shared wait predicate is "slot[head] non-null", so `notify_one`
+/// stays correct.
+struct ExpandJob {
+    seq: u64,
+    pd: Box<PendingDraw>,
+}
+
+static EXPAND_RING: LazyLock<Box<[AtomicPtr<ExpandJob>]>> = LazyLock::new(|| {
+    (0..EXPAND_CAP)
+        .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+        .collect()
+});
+const EXPAND_CAP: usize = 4096;
+/// Next unclaimed draw ordinal — consumers CAS it upward one at a time.
+static EXPAND_HEAD: AtomicU64 = AtomicU64::new(0);
+/// Next draw ordinal to post — written by the single producer thread.
+static EXPAND_TAIL: AtomicU64 = AtomicU64::new(0);
+static EXPAND_LOCK: Mutex<()> = Mutex::new(());
 static EXPAND_CV: Condvar = Condvar::new();
 /// Expander waiters on `EXPAND_CV` — same no-lost-wakeup contract as
-/// `READY_WAITING`: set under `EXPAND_Q` before `wait`.
+/// `READY_WAITING`: set under `EXPAND_LOCK` before `wait`.
 static EXPAND_WAITING: AtomicU32 = AtomicU32::new(0);
-/// Items held in `EXPAND_Q` — the expanders' spin hint, maintained
-/// under `EXPAND_Q` like `READY_LEN`.
-static EXPAND_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Claim and take the head draw ordinal, or `None` while none is
+/// posted. The CAS is the claim; a loser retries with the new head.
+fn expand_claim() -> Option<Box<ExpandJob>> {
+    loop {
+        let i = EXPAND_HEAD.load(Ordering::Acquire);
+        let slot = &EXPAND_RING[(i % EXPAND_CAP as u64) as usize];
+        if slot.load(Ordering::Acquire).is_null() {
+            return None;
+        }
+        if EXPAND_HEAD
+            .compare_exchange(i, i + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            continue;
+        }
+        // Only the winner of ordinal `i` writes this slot back to null;
+        // the pointer can't be stale — posting seq windows never wrap.
+        let p = slot.swap(std::ptr::null_mut(), Ordering::Acquire);
+        return Some(unsafe { Box::from_raw(p) });
+    }
+}
 /// Spin iterations a consumer runs before parking — during a draw
 /// burst the queue refills in microseconds, so a short atomic-read
 /// spin replaces most sleep+signal cycles. Past the budget (menus,
@@ -6613,40 +6636,38 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                 .name(format!("rast-expand{i}"))
                 .spawn(|| {
                     loop {
-                        // Batch both queue pops and ready-map inserts: at
-                        // ~33k draws/s a lock handoff per job turns the
-                        // pool into a futex convoy.
-                        let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::with_capacity(8);
-                        // Spin on the length hint first — a burst refill
-                        // lands in microseconds, and staying off the
-                        // mutex keeps it free for the producer's push.
+                        // Spin on the head slot first — a burst refill
+                        // lands in microseconds, and the spin never
+                        // touches the mutex the producer's signal needs.
+                        let mut job = None;
                         let mut spins = 0u32;
-                        while EXPAND_LEN.load(Ordering::Relaxed) == 0 && spins < QUEUE_SPIN {
-                            spins += 1;
-                            std::hint::spin_loop();
-                        }
-                        {
-                            let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                while batch.len() < 8 {
-                                    let Some(j) = q.pop_front() else { break };
-                                    batch.push(j);
-                                }
-                                EXPAND_LEN.fetch_sub(batch.len() as u64, Ordering::Relaxed);
-                                if !batch.is_empty() {
+                        loop {
+                            if let Some(j) = expand_claim() {
+                                job = Some(j);
+                                break;
+                            }
+                            if spins < QUEUE_SPIN {
+                                spins += 1;
+                                std::hint::spin_loop();
+                                continue;
+                            }
+                            // Park via the pairing lock: the producer
+                            // signals under it, so its slot store is
+                            // ordered before this re-check.
+                            let mut g = EXPAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            EXPAND_WAITING.fetch_add(1, Ordering::Relaxed);
+                            while job.is_none() {
+                                if let Some(j) = expand_claim() {
+                                    job = Some(j);
                                     break;
                                 }
-                                EXPAND_WAITING.fetch_add(1, Ordering::Relaxed);
-                                q = EXPAND_CV.wait(q).unwrap_or_else(|e| e.into_inner());
-                                EXPAND_WAITING.fetch_sub(1, Ordering::Relaxed);
-                                // A wake that found nothing (stolen or
-                                // spurious) re-parks: the fetch_sub above
-                                // already ran, so LEN is honest here.
+                                g = EXPAND_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
+                            EXPAND_WAITING.fetch_sub(1, Ordering::Relaxed);
+                            break;
                         }
-                        for (seq, pd) in batch {
-                            expand_and_post(seq, pd);
-                        }
+                        let job = job.unwrap();
+                        expand_and_post(job.seq, job.pd);
                     }
                 })
                 .expect("raster expander spawn");
@@ -6764,12 +6785,13 @@ fn dispatch_job(mem: &Memory, job: ProdJob) -> u64 {
     let seq = PEND_SEQ.fetch_add(1, Ordering::Release);
     match job {
         ProdJob::Draw(pd) => {
-            {
-                let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
-                q.push_back((seq, pd));
-                EXPAND_LEN.fetch_add(1, Ordering::Relaxed);
-            }
+            let e = EXPAND_TAIL.fetch_add(1, Ordering::Relaxed);
+            EXPAND_RING[(e % EXPAND_CAP as u64) as usize].store(
+                Box::into_raw(Box::new(ExpandJob { seq, pd })),
+                Ordering::Release,
+            );
             if EXPAND_WAITING.load(Ordering::Relaxed) != 0 {
+                let _g = EXPAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 EXPAND_CV.notify_one();
             }
         }

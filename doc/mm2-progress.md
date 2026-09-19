@@ -1171,3 +1171,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   (fmt 2 files, clippy+test winapi, build mm2, whitespace)`; 277 tests
   pass. Next: `EXPAND_Q` still convoys (producer push vs batch pop);
   `call32_x86` remains the main-thread majority.
+- 2026-09-19 `EXPAND_Q` VecDeque+mutex -> seq-ordinal slot ring: What:
+  the remaining `dispatch_job` waits were the producer push convoying
+  against expander batch-pops on the queue mutex. The ring mirrors
+  `READY_RING`: a single producer posts `ExpandJob` slots at a
+  draw-ordinal tail; consumers claim the head ordinal by CAS and only
+  take slots they saw filled, so the shared wait predicate
+  "slot[head] non-null" keeps `notify_one` correct. `steal_expand_batch`
+  claims the same way. Parking still pairs `EXPAND_WAITING` with a
+  pairing lock on the signal path only. Repro: scripted SF cruise 100s
+  -> RPL 21480 vs 21240/21000 prior build and 19920 baseline; dispatch
+  mutex-waits ~50/6s vs ~250/8s before; dumped in-race frame correct
+  (crash screen: cab + cop car + SLEEP WITH THE FISHES text). Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`; 277 tests pass. Next:
+  `call32_x86` guest dispatch remains ~the whole main thread;
+  rasterize vertex fetch / `submit_draw` merges are the API-side tail.
