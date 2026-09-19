@@ -966,8 +966,19 @@ Suspects worth a look when the backlog is otherwise blocked:
   `Peek` calls continue past t=12000 where they previously stopped,
   and injected `0x1b` still opens QUIT from the menu. Change:
   `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
-  clippy+test winapi, build mm2, whitespace)`. Next: injected-input
-  menu navigation to a race is still unverified (open finding,
-  `4704624c`) — the wedge is gone but Enter does not visibly advance
-  the driver-select menu; verify whether that is guest state or a
-  separate pump gap with a display run.
+  clippy+test winapi, build mm2, whitespace)`. Next: in-race the 3D
+  world renders all-sky. Verified the wedge is gone — injected input
+  navigates end-to-end headless (`THESEUS_INJECT_CLICK`
+  menu->RACES->SELECT VEHICLE->GO DRIVE->running race; `0x1b` opens
+  QUIT from the menu; in-race `0x1b` pauses). But the 3D scene draws
+  nothing: world meshes DO submit (`DrawIndexedPrimitive` vc=68
+  ic=129, fvf=0x1c4 XYZRHW) with on-screen screen-space verts
+  (vbbox ~(215,130)-(286,190)) to the SAME presented rt (0x6b6430) as
+  the minimap/HUD which DO appear — yet produce zero pixels. Not a
+  depth issue (THESEUS_NOZ still all-sky), not fog (FOGENABLE=0),
+  not cull (CULLMODE=NONE). Candidate next probes: whether the draws
+  rasterize any pixels at all (pixels_written), whether a later
+  sky/clear covers them, or whether the world uses a separate
+  render target that never composites. Likely a regression in the
+  recent deferred-present/expand-pool pipeline work, not the flush
+  fix — in-race "cab, buildings" was verified at those entries.
