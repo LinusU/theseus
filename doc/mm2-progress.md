@@ -1133,3 +1133,20 @@ Suspects worth a look when the backlog is otherwise blocked:
   Repro: `cargo test -p winapi --lib raster_mm2_shape_bench --release
   -- --ignored --nocapture`. Change: `win32/winapi/src/ddraw/d3d7.rs`
   (bench state, NEON-ok diag). Check: `check.sh` pending.
+- 2026-09-19 `IDirect3DDevice7::Load` no longer flushes the raster
+  queue: What: the device `Load` ran `flush_raster_at("load")` before
+  its per-mip-level `blit_copy` calls — ~3.6k calls/s in-race, ~1.27s
+  of drain per 5s window (~25% of the main thread). The flush was a
+  pre-deferral leftover: `blit_copy` already owns the hazard — the
+  same-format path defers through `defer_blit`/`submit_fill` (write
+  spans checked vs queued texture reads, read spans vs queued writes)
+  and the staged path flushes itself. Removed it; the mip-cascade
+  copies now ride the ordered queue like BltFast. Repro: scripted SF
+  cruise (`THESEUS_FLUSH_STATS=1`, RACES->CRUISE->VEHICLE->GO DRIVE,
+  VK_UP hold) — `load` site gone (calls 18160 -> 0 per window), RPL
+  215k vs 212k baseline at comparable wall time (noise-level), and
+  dumped in-race frames render fully textured city + cab. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: re-sample the
+  main thread — `submit_draw`'s untagged hazard flushes and the
+  deferred-copy `wait_backpressure` are the remaining drains.

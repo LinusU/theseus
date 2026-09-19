@@ -2319,8 +2319,11 @@ pub mod IDirect3DDevice7 {
         if lpDestTex == lpSrcTex {
             return DD::OK;
         }
-        // The destination texture's pixels are rewritten below.
-        flush_raster_at(&mut ctx.memory, "load");
+        // The destination texture's pixels are rewritten by the copies
+        // below — `blit_copy` owns the raster-queue hazard itself: the
+        // same-format path defers through `defer_blit` (submit_fill's
+        // span checks order it against queued draws), and the staged
+        // path flushes before touching pixels.
         let (dst_rc, src_rc) = {
             let surfaces = state().surf.borrow();
             (
