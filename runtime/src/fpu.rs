@@ -112,6 +112,7 @@ impl Default for FPU {
 }
 
 impl FPU {
+    #[cold]
     fn exception(_msg: &str) {
         // TODO: modify state bits etc.
         // At least ignoring these may allow programs to make some progress.
@@ -181,15 +182,18 @@ impl FPU {
         self.st_top = (self.st_top + 7) % 8;
     }
 
-    /// Index in self.st for a given ST0, ST1 etc reg.
+    /// Index in self.st for a given ST0, ST1 etc reg. The underflow
+    /// clamp is written `min(7)` so the returned index is provably < 8
+    /// and the `st[]`/`tags[]` access carries no bounds check — same
+    /// semantics as the early-return form (wrapping here instead
+    /// regressed MM2's menu path ~4x).
     #[inline]
     fn st_offset(&self, ofs: usize) -> usize {
         let new = self.st_top + ofs;
         if new >= 8 {
             Self::exception("fpu stack underflow");
-            return 7;
         }
-        new
+        new.min(7)
     }
 
     #[inline]

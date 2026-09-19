@@ -1187,3 +1187,21 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`; 277 tests pass. Next:
   `call32_x86` guest dispatch remains ~the whole main thread;
   rasterize vertex fetch / `submit_draw` merges are the API-side tail.
+- 2026-09-19 FPU `st_offset` clamp is provably in-bounds; wrap variant
+  regressed: What: the hottest generated leaf (~10% of the main thread)
+  is the game's 3x4 transform — every `get`/`set` paid an underflow
+  branch plus an `st[]` bounds panic edge, and `st_top` still reloads
+  after each guest store (the `GuestMem` aliasing problem — a fix needs
+  per-block FPU caching in tc, not runtime). `st_offset` now returns
+  `new.min(7)` so the index is provably < 8 and the array bounds check
+  is gone; `exception` is `#[cold]`. NOTE: a mod-8 wrap (`& 7`) instead
+  of the clamp — matching real x87 addressing — changed observable
+  behavior and ran the idle menu at ~1200/s vs ~5100/s; reverted.
+  Repro: idle-menu flip rate (`RUST_LOG=warn THESEUS_HEADLESS=1
+  THESEUS_RPL_PROBE=1`, no injects, t=35-75s) — min7 4970/4950 vs
+  reverted-baseline 5112/5124, noise-level; disasm shows one cold
+  branch per access instead of branch+panic edge. Change:
+  `runtime/src/fpu.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test runtime, build mm2, whitespace)`. Next: per-block
+  `st_top`/`st` caching in tc codegen (same shape as `GuestMem`), or
+  the remaining `rasterize` verts_raw snapshot copies.
