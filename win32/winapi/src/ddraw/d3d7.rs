@@ -6396,7 +6396,20 @@ fn wait_backpressure() {
             }
         }
         if batch.is_empty() {
-            std::thread::yield_now();
+            // Nothing left to expand: the tail is the submitter draining
+            // READY into the raster queue — usually inside `flush_raster`
+            // rendering classes itself. Claim a free residue class and
+            // render it here instead of yielding: class claiming is a
+            // CAS open to any thread, `pool.mem()` reflects the last
+            // publish, and `None` for `seen` means this claim never
+            // yields to a band job — same contract `drain_queued`'s
+            // MAIN_OWNER claimant uses.
+            let pool = raster_pool();
+            if let Some(s) = claim_class(pool, MAIN_OWNER) {
+                run_class(pool, MAIN_OWNER, s, pool.mem(), None);
+            } else {
+                std::thread::yield_now();
+            }
             continue;
         }
         // Expand outside the lock — holding READY across expansion
