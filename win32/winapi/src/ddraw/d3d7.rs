@@ -1567,6 +1567,7 @@ pub mod IDirect3DDevice7 {
             if !ENV_KNOBS.no_producer {
                 // Dispatch order is submission order — draws expanding
                 // ahead of this job are submitted first by the submitter.
+                wait_backpressure();
                 dispatch_job(
                     &ctx.memory,
                     ProdJob::Cmd(Box::new(cmd), (spans, Vec::new())),
@@ -6271,54 +6272,66 @@ fn rasterize(
     }
     // Backpressure: a pipeline that falls far behind would let the
     // pending backlog grow without bound — wait for it to catch up.
-    // Rather than pure-yielding, steal an unexpanded job and expand it
-    // here: `expand_draw` reads only the job's snapshot, the READY post
-    // mirrors the expander pool's, and the submitter drains in seq
-    // order — so finishing the oldest queued job shortens this wait
-    // directly. When EXPAND_Q is empty the remaining gap is submitter
-    // work only the producer can do, so fall back to yielding.
+    wait_backpressure();
+    dispatch_job(&ctx.memory, ProdJob::Draw(Box::new(pd)));
+}
+
+/// Bound the producer's lead over the submitter: once the pending
+/// backlog reaches `PENDING_CAP`, wait until it drains below the cap
+/// before submitting more. Rather than pure-yielding, steal an
+/// unexpanded job and expand it here: `expand_draw` reads only the job's
+/// snapshot, the READY post mirrors the expander pool's, and the
+/// submitter drains in seq order — so finishing the oldest queued job
+/// shortens this wait directly. When EXPAND_Q is empty the remaining
+/// gap is submitter work only the producer can do, so fall back to
+/// yielding. This must not run on the producer thread (its own in-flight
+/// job is part of the count) or before the pipeline exists.
+fn wait_backpressure() {
     if PEND_SEQ
         .load(Ordering::Relaxed)
         .saturating_sub(PEND_DONE.load(Ordering::Acquire))
-        >= PENDING_CAP
+        < PENDING_CAP
     {
-        let target = PEND_SEQ.load(Ordering::Relaxed) - (PENDING_CAP - 1);
-        while PEND_DONE.load(Ordering::Acquire) < target {
-            if ENV_KNOBS.no_steal {
-                std::thread::yield_now();
-                continue;
-            }
-            // Steal a small batch under one lock and post under another —
-            // per-job lock/notify pairs would convoy against the
-            // submitter this wait is trying to feed.
-            let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::new();
-            {
-                let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
-                while batch.len() < 8 {
-                    let Some(j) = q.pop_front() else { break };
-                    batch.push(j);
-                }
-            }
-            if batch.is_empty() {
-                std::thread::yield_now();
-                continue;
-            }
-            // Expand outside the lock — holding READY across expansion
-            // would stall the submitter for the whole batch's work.
-            let done: Vec<(u64, ReadyJob)> = batch
-                .into_iter()
-                .map(|(seq, pd)| (seq, expand_pd(pd)))
-                .collect();
-            {
-                let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-                for (seq, job) in done {
-                    r.map.insert(seq, job);
-                }
-            }
-            READY_CV.notify_one();
-        }
+        return;
     }
-    dispatch_job(&ctx.memory, ProdJob::Draw(Box::new(pd)));
+    if IS_PRODUCER.with(|c| c.get()) || PIPELINE.get().is_none() {
+        return;
+    }
+    let target = PEND_SEQ.load(Ordering::Relaxed) - (PENDING_CAP - 1);
+    while PEND_DONE.load(Ordering::Acquire) < target {
+        if ENV_KNOBS.no_steal {
+            std::thread::yield_now();
+            continue;
+        }
+        // Steal a small batch under one lock and post under another —
+        // per-job lock/notify pairs would convoy against the submitter
+        // this wait is trying to feed.
+        let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::new();
+        {
+            let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
+            while batch.len() < 8 {
+                let Some(j) = q.pop_front() else { break };
+                batch.push(j);
+            }
+        }
+        if batch.is_empty() {
+            std::thread::yield_now();
+            continue;
+        }
+        // Expand outside the lock — holding READY across expansion
+        // would stall the submitter for the whole batch's work.
+        let done: Vec<(u64, ReadyJob)> = batch
+            .into_iter()
+            .map(|(seq, pd)| (seq, expand_pd(pd)))
+            .collect();
+        {
+            let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
+            for (seq, job) in done {
+                r.map.insert(seq, job);
+            }
+        }
+        READY_CV.notify_one();
+    }
 }
 
 /// A draw whose call-time inputs are fully snapshotted — the device
@@ -6446,6 +6459,11 @@ static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
 /// emulation thread waits for expansion rather than letting the queue
 /// grow without bound. MM2 submits draws in bursts of a few hundred.
 const PENDING_CAP: u64 = 1024;
+/// Max jobs the submitter drains from `READY` before processing them.
+/// Without a bound, a producer that outpaces the submitter keeps `next`
+/// present forever and the drain loop accumulates the whole backlog in
+/// `burst` without ever running the submit/`PEND_DONE` step.
+const SUBMIT_BURST_CAP: usize = 512;
 
 /// Spawn the expander pool and the submitter once. Expanders turn
 /// snapshotted `PendingDraw`s into `DrawCmd`s concurrently — each draw
@@ -6498,6 +6516,16 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                     {
                         let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
+                            // A flood can keep `next` present forever —
+                            // the map always holds the next seq while the
+                            // producer outpaces the submitter. Cap the
+                            // burst so the drain + `PEND_DONE` bumps run
+                            // periodically; an unbounded burst otherwise
+                            // stalls `producer_barrier` waiters (they only
+                            // observe `PEND_DONE`, not `r.next`).
+                            if burst.len() >= SUBMIT_BURST_CAP {
+                                break;
+                            }
                             let next = r.next;
                             match r.map.remove(&next) {
                                 Some(j) => {
@@ -6988,6 +7016,10 @@ fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
         }
         flush_raster(mem);
         push_cmd(mem, cmd);
+        // Both jobs are queued now — nothing is held back. Clear the
+        // flag after the pushes publish: a stale `PENDING_ACTIVE` would
+        // stall every later flush's `!PENDING_ACTIVE` fast-path forever.
+        PENDING_ACTIVE.store(false, Ordering::Release);
         return;
     }
     if let Some(cf) = cmd.fill.as_mut() {
@@ -7046,6 +7078,8 @@ fn submit_fill(mem: &mut Memory, mut cmd: DrawCmd, spans: CmdSpans) {
         push_cmd(mem, p);
     }
     push_cmd(mem, cmd);
+    // Copy-mode commands hold nothing back either — same stale-flag fix.
+    PENDING_ACTIVE.store(false, Ordering::Release);
 }
 
 // Reclaimed `DrawCmd` boxes — the queue allocates and frees one per
@@ -7903,6 +7937,13 @@ pub(crate) fn defer_blit(
     if ENV_KNOBS.no_producer {
         submit_fill(mem, cmd, (vec![w], vec![r]));
     } else {
+        // Cmd jobs skip the Draw path's expansion queue but still count
+        // toward the pending backlog — without backpressure a blit flood
+        // (the menu redraws via thousands of BltFast calls) can race the
+        // guest millions of jobs ahead of the submitter, so a Lock/flip
+        // flush then has to drain the whole backlog while the guest
+        // waits on it.
+        wait_backpressure();
         dispatch_job(mem, ProdJob::Cmd(Box::new(cmd), (vec![w], vec![r])));
     }
     true

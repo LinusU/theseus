@@ -939,3 +939,35 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: audit remaining multi-lock temporaries (none
   found) and the ~3M `BltFast`/`ProdJob::Cmd` menu-glyph flood, which
   still makes every Lock-driven barrier drain the whole backlog.
+- 2026-09-19 raster flush wedge was a stale `PENDING_ACTIVE`, not a
+  flood: What: the post-input `Lock -> flush_raster` stall — main
+  thread spinning `producer_barrier` while raster workers sat idle —
+  traced to `submit_fill` leaving `PENDING_ACTIVE` set with no draw
+  held back. Its hazard and copy paths push the prior pending draw
+  plus the new command and return, but never re-store a `PENDING_DRAW`
+  nor clear the flag — so once a BltFast burst tripped a span hazard
+  (`ready_min=None rlen=0 expandq=0 qlen=0 done==seq act=true`), the
+  flag stayed true forever and every later flush's
+  `PEND_DONE==PEND_SEQ && !PENDING_ACTIVE` fast-path never passed:
+  `producer_barrier` dispatched `Barrier` jobs in a loop that each
+  completed but could never settle `PENDING_ACTIVE`. Fix: clear
+  `PENDING_ACTIVE` on both no-hold-back `submit_fill` returns, after
+  the pushes publish. While there: `SUBMIT_BURST_CAP` (512) bounds the
+  submitter's READY drain — a flood otherwise accumulates the whole
+  backlog in `burst` (observed 1.28M jobs) without ever running the
+  `PEND_DONE` step — and the existing producer backpressure
+  (`PEND_SEQ - PEND_DONE >= PENDING_CAP`) is now shared by the
+  `ProdJob::Cmd` flood paths (`defer_blit`, the Clear fill) via a new
+  `wait_backpressure`, so a blit storm can no longer race the guest
+  ~2M jobs ahead of the submitter. Repro: `RUST_LOG=warn
+  THESEUS_HEADLESS=1 THESEUS_INJECT_VKEY="0x0d@12000"
+  ./target/fast/mm2 game` — the post-Enter `Lock` flush now completes
+  and the guest stays in `Flip`/PeekMessage instead of a 0%-CPU wedge;
+  `Peek` calls continue past t=12000 where they previously stopped,
+  and injected `0x1b` still opens QUIT from the menu. Change:
+  `win32/winapi/src/ddraw/d3d7.rs`. Check: `check.sh: OK (fmt 1 files,
+  clippy+test winapi, build mm2, whitespace)`. Next: injected-input
+  menu navigation to a race is still unverified (open finding,
+  `4704624c`) — the wedge is gone but Enter does not visibly advance
+  the driver-select menu; verify whether that is guest state or a
+  separate pump gap with a display run.
