@@ -1373,7 +1373,7 @@ pub mod IDirect3DDevice7 {
         if dwFlags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) == 0 {
             return DD::OK;
         }
-        let (surface_addr, skip_target) = {
+        let (surface_addr, skip_target, clip) = {
             let devices = d3d_state().devices.borrow();
             let Some(device) = devices.get(&this) else {
                 return DD::ERR_INVALIDPARAMS;
@@ -1386,7 +1386,21 @@ pub mod IDirect3DDevice7 {
             // this thread at draw-call time, so no producer wait is needed
             // to observe it.
             let skip = device.in_scene && device.drew && !ENV_KNOBS.no_clear_skip;
-            (device.render_target, skip)
+            // A D3D7 Clear never writes outside the device's viewport: with
+            // no rect list it covers the whole viewport, and an explicit
+            // list is clipped against it (wined3d derives draw_rect from the
+            // active viewport the same way). MM2 relies on this — the minimap
+            // and loading-band clears run under a sub-viewport and must not
+            // erase the rest of the render target.
+            let clip = device.viewport.map(|v| {
+                (
+                    v.dwX as i32,
+                    v.dwY as i32,
+                    v.dwX.saturating_add(v.dwWidth) as i32,
+                    v.dwY.saturating_add(v.dwHeight) as i32,
+                )
+            });
+            (device.render_target, skip, clip)
         };
         log::debug!(
             "Clear: dev={this:#x} rt={surface_addr:#x} flags={dwFlags:#x} count={dwCount} rects={lpRects:#x} color={dwColor:#x} z={:#x} skip={}",
@@ -1423,6 +1437,13 @@ pub mod IDirect3DDevice7 {
         } else {
             Vec::new()
         };
+        // Resolve the pixel regions this Clear covers. With no rect list
+        // the region is the active viewport — the whole surface when no
+        // viewport is set; an explicit list is clipped against it.
+        let regions = clear_regions(&rects, clip);
+        if regions.is_empty() {
+            return DD::OK;
+        }
         // Collect the (surface, fill) pairs this Clear applies. They land
         // either as one queued fill command — ordered between the draws
         // already submitted and the ones still coming — or immediately
@@ -1514,21 +1535,33 @@ pub mod IDirect3DDevice7 {
             // Defer the fill into the raster queue: per-class row order
             // places it after the draws already queued and before the
             // ones still coming, so the guest keeps running instead of
-            // stalling here on a full drain.
+            // stalling here on a full drain. Each region becomes a
+            // row-band job clipped to the surface.
             let mut jobs = Vec::with_capacity(fills.len());
             for (s, mode) in &fills {
                 let mut surf = s.borrow_mut();
                 let Some(addr) = surf.lock(&mut ctx.memory) else {
                     continue;
                 };
-                jobs.push(FillJob {
-                    addr,
-                    pitch: surf.width * surf.bytes_per_pixel,
-                    row_bytes: surf.width * surf.bytes_per_pixel,
-                    rows: surf.height,
-                    row0: 0,
-                    mode: *mode,
-                });
+                let bpp = surf.bytes_per_pixel;
+                let pitch = surf.width * bpp;
+                for &(x1, y1, x2, y2) in &regions {
+                    let left = x1.clamp(0, surf.width as i32);
+                    let right = x2.clamp(0, surf.width as i32);
+                    let top = y1.clamp(0, surf.height as i32);
+                    let bottom = y2.clamp(0, surf.height as i32);
+                    if right <= left || bottom <= top {
+                        continue;
+                    }
+                    jobs.push(FillJob {
+                        addr: addr + top as u32 * pitch + left as u32 * bpp,
+                        pitch,
+                        row_bytes: (right - left) as u32 * bpp,
+                        rows: (bottom - top) as u32,
+                        row0: top as u32,
+                        mode: *mode,
+                    });
+                }
             }
             if jobs.is_empty() {
                 return DD::OK;
@@ -1541,7 +1574,7 @@ pub mod IDirect3DDevice7 {
                 .iter()
                 .map(|j| j.addr..j.addr.saturating_add(j.rows * j.pitch))
                 .collect();
-            let max_rows = jobs.iter().map(|j| j.rows).max().unwrap_or(0);
+            let max_rows = jobs.iter().map(|j| j.row0 + j.rows).max().unwrap_or(0);
             let cmd = DrawCmd {
                 prim: 0,
                 fvf: 0,
@@ -1581,7 +1614,7 @@ pub mod IDirect3DDevice7 {
         // (and the flush publishes their drew_since_clear flags).
         flush_raster_at(&mut ctx.memory, "clear");
         for (s, mode) in &fills {
-            clear_fill(ctx, s, &rects, *mode);
+            clear_fill(ctx, s, &regions, *mode);
         }
         DD::OK
     }
@@ -3381,6 +3414,30 @@ fn depth_to_field(z: f32, mask: u32) -> u32 {
     let shift = mask.trailing_zeros();
     let max = (mask >> shift) as f64;
     ((((z.clamp(0.0, 1.0) as f64) * max) as u64) << shift) as u32
+}
+
+/// Resolve a `Clear`'s pixel regions from its rect list and the device's
+/// active viewport (as `Some((x1, y1, x2, y2))` pixel-space, or `None`
+/// when unset). D3D7 scopes a clear to the viewport: no rect list covers
+/// the whole viewport, and explicit rects are intersected with it. Empty
+/// results mean the clear writes nothing.
+fn clear_regions(
+    rects: &[(i32, i32, i32, i32)],
+    clip: Option<(i32, i32, i32, i32)>,
+) -> Vec<(i32, i32, i32, i32)> {
+    if rects.is_empty() {
+        return vec![clip.unwrap_or((0, 0, i32::MAX, i32::MAX))];
+    }
+    rects
+        .iter()
+        .filter_map(|&(x1, y1, x2, y2)| {
+            let r = match clip {
+                Some(c) => (x1.max(c.0), y1.max(c.1), x2.min(c.2), y2.min(c.3)),
+                None => (x1, y1, x2, y2),
+            };
+            (r.2 > r.0 && r.3 > r.1).then_some(r)
+        })
+        .collect()
 }
 
 /// Fill `surf` over `rects` (empty = whole surface) with `mode` — the
@@ -9116,6 +9173,25 @@ mod tests {
             clip_segment_t(-10.0, -10.0, 30.0, 30.0, 19.0, 19.0),
             Some((0.25, 0.725))
         );
+    }
+
+    #[test]
+    fn clear_regions_scope_to_the_viewport() {
+        // No rect list clears the whole viewport; no viewport means the
+        // whole surface (the sentinel is clamped by the fill path).
+        let vp = Some((32i32, 55i32, 639i32, 247i32));
+        assert_eq!(clear_regions(&[], vp), vec![(32, 55, 639, 247)]);
+        assert_eq!(clear_regions(&[], None), vec![(0, 0, i32::MAX, i32::MAX)]);
+        // Explicit rects are intersected with the viewport.
+        let rects = [(0, 0, 640, 480), (600, 300, 640, 480)];
+        assert_eq!(
+            clear_regions(&rects, Some((499, 360, 623, 470))),
+            vec![(499, 360, 623, 470), (600, 360, 623, 470)]
+        );
+        // Rects fully outside the viewport clear nothing at all.
+        assert!(clear_regions(&[(0, 0, 100, 100)], Some((499, 360, 623, 470))).is_empty());
+        // Without a viewport, explicit rects pass through untouched.
+        assert_eq!(clear_regions(&rects, None), rects.to_vec());
     }
 
     #[test]

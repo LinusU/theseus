@@ -1028,3 +1028,30 @@ Suspects worth a look when the backlog is otherwise blocked:
   whitespace)`. Next: live-display confirmation that a heavy London
   race no longer flashes sky; the deferred copy now presents ~1
   frame behind (defer_take takes the newest ready stage).
+- 2026-09-19 Clear was not viewport-scoped: What: `IDirect3DDevice7::
+  Clear(count=0)` filled the WHOLE render target + z-buffer instead of
+  the active viewport — D3D7 scopes every clear to the viewport
+  (wined3d derives `draw_rect` from it; explicit rects are
+  intersected too). The game relies on this: traced `SetViewport`
+  shows three live viewports — main `640x480`, minimap
+  `124x110@499,360`, loading band `607x192@32,55` — and Clear runs
+  under each (~140k loading-band + ~5.7k minimap clears per run).
+  The per-frame sequence is `VP main -> Clear -> VP minimap ->
+  Clear(skip=zbuf) -> draws -> flip`, so the minimap's mid-scene
+  depth refresh was wiping the full zbuf — masked only because the
+  world pass had already emitted its pixels and nothing later
+  z-tests world depth. Now `clear_regions` resolves the coverage
+  (viewport rect, or whole surface when no viewport is set) and both
+  paths honor it: the deferred fill builds a row-band FillJob per
+  region (`row0`/`row_bytes`/`rows` scoped), the immediate path fills
+  the clipped rects; empty result = no clear. Repro: `RUST_LOG=debug
+  THESEUS_HEADLESS=1 THESEUS_INJECT_VKEY=... ./target/fast/mm2 game`
+  -> Clear-by-viewport histogram showed `(32,55,607,192)`x140647,
+  `(0,0,640,480)`x5758, `(499,360,124,110)`x5757. Verify: London
+  Blitz run, 377 dumped frames — menus, in-race world, minimap, HUD
+  all render; zero >50% single-color frames. Change:
+  `win32/winapi/src/ddraw/d3d7.rs` (+`clear_regions`, unit test).
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`; 276 tests pass. Next: `ulock_*`/`vpcab_desc`/
+  `ama_rank_desc` nodeGetBitmap misses verified absent from all 4
+  archives — authentic content gap, not a Theseus bug.
