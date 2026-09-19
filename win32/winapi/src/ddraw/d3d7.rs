@@ -10,7 +10,9 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 use runtime::*;
@@ -6410,6 +6412,7 @@ fn steal_expand_batch() -> bool {
             let Some(j) = q.pop_front() else { break };
             batch.push(j);
         }
+        EXPAND_LEN.fetch_sub(batch.len() as u64, Ordering::Relaxed);
     }
     if batch.is_empty() {
         return false;
@@ -6420,13 +6423,9 @@ fn steal_expand_batch() -> bool {
         .into_iter()
         .map(|(seq, pd)| (seq, expand_pd(pd)))
         .collect();
-    {
-        let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-        for (seq, job) in done {
-            r.map.insert(seq, job);
-        }
+    for (seq, job) in done {
+        ready_post(seq, job);
     }
-    READY_CV.notify_one();
     true
 }
 
@@ -6488,21 +6487,50 @@ enum ReadyJob {
 }
 
 /// Ordered completion feed shared by the expander pool and the
-/// dispatcher. `map` holds jobs whose seq has been posted but not yet
-/// submitted; the submitter drains it strictly in seq order, so pending
-/// merges and hazard checks see the same order the emulation thread
-/// dispatched.
-struct ReadyMap {
-    /// Seq of the next job the submitter should run.
-    next: u64,
-    map: std::collections::BTreeMap<u64, ReadyJob>,
+/// dispatcher. `READY_RING[seq % READY_CAP]` holds the job whose seq has
+/// been posted but not yet submitted; the submitter consumes strictly in
+/// seq order, so pending merges and hazard checks see the same order the
+/// emulation thread dispatched. The seq window in flight is bounded by
+/// `PENDING_CAP` + `SUBMIT_BURST_CAP` — far below `READY_CAP` — so a
+/// slot's previous occupant is always consumed before the seq wraps back
+/// to it. Posters pay one atomic store; the mutex is only the condvar's
+/// lost-wakeup pairing, taken on the signal path when a waiter exists.
+struct ReadySlot {
+    job: AtomicPtr<ReadyJob>,
 }
 
-static READY: Mutex<ReadyMap> = Mutex::new(ReadyMap {
-    next: 0,
-    map: std::collections::BTreeMap::new(),
+static READY_RING: LazyLock<Box<[ReadySlot]>> = LazyLock::new(|| {
+    (0..READY_CAP)
+        .map(|_| ReadySlot {
+            job: AtomicPtr::new(std::ptr::null_mut()),
+        })
+        .collect()
 });
+const READY_CAP: usize = 4096;
+
+static READY: Mutex<()> = Mutex::new(());
 static READY_CV: Condvar = Condvar::new();
+/// Submitter waiters on `READY_CV` — incremented under `READY` before
+/// `wait` so a poster that saw the lock released knows a signal is
+/// needed. Gates the notify: dispatching into an awake pipeline pays
+/// no futex syscall (the wait-side ordering mirrors `parked_n`).
+static READY_WAITING: AtomicU32 = AtomicU32::new(0);
+
+/// Post a finished job into the ring at its dispatch seq. Lock-free —
+/// the slot is owned by this seq per the `PENDING_CAP` window, and the
+/// `Release` store publishes the job contents to the submitter's
+/// `Acquire` load.
+fn ready_post(seq: u64, job: ReadyJob) {
+    let slot = &READY_RING[(seq % READY_CAP as u64) as usize];
+    slot.job
+        .store(Box::into_raw(Box::new(job)), Ordering::Release);
+    if READY_WAITING.load(Ordering::Relaxed) != 0 {
+        // The lock orders the signal after the waiter's sleep — the
+        // waiter re-checks the slot under the same lock.
+        let _g = READY.lock().unwrap_or_else(|e| e.into_inner());
+        READY_CV.notify_one();
+    }
+}
 
 /// Recycled `(verts_idx, verts_raw)` buffers from retired PendingDraws.
 /// The emulation thread pops a pair per draw and the expander returns it
@@ -6524,6 +6552,17 @@ thread_local! {
 static EXPAND_Q: Mutex<std::collections::VecDeque<(u64, Box<PendingDraw>)>> =
     Mutex::new(std::collections::VecDeque::new());
 static EXPAND_CV: Condvar = Condvar::new();
+/// Expander waiters on `EXPAND_CV` — same no-lost-wakeup contract as
+/// `READY_WAITING`: set under `EXPAND_Q` before `wait`.
+static EXPAND_WAITING: AtomicU32 = AtomicU32::new(0);
+/// Items held in `EXPAND_Q` — the expanders' spin hint, maintained
+/// under `EXPAND_Q` like `READY_LEN`.
+static EXPAND_LEN: AtomicU64 = AtomicU64::new(0);
+/// Spin iterations a consumer runs before parking — during a draw
+/// burst the queue refills in microseconds, so a short atomic-read
+/// spin replaces most sleep+signal cycles. Past the budget (menus,
+/// loads) the thread parks on the condvar as before.
+const QUEUE_SPIN: u32 = 4096;
 
 /// Jobs dispatched / jobs fully submitted. The pair counts in-flight
 /// work for `producer_barrier` and backpressure.
@@ -6578,6 +6617,14 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                         // ~33k draws/s a lock handoff per job turns the
                         // pool into a futex convoy.
                         let mut batch: Vec<(u64, Box<PendingDraw>)> = Vec::with_capacity(8);
+                        // Spin on the length hint first — a burst refill
+                        // lands in microseconds, and staying off the
+                        // mutex keeps it free for the producer's push.
+                        let mut spins = 0u32;
+                        while EXPAND_LEN.load(Ordering::Relaxed) == 0 && spins < QUEUE_SPIN {
+                            spins += 1;
+                            std::hint::spin_loop();
+                        }
                         {
                             let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
@@ -6585,10 +6632,16 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                                     let Some(j) = q.pop_front() else { break };
                                     batch.push(j);
                                 }
+                                EXPAND_LEN.fetch_sub(batch.len() as u64, Ordering::Relaxed);
                                 if !batch.is_empty() {
                                     break;
                                 }
+                                EXPAND_WAITING.fetch_add(1, Ordering::Relaxed);
                                 q = EXPAND_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                                EXPAND_WAITING.fetch_sub(1, Ordering::Relaxed);
+                                // A wake that found nothing (stolen or
+                                // spurious) re-parks: the fetch_sub above
+                                // already ran, so LEN is honest here.
                             }
                         }
                         for (seq, pd) in batch {
@@ -6608,32 +6661,53 @@ fn pipeline(mem_bytes: usize, mem_len: usize) {
                     std::slice::from_raw_parts_mut(mem_bytes as *mut u8, mem_len)
                 });
                 let mut burst: Vec<ReadyJob> = Vec::new();
+                let mut next = 0u64;
                 loop {
-                    {
-                        let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            // A flood can keep `next` present forever —
-                            // the map always holds the next seq while the
-                            // producer outpaces the submitter. Cap the
-                            // burst so the drain + `PEND_DONE` bumps run
-                            // periodically; an unbounded burst otherwise
-                            // stalls `producer_barrier` waiters (they only
-                            // observe `PEND_DONE`, not `r.next`).
-                            if burst.len() >= SUBMIT_BURST_CAP {
+                    loop {
+                        // A flood can keep `next` present forever — the
+                        // ring always holds the next seq while the
+                        // producer outpaces the submitter. Cap the burst
+                        // so `PEND_DONE` bumps run periodically; an
+                        // unbounded burst otherwise stalls
+                        // `producer_barrier` waiters (they only observe
+                        // `PEND_DONE`, not `next`).
+                        if burst.len() >= SUBMIT_BURST_CAP {
+                            break;
+                        }
+                        let slot = &READY_RING[(next % READY_CAP as u64) as usize];
+                        let mut p = slot.job.load(Ordering::Acquire);
+                        if p.is_null() {
+                            if !burst.is_empty() {
                                 break;
                             }
-                            let next = r.next;
-                            match r.map.remove(&next) {
-                                Some(j) => {
-                                    r.next += 1;
-                                    burst.push(j);
+                            // Spin on the slot itself — a burst refill
+                            // lands in microseconds, no lock at all.
+                            let mut spins = 0u32;
+                            while p.is_null() && spins < QUEUE_SPIN {
+                                spins += 1;
+                                std::hint::spin_loop();
+                                p = slot.job.load(Ordering::Acquire);
+                            }
+                            while p.is_null() {
+                                // Park via the pairing lock: the poster
+                                // signals under it, so its store is
+                                // ordered before this re-check.
+                                let mut g = READY.lock().unwrap_or_else(|e| e.into_inner());
+                                READY_WAITING.fetch_add(1, Ordering::Relaxed);
+                                p = slot.job.load(Ordering::Acquire);
+                                while p.is_null() {
+                                    g = READY_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+                                    p = slot.job.load(Ordering::Acquire);
                                 }
-                                None if burst.is_empty() => {
-                                    r = READY_CV.wait(r).unwrap_or_else(|e| e.into_inner());
-                                }
-                                None => break,
+                                READY_WAITING.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
+                        slot.job.store(std::ptr::null_mut(), Ordering::Relaxed);
+                        // SAFETY: the slot was posted with
+                        // `Box::into_raw` and is consumed exactly once —
+                        // the seq window can't wrap before the consume.
+                        burst.push(*unsafe { Box::from_raw(p) });
+                        next += 1;
                     }
                     for job in burst.drain(..) {
                         let t0 = std::time::Instant::now();
@@ -6679,11 +6753,7 @@ fn expand_and_post(seq: u64, pd: Box<PendingDraw>) {
     // Expand BEFORE taking READY — expansion can lock PD_VECS and run long,
     // and holding READY across it starves the submitter for the whole batch.
     let job = expand_pd(pd);
-    {
-        let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-        r.map.insert(seq, job);
-    }
-    READY_CV.notify_one();
+    ready_post(seq, job);
 }
 
 /// Dispatch a job into the pipeline in submission order. The seq is
@@ -6694,23 +6764,20 @@ fn dispatch_job(mem: &Memory, job: ProdJob) -> u64 {
     let seq = PEND_SEQ.fetch_add(1, Ordering::Release);
     match job {
         ProdJob::Draw(pd) => {
-            EXPAND_Q
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back((seq, pd));
-            EXPAND_CV.notify_one();
+            {
+                let mut q = EXPAND_Q.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back((seq, pd));
+                EXPAND_LEN.fetch_add(1, Ordering::Relaxed);
+            }
+            if EXPAND_WAITING.load(Ordering::Relaxed) != 0 {
+                EXPAND_CV.notify_one();
+            }
         }
         ProdJob::Cmd(cmd, spans) => {
-            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
-            ready.map.insert(seq, ReadyJob::Fill(*cmd, spans));
-            drop(ready);
-            READY_CV.notify_one();
+            ready_post(seq, ReadyJob::Fill(*cmd, spans));
         }
         ProdJob::Barrier => {
-            let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-            r.map.insert(seq, ReadyJob::Barrier);
-            drop(r);
-            READY_CV.notify_one();
+            ready_post(seq, ReadyJob::Barrier);
         }
     }
     seq
@@ -9623,6 +9690,7 @@ mod tests {
                     priority: 0,
                     max_lod: 0,
                     rgba_scratch: Vec::new(),
+                    present_scratch: Vec::new(),
                 })),
             );
         }

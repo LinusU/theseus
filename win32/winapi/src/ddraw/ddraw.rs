@@ -263,6 +263,7 @@ impl DirectDraw {
             priority: 0,
             max_lod: 0,
             rgba_scratch: Vec::new(),
+            present_scratch: Vec::new(),
         }));
         // TODO: move surf to ddraw
         state().surf.borrow_mut().insert(addr, surf.clone());
@@ -363,6 +364,10 @@ pub struct Surface {
     /// Reusable RGBA conversion buffer for `to_rgba` — a fresh multi-MB
     /// allocation every frame would pay mmap/page-fault costs per call.
     pub rgba_scratch: Vec<u8>,
+    /// Reusable raw-frame copy for the deferred present: the stage
+    /// buffer is memcpy'd under a brief lock so the conversion and
+    /// host upload don't hold it against `render_copy` claimants.
+    pub present_scratch: Vec<u8>,
 }
 
 /// Global flip counter — `Surface::present` reads it to suppress staged
@@ -992,10 +997,19 @@ impl Surface {
             deferred =
                 crate::ddraw::d3d7::defer_flip_copy(mem, addr, row_bytes, row_bytes, h, flip_n);
             if deferred && let Some((stage, _)) = crate::ddraw::d3d7::defer_take(row_bytes, h) {
-                let buf = stage.buf.lock().unwrap_or_else(|e| e.into_inner());
-                let src: &[u8] = unsafe {
-                    &*(buf.as_slice() as *const [std::sync::atomic::AtomicU8] as *const [u8])
-                };
+                // Snapshot the stage under a short lock: converting and
+                // uploading while it is held stalls every `render_copy`
+                // claimant on a recycled slot for the whole present.
+                let mut staged = std::mem::take(&mut back.present_scratch);
+                {
+                    let buf = stage.buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let raw: &[u8] = unsafe {
+                        &*(buf.as_slice() as *const [std::sync::atomic::AtomicU8] as *const [u8])
+                    };
+                    staged.clear();
+                    staged.extend_from_slice(raw);
+                }
+                let src = &staged[..];
                 // THESEUS_STAGE_DUMP=<path> writes the staged 16bpp frame
                 // as a PPM once (THESEUS_STAGE_DUMP_AT, default flip 0)
                 // — what the deferred path actually presents.
@@ -1020,6 +1034,7 @@ impl Surface {
                     window.borrow_mut().host.render(texture);
                 }
                 back.rgba_scratch = scratch;
+                back.present_scratch = staged;
             }
         }
         if !deferred {
@@ -2846,6 +2861,7 @@ mod tests {
             priority: 0,
             max_lod: 0,
             rgba_scratch: Vec::new(),
+            present_scratch: Vec::new(),
         }
     }
 

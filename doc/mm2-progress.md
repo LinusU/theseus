@@ -1150,3 +1150,24 @@ Suspects worth a look when the backlog is otherwise blocked:
   clippy+test winapi, build mm2, whitespace)`. Next: re-sample the
   main thread — `submit_draw`'s untagged hazard flushes and the
   deferred-copy `wait_backpressure` are the remaining drains.
+- 2026-09-19 present snapshot + lock-free ordered READY ring: What: (a)
+  the deferred-present path held `Stage.buf` across the RGBA convert +
+  SDL upload + `host.render`, so `render_copy` claimants stalled behind
+  the presenter; it now copies the staged frame into a surface-owned
+  `present_scratch` under a short lock and converts/uploads after
+  release. (b) `READY`'s BTreeMap+mutex is now `READY_RING` — dense
+  seqs index `READY_CAP` slots (`seq % CAP`); `wait_backpressure`
+  bounds the in-flight window below the cap, so posters pay one atomic
+  store and the submitter consumes strictly in seq order with no lock.
+  The mutex survives only as the condvar's lost-wakeup pairing, taken
+  on the signal path when `READY_WAITING`/`EXPAND_WAITING` (gated
+  waiter counters) say someone's asleep. (c) consumers spin on the
+  lock-free `EXPAND_LEN` hint / the ring slot itself before parking —
+  no lock traffic while idle. Repro: scripted SF cruise 100s A/B ->
+  RPL 21240/21000 vs 19920 baseline (+~6%); dumped in-race frames
+  render the textured city + cab + crash text correctly; `dispatch_job`
+  READY-path lock waits gone, remaining waits are `EXPAND_Q`.
+  Change: `win32/winapi/src/ddraw/{ddraw,d3d7}.rs`. Check: `check.sh: OK
+  (fmt 2 files, clippy+test winapi, build mm2, whitespace)`; 277 tests
+  pass. Next: `EXPAND_Q` still convoys (producer push vs batch pop);
+  `call32_x86` remains the main-thread majority.
