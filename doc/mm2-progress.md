@@ -915,3 +915,27 @@ Suspects worth a look when the backlog is otherwise blocked:
   Next: `flip` fallback drains (~750x/5s) when the deferred-present
   stage ring falls behind the deeper queue; guest call32_x86 remains
   the main-thread majority.
+- 2026-09-19 post-Enter raster wedge was self-inflicted diagnostics:
+  What: the "post-Enter stall" — main parked in `producer_barrier`
+  while the submitter starved on a permanently-held `READY` — traced
+  to the session's own `barrier stuck`/`flush loop` debug `eprintln!`s,
+  which locked `READY` twice inside one macro; the arg temporaries live
+  to the end of the statement, so the second `READY.lock()` deadlocked
+  on the first, freezing the ordered consumer exactly when the
+  transition's Lock barrier waited longest (~1M spins). Removed all
+  session instrumentation (watchdog, site tags, dispatch counters,
+  BltFast/Lock flood logs) and kept one real fix: `expand_and_post`
+  now runs `expand_pd` BEFORE taking `READY`, so expansion (which can
+  lock `PD_VECS` and run long) no longer starves the submitter.
+  Repro: `RUST_LOG=warn THESEUS_HEADLESS=1
+  THESEUS_INJECT_VKEY="0x0d@12000,0x0d@17000"` — the Enter transition
+  now completes deterministically (`City = London`, `JoinLobbySession`,
+  `Just before GameLoop`, correct rendered menu) where it wedged
+  before; two runs plus a 130s idle soak, no freeze. Injected menu
+  navigation to a race remains unverified — the injected-input
+  non-navigation is the known open finding (commit 4704624c), not a
+  regression here. Change: `win32/winapi/src/ddraw/d3d7.rs`.
+  Check: `check.sh: OK (fmt 1 files, clippy+test winapi, build mm2,
+  whitespace)`. Next: audit remaining multi-lock temporaries (none
+  found) and the ~3M `BltFast`/`ProdJob::Cmd` menu-glyph flood, which
+  still makes every Lock-driven barrier drain the whole backlog.

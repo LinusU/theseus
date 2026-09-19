@@ -6552,9 +6552,12 @@ fn expand_pd(pd: Box<PendingDraw>) -> ReadyJob {
 /// the smallest missing seq, so batching inserts would stall it for a
 /// whole batch's expansion time.
 fn expand_and_post(seq: u64, pd: Box<PendingDraw>) {
+    // Expand BEFORE taking READY — expansion can lock PD_VECS and run long,
+    // and holding READY across it starves the submitter for the whole batch.
+    let job = expand_pd(pd);
     {
         let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
-        r.map.insert(seq, expand_pd(pd));
+        r.map.insert(seq, job);
     }
     READY_CV.notify_one();
 }
