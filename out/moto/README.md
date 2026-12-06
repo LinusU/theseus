@@ -371,8 +371,16 @@ scaled by the focal length, so the position is `320 + x/z`, `240 - y/z`
 again without rounding. The hook uses that only when the entry's integers
 are the vertex's own and it is less than a pixel from them, which leaves
 alone vertices placed another way and 2D ones sharing a 1/z. About two
-thirds of the attract demo's vertices move. `MOTO_PIXEL_SNAP=1` turns it
-off.
+thirds of the attract demo's vertices move.
+
+It is off by default, `MOTO_SUBPIXEL=1` turns it on. The game's rounding
+also hides gaps in its own geometry: where a section's corner lands partway
+along its neighbour's edge, only rounding makes the two edges meet. With
+true positions, hairlines of sky and sea show across the road at section
+boundaries (seen on ILE01). Matching vertices to entries more carefully
+did not help; corrections are under half a pixel and consistent within a
+frame. The real fix is projecting at the window's resolution (0x4995a0 and
+the clip bounds above), so rounding stays but steps are one real pixel.
 
 Found by counting how many vertices arrived with integer coordinates (all
 of them), then logging the return addresses of `IDirect3DExecuteBuffer::Lock`

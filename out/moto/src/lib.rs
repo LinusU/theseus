@@ -14,17 +14,19 @@ pub fn main() {
     if !low_poly_bikes() {
         full_detail_bikes(&mut ctx.memory);
     }
-    if !pixel_snap() {
+    if subpixel() {
         winapi::ddraw::set_vertex_hook(subpixel_vertices);
     }
     winapi::start(&mut ctx, exe);
 }
 
-/// MOTO_PIXEL_SNAP=1: draw vertices at whole pixels of the game's 640x480,
-/// as the game does itself.
-fn pixel_snap() -> bool {
+/// MOTO_SUBPIXEL=1: draw vertices where they project to rather than at whole
+/// pixels of the game's 640x480. It removes the jitter at high resolutions,
+/// but opens hairline gaps between polygons whose edges the game's rounding
+/// closed, so it is off by default.
+fn subpixel() -> bool {
     #[cfg(not(target_family = "wasm"))]
-    return std::env::var("MOTO_PIXEL_SNAP").is_ok_and(|v| !v.is_empty() && v != "0");
+    return std::env::var("MOTO_SUBPIXEL").is_ok_and(|v| !v.is_empty() && v != "0");
     #[cfg(target_family = "wasm")]
     false
 }
