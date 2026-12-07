@@ -181,7 +181,21 @@ pub fn mmioOpenW(ctx: &mut Context, filename: u32, info: u32, flags: u32) -> u32
     mmio_open(ctx, name.as_deref(), info, flags)
 }
 
+fn read_info(memory: &Memory, addr: u32) -> Option<MMIOINFO> {
+    if addr < 0x1000 {
+        return None;
+    }
+    let start = addr as usize;
+    MMIOINFO::read_from_bytes(
+        memory
+            .bytes
+            .get(start..start.checked_add(size_of::<MMIOINFO>())?)?,
+    )
+    .ok()
+}
+
 fn mmio_open(ctx: &mut Context, name: Option<&str>, info: u32, flags: u32) -> u32 {
+    let record = read_info(&ctx.memory, info);
     let data = if flags & 3 != 0 {
         None
     } else if let Some(name) = name {
@@ -193,11 +207,7 @@ fn mmio_open(ctx: &mut Context, name: Option<&str>, info: u32, flags: u32) -> u3
             }
         }
     } else {
-        let end = (info as usize).saturating_add(size_of::<MMIOINFO>());
-        ctx.memory
-            .bytes
-            .get(info as usize..end)
-            .and_then(|bytes| MMIOINFO::read_from_bytes(bytes).ok())
+        record
             .filter(|info| {
                 info.fccIOProc == FOURCC_MEM && info.pIOProc == 0 && info.pchBuffer >= 0x1000
             })
@@ -208,10 +218,7 @@ fn mmio_open(ctx: &mut Context, name: Option<&str>, info: u32, flags: u32) -> u3
             })
     };
 
-    if info >= 0x1000
-        && (info as usize).saturating_add(size_of::<MMIOINFO>()) <= ctx.memory.bytes.len()
-    {
-        let mut record = ctx.memory.read::<MMIOINFO>(info);
+    if let Some(mut record) = record {
         record.wErrorRet = if data.is_some() {
             MMSYSERR_NOERROR
         } else {
@@ -384,10 +391,9 @@ pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
     let Some((buffer, pos, len)) = ensure_buffer(ctx, hmmio) else {
         return MMIOERR_CANNOTOPEN;
     };
-    let Ok(info) = <MMIOINFO>::mut_from_prefix(&mut ctx.memory[lpmmioinfo..]) else {
+    let Some(mut info) = read_info(&ctx.memory, lpmmioinfo) else {
         return MMIOERR_CANNOTOPEN;
     };
-    let info = info.0;
     // MMIO_DIRTY is for writing, which we don't support; report a plain
     // readable buffer covering the whole file.
     info.dwFlags = 0;
@@ -401,13 +407,14 @@ pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
     info.lBufOffset = 0;
     info.lDiskOffset = len;
     info.hmmio = hmmio;
+    ctx.memory.write(lpmmioinfo, info);
     MMSYSERR_NOERROR
 }
 
 /// Take back the file position the caller advanced through pchNext.
 #[win32_derive::dllexport]
 pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
-    let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
+    let Some(info) = read_info(&ctx.memory, lpmmioinfo) else {
         return MMIOERR_CANNOTOPEN;
     };
     let (next, buffer) = (info.pchNext, info.pchBuffer);
@@ -426,7 +433,7 @@ pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
     let Some((buffer, _, len)) = ensure_buffer(ctx, hmmio) else {
         return MMIOERR_CANNOTOPEN;
     };
-    let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
+    let Some(mut info) = read_info(&ctx.memory, lpmmioinfo) else {
         return MMIOERR_CANNOTOPEN;
     };
     let pos = info.pchNext.saturating_sub(buffer).min(len);
@@ -438,11 +445,8 @@ pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
         file.pos = pos as usize;
     }
 
-    let Ok(info) = <MMIOINFO>::mut_from_prefix(&mut ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
-    };
-    let info = info.0;
     info.pchNext = buffer + pos;
     info.pchEndRead = buffer + len;
+    ctx.memory.write(lpmmioinfo, info);
     MMSYSERR_NOERROR
 }
