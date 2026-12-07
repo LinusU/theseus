@@ -201,6 +201,22 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_reg(0, format!("{}.abs()", self.fpu_get_reg(0))));
             }
 
+            Frndint => {
+                self.line(
+                    self.fpu_set_reg(0, format!("ctx.cpu.fpu.round({})", self.fpu_get_reg(0))),
+                );
+            }
+            F2xm1 => {
+                self.line(self.fpu_set_reg(
+                    0,
+                    format!(
+                        "({} * std::f64::consts::LN_2).exp_m1()",
+                        self.fpu_get_reg(0)
+                    ),
+                ));
+            }
+            Fscale => self.line("ctx.cpu.fpu.scale();"),
+
             Fsin => {
                 self.line(self.fpu_set_reg(0, format!("{}.sin()", self.fpu_get_reg(0))));
             }

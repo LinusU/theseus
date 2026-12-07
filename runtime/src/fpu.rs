@@ -19,8 +19,8 @@ pub struct FPU {
     /// The result of the last fcom, used to generate the status word.
     /// None is unordered: one of the operands was a NaN.
     pub cmp: Option<std::cmp::Ordering>,
-    /// Control word, as managed by fldcw/fnstcw. We only round-trip the value;
-    /// precision/rounding control bits are not honored.
+    /// Control word, as managed by fldcw/fnstcw. Explicit rounding operations
+    /// use its rounding control field.
     pub control: u16,
 }
 
@@ -117,9 +117,23 @@ impl FPU {
     }
 
     pub fn round(&self, val: f64) -> f64 {
-        // TODO: rounding modes?
-        // This implements default rounding mode of round towards even.
-        val.round_ties_even()
+        match (self.control >> 10) & 3 {
+            0 => val.round_ties_even(),
+            1 => val.floor(),
+            2 => val.ceil(),
+            _ => val.trunc(),
+        }
+    }
+
+    pub fn scale(&mut self) {
+        let value = self.get(0);
+        let exponent = self.get(1);
+        let scaled = if exponent.is_finite() {
+            libm::scalbn(value, exponent as i32)
+        } else {
+            value * exponent.exp2()
+        };
+        self.set(0, scaled);
     }
 }
 

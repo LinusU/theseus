@@ -946,6 +946,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "libm",
  "log",
  "num-traits",
  "schemars",
