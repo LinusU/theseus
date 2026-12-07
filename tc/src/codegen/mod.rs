@@ -92,7 +92,7 @@ impl<'a> CodeGen<'a> {
         if instr.memory_index() != None {
             if instr.memory_index_scale() != 1 {
                 expr.push(format!(
-                    "({}*{})",
+                    "{}.wrapping_mul({})",
                     get_reg(instr.memory_index()),
                     instr.memory_index_scale()
                 ));
