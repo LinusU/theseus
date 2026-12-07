@@ -329,6 +329,29 @@ pub fn GetSystemInfo(ctx: &mut Context, info: Ptr<[u32; 9]>) {
 }
 
 #[win32_derive::dllexport]
+pub fn GlobalMemoryStatus(ctx: &mut Context, info: Ptr<[u32; 8]>) {
+    // Guest RAM and the address space share one backing allocation. There is
+    // no guest paging file, so the same capacity also limits commitment.
+    let capacity = ctx.memory.bytes.len() as u32;
+    let occupied = lock()
+        .mappings
+        .vec()
+        .iter()
+        .map(|mapping| capacity.saturating_sub(mapping.addr).min(mapping.size))
+        .sum::<u32>();
+    let available = capacity.saturating_sub(occupied);
+    let load = (u64::from(occupied) * 100)
+        .checked_div(u64::from(capacity))
+        .unwrap_or(0) as u32;
+    let _ = info.write(
+        &mut ctx.memory,
+        [
+            32, load, capacity, available, capacity, available, capacity, available,
+        ],
+    );
+}
+
+#[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
     _lpAddress: Ptr<()>,
