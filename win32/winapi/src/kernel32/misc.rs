@@ -176,8 +176,10 @@ pub fn VirtualFree(
 }
 
 #[win32_derive::dllexport]
-pub fn OutputDebugStringA(_ctx: &mut Context, _lpOutputString: Ptr<u8>) {
-    todo!()
+pub fn OutputDebugStringA(ctx: &mut Context, text: Ptr<u8>) {
+    if text.addr != 0 && log::log_enabled!(target: "guest_debug", log::Level::Trace) {
+        log::trace!(target: "guest_debug", "{}", ctx.memory.read_str(text.addr));
+    }
 }
 
 #[win32_derive::dllexport]
