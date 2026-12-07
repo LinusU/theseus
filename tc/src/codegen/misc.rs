@@ -25,6 +25,39 @@ impl<'a> CodeGen<'a> {
             Popad => self.line("ctx.popad();"),
             Mov => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
 
+            Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns
+            | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => {
+                let condition = match instr.mnemonic() {
+                    Cmovo => "flags.contains(Flags::OF)",
+                    Cmovno => "!flags.contains(Flags::OF)",
+                    Cmovb => "flags.contains(Flags::CF)",
+                    Cmovae => "!flags.contains(Flags::CF)",
+                    Cmove => "flags.contains(Flags::ZF)",
+                    Cmovne => "!flags.contains(Flags::ZF)",
+                    Cmovbe => "flags.intersects(Flags::CF | Flags::ZF)",
+                    Cmova => "!flags.intersects(Flags::CF | Flags::ZF)",
+                    Cmovs => "flags.contains(Flags::SF)",
+                    Cmovns => "!flags.contains(Flags::SF)",
+                    Cmovp => "flags.contains(Flags::PF)",
+                    Cmovnp => "!flags.contains(Flags::PF)",
+                    Cmovl => "flags.contains(Flags::SF) != flags.contains(Flags::OF)",
+                    Cmovge => "flags.contains(Flags::SF) == flags.contains(Flags::OF)",
+                    Cmovle => {
+                        "flags.contains(Flags::ZF) || flags.contains(Flags::SF) != flags.contains(Flags::OF)"
+                    }
+                    Cmovg => {
+                        "!flags.contains(Flags::ZF) && flags.contains(Flags::SF) == flags.contains(Flags::OF)"
+                    }
+                    _ => unreachable!(),
+                };
+                // A memory source is read even when the condition is false.
+                self.line("{");
+                self.line(format!("let source = {};", self.get_op(instr, 1)));
+                self.line("let flags = &ctx.cpu.flags;");
+                self.line(format!("if {condition} {{"));
+                self.line(self.set_op(instr, 0, "source".to_string()));
+                self.line("}}");
+            }
             Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe => {
                 self.line(self.set_op(instr, 0, format!("ctx.{}()", instr_name(instr))))
             }
