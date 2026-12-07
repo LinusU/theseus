@@ -383,18 +383,18 @@ impl<'a> Traverse<'a> {
         }
     }
 
-    /// Search uncovered code ranges for `push ebp; mov ebp, esp` function
-    /// prologues, adding them as candidates.
+    /// Search uncovered code for frame-pointer and MSVC exception-frame
+    /// prologues that may be reached only through an indirect call.
     fn scan_gaps_for_prologues(&mut self) {
+        let code = self.module.code_memory();
         for gap in self.gaps() {
             let data = self.mem.slice(gap.start, gap.end - gap.start);
-            if data.len() < 3 {
-                continue;
-            }
-            for i in 0..data.len() - 2 {
-                if data[i] == 0x55 && data[i + 1] == 0x8b && data[i + 2] == 0xec {
-                    let addr = gap.start + i as u32;
-                    self.queue.add_candidate(addr);
+            for (offset, start) in data.windows(3).enumerate() {
+                let frame_pointer = start == [0x55, 0x8b, 0xec];
+                let exception_frame =
+                    start == [0x64, 0xa1, 0] && seh_prologue(&data[offset..], &code);
+                if frame_pointer || exception_frame {
+                    self.queue.add_candidate(gap.start + offset as u32);
                 }
             }
         }
@@ -411,4 +411,34 @@ impl<'a> Traverse<'a> {
         }
         report
     }
+}
+
+/// mov eax, fs:[0]; push -1; push handler; push eax; mov fs:[0], esp.
+fn seh_prologue(bytes: &[u8], code: &std::ops::Range<u32>) -> bool {
+    let Some(
+        [
+            0x64,
+            0xa1,
+            0,
+            0,
+            0,
+            0,
+            0x6a,
+            0xff,
+            0x68,
+            handler @ ..,
+            0x50,
+            0x64,
+            0x89,
+            0x25,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ) = bytes.get(..21)
+    else {
+        return false;
+    };
+    code.contains(&u32::from_le_bytes(handler.try_into().unwrap()))
 }
