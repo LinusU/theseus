@@ -179,6 +179,9 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.{}();", instr_name(instr)));
             }
 
+            In | Out if !self.module.is_dos() => {
+                self.todo("Port I/O in a Win32 guest".into());
+            }
             In => {
                 assert_eq!(instr.op_count(), 2);
 
