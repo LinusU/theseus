@@ -222,6 +222,16 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
+            Fcompp => {
+                self.line(format!(
+                    "ctx.cpu.fpu.cmp = {}.partial_cmp(&{});",
+                    self.fpu_get_reg(0),
+                    self.fpu_get_reg(1)
+                ));
+                self.line("ctx.cpu.fpu.pop();");
+                self.line("ctx.cpu.fpu.pop();");
+            }
+
             Fnstsw => {
                 assert_eq!(instr.op_count(), 1);
                 self.line(self.set_op(instr, 0, "ctx.cpu.fpu.status()".into()));
