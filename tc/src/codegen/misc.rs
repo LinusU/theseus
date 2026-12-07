@@ -150,24 +150,60 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.rdtsc({platform}::read_timestamp_counter());"));
             }
 
-            Bt => {
-                // With a memory operand and a register index the hardware can
-                // address bits outside the operand; only handle the in-range forms.
-                if instr.op0_kind() == iced_x86::OpKind::Memory
-                    && instr.op1_kind() == iced_x86::OpKind::Register
-                {
-                    self.todo(format!("{instr}"));
+            Bt | Bts | Btr | Btc => {
+                use iced_x86::OpKind::{Memory, Register};
+                if instr.has_lock_prefix() {
+                    self.todo(format!("atomic {instr}"));
                     return true;
                 }
                 let size = op_size(instr, 0);
-                self.line(format!(
-                    "let bit = ({} as u32) % {size};",
-                    self.get_op(instr, 1)
-                ));
-                self.line(format!(
-                    "ctx.cpu.flags.set(Flags::CF, ({} >> bit) & 1 != 0);",
+                let register_index = instr.op1_kind() == Register;
+                let index = self.get_op(instr, 1);
+                self.line("{");
+                if register_index {
+                    self.line(format!("let index = ({index} as i{size}) as i32;"));
+                } else {
+                    self.line(format!("let index = {index} as i32;"));
+                }
+                let memory = instr.op0_kind() == Memory;
+                let operand = if memory {
+                    let mut addr = self.gen_addr_offset(instr);
+                    if register_index {
+                        // Memory bit strings use a signed bit index, which can select a
+                        // different operand-sized word on either side of the base address.
+                        let bytes = size / 8;
+                        let bits = self.module.bitness();
+                        addr = format!(
+                            "({addr}).wrapping_add((index.div_euclid({size}) * {bytes}) as u{bits})"
+                        );
+                    }
+                    if self.module.segment_addressed() {
+                        let segment = super::reg_name(instr.memory_segment());
+                        addr = format!("segofs(ctx.cpu.regs.get_{segment}(), {addr})");
+                    }
+                    self.line(format!("let address = {addr};"));
+                    get_mem(format!("u{size}"), "address".into())
+                } else {
                     self.get_op(instr, 0)
-                ));
+                };
+                self.line(format!("let mask = 1u{size} << index.rem_euclid({size});"));
+                self.line(format!("let operand = {operand};"));
+                self.line("ctx.cpu.flags.set(Flags::CF, operand & mask != 0);");
+                let update = match instr.mnemonic() {
+                    Bt => None,
+                    Bts => Some("operand | mask"),
+                    Btr => Some("operand & !mask"),
+                    Btc => Some("operand ^ mask"),
+                    _ => unreachable!(),
+                };
+                if let Some(update) = update {
+                    self.line(if memory {
+                        super::set_mem(format!("u{size}"), "address".into(), update.into())
+                    } else {
+                        self.set_op(instr, 0, update.into())
+                    });
+                }
+                self.line("}");
             }
 
             Pushf => self.line("ctx.push16(ctx.cpu.flags.bits() as u16);"),
