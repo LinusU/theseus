@@ -70,6 +70,7 @@ macro_rules! stub {
         $arg
     }};
 }
+pub use host::read_timestamp_counter;
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
 

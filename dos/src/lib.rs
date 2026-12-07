@@ -10,6 +10,7 @@ use std::{
 };
 
 use host::SingleThreader;
+pub use host::read_timestamp_counter;
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 

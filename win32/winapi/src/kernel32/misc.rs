@@ -72,10 +72,8 @@ const WINDOWS_MAJOR_VERSION: u32 = 6;
 const WINDOWS_MINOR_VERSION: u32 = 0;
 
 #[win32_derive::dllexport]
-pub fn IsProcessorFeaturePresent(_ctx: &mut Context, _feature: u32) -> bool {
-    // Match the translator's baseline Pentium CPUID profile. The Win32 PF_*
-    // flags describe optional extensions and processor quirks.
-    false
+pub fn IsProcessorFeaturePresent(_ctx: &mut Context, feature: u32) -> bool {
+    feature == 8 // PF_RDTSC_INSTRUCTION_AVAILABLE, matching guest CPUID.
 }
 
 #[win32_derive::dllexport]

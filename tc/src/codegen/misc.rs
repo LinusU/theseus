@@ -141,6 +141,14 @@ impl<'a> CodeGen<'a> {
             Int3 | Cmpxchg | Xgetbv | Div => self.todo(instr_name(instr)),
 
             Cpuid => self.line("ctx.cpuid();"),
+            Rdtsc => {
+                let platform = if self.module.is_dos() {
+                    "dos"
+                } else {
+                    "winapi"
+                };
+                self.line(format!("ctx.rdtsc({platform}::read_timestamp_counter());"));
+            }
 
             Bt => {
                 // With a memory operand and a register index the hardware can

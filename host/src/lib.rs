@@ -107,3 +107,8 @@ pub fn init() {
 pub fn host() -> &'static Host {
     &*HOST
 }
+
+/// The guest timestamp counter advances at a fixed 1 GHz from a monotonic clock.
+pub fn read_timestamp_counter() -> u64 {
+    host().performance_counter().wrapping_mul(1_000)
+}
