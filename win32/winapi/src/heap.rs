@@ -28,10 +28,56 @@ impl Heap {
     }
 
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32 {
-        self.freelist
-            .borrow_mut()
-            .alloc(mem, size)
+        self.try_alloc(mem, size)
             .unwrap_or_else(|| panic!("heap size {:x} oom {:x}", self.size, size))
+    }
+
+    pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        if size > self.size.saturating_sub(4) {
+            return None;
+        }
+        self.freelist.borrow_mut().alloc(mem, size)
+    }
+
+    pub fn try_realloc(
+        &self,
+        mem: &mut Memory,
+        address: u32,
+        new_size: u32,
+        in_place_only: bool,
+        zero_memory: bool,
+    ) -> Option<u32> {
+        let header = address.checked_sub(4)?;
+        let range = self.range();
+        let size = new_size.checked_add(4)?;
+        if size > self.size || !range.contains(&header) || address > range.end {
+            return None;
+        }
+        let mut free = self.freelist.borrow_mut();
+        if free.nodes.iter().any(|node| node.range().contains(&header)) {
+            return None;
+        }
+        let old_size = mem.read::<u32>(header).checked_sub(4)?;
+        if address.checked_add(old_size)? > range.end {
+            return None;
+        }
+        let out = if free.resize(mem, header, old_size + 4, size) {
+            address
+        } else if in_place_only {
+            return None;
+        } else {
+            let out = free.alloc(mem, new_size)?;
+            mem.bytes.copy_within(
+                address as usize..(address + old_size) as usize,
+                out as usize,
+            );
+            free.free(mem, address);
+            out
+        };
+        if zero_memory && new_size > old_size {
+            mem.bytes[(out + old_size) as usize..(out + new_size) as usize].fill(0);
+        }
+        Some(out)
     }
 
     #[allow(unused)]
@@ -75,10 +121,36 @@ impl FreeList {
         Some(addr + 4)
     }
 
+    fn resize(&mut self, mem: &mut Memory, addr: u32, old: u32, new: u32) -> bool {
+        if new < old {
+            self.add_free(addr + new, old - new);
+        } else if new > old {
+            let needed = new - old;
+            let Some(index) = self
+                .nodes
+                .iter()
+                .position(|node| node.addr == addr + old && node.size >= needed)
+            else {
+                return false;
+            };
+            let node = &mut self.nodes[index];
+            node.addr += needed;
+            node.size -= needed;
+            if node.size == 0 {
+                self.nodes.remove(index);
+            }
+        }
+        mem.write(addr, new);
+        true
+    }
+
     fn free(&mut self, mem: &mut Memory, addr: u32) {
         let addr = addr - 4;
         let size = mem.read::<u32>(addr);
+        self.add_free(addr, size);
+    }
 
+    fn add_free(&mut self, addr: u32, size: u32) {
         let mut insert_index = self.nodes.len();
         for (i, node) in self.nodes.iter().enumerate() {
             if node.range().contains(&addr) {
@@ -242,6 +314,37 @@ mod tests {
         let big = free.alloc(&mut mem, 60);
         assert_eq!(big, Some(BASE + 4));
         assert!(nodes(&free).is_empty());
+    }
+
+    #[test]
+    fn reallocation_preserves_data_and_checks_in_place_only() {
+        let mut bytes = [0xffu8; BACKING];
+        let mut mem = make_memory(&mut bytes);
+        let heap = Heap::new(BASE, HEAP_SIZE);
+
+        let first = heap.alloc(&mut mem, 8);
+        let blocker = heap.alloc(&mut mem, 8);
+        mem[first..][..8].copy_from_slice(b"original");
+        assert_eq!(heap.try_realloc(&mut mem, first, 12, true, false), None);
+        assert_eq!(&mem[first..][..8], b"original");
+
+        let moved = heap.try_realloc(&mut mem, first, 12, false, true).unwrap();
+        assert_ne!(moved, first);
+        assert_eq!(&mem[moved..][..8], b"original");
+        assert_eq!(&mem[moved + 8..][..4], &[0; 4]);
+
+        assert_eq!(
+            heap.try_realloc(&mut mem, moved, 11, true, false),
+            Some(moved)
+        );
+        assert_eq!(
+            heap.try_realloc(&mut mem, moved, 14, true, true),
+            Some(moved)
+        );
+        assert_eq!(&mem[moved + 11..][..3], &[0; 3]);
+        heap.free(&mut mem, moved);
+        heap.free(&mut mem, blocker);
+        assert_eq!(heap.try_alloc(&mut mem, HEAP_SIZE - 4), Some(BASE + 4));
     }
 
     /// The deterministic regression: freeing A, then C, then B. On the buggy

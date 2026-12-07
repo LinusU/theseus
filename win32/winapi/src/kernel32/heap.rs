@@ -13,6 +13,7 @@ win32flags! {
         const NO_SERIALIZE        = 0x01;
         const GENERATE_EXCEPTIONS = 0x04;
         const ZERO_MEMORY         = 0x08;
+        const REALLOC_IN_PLACE_ONLY = 0x10;
     }
 }
 
@@ -83,33 +84,24 @@ pub fn HeapFree(
 
 #[win32_derive::dllexport]
 pub fn HeapReAlloc(
-    _ctx: &mut Context,
-    _hHeap: HANDLE,
-    dwFlags: u32, /* HEAP_FLAGS */
-    _lpMem: Ptr<()>,
-    _dwBytes: u32,
+    ctx: &mut Context,
+    heap: HANDLE,
+    flags: HEAP_FLAGS,
+    address: Ptr<()>,
+    size: u32,
 ) -> u32 {
-    if dwFlags != 0 {
-        log::warn!("HeapReAlloc flags: {:x}", dwFlags);
-    }
-    stub!(0)
-    /*
-    let memory = sys.memory();
-    let heap = match memory.heaps.get(&hHeap) {
-        None => {
-            log::error!("HeapSize({hHeap:x}): no such heap");
-            return 0;
-        }
-        Some(heap) => heap,
+    let state = kernel32::lock();
+    let Some(heap) = state.heaps.get(&heap) else {
+        return 0;
     };
-    let mem = memory.mem();
-    let old_size = heap.size(mem, lpMem);
-    let new_addr = heap.alloc(mem, dwBytes);
-    let copy_size = old_size.min(dwBytes);
-    mem.copy(lpMem, new_addr, copy_size);
-    heap.free(mem, lpMem);
-    new_addr
-    */
+    heap.try_realloc(
+        &mut ctx.memory,
+        address.addr,
+        size,
+        flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY),
+        flags.contains(HEAP_FLAGS::ZERO_MEMORY),
+    )
+    .unwrap_or(0)
 }
 
 win32flags! {
