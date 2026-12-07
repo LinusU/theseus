@@ -323,6 +323,25 @@ pub fn VirtualQuery(ctx: &mut Context, address: u32, info: Ptr<[u32; 7]>, length
 }
 
 #[win32_derive::dllexport]
+pub fn GetSystemInfo(ctx: &mut Context, info: Ptr<[u32; 9]>) {
+    let last_address = (ctx.memory.bytes.len() as u32).saturating_sub(1);
+    let _ = info.write(
+        &mut ctx.memory,
+        [
+            0,      // PROCESSOR_ARCHITECTURE_INTEL
+            0x1000, // Guest page size.
+            0x1000, // First address after the reserved null page.
+            last_address,
+            1,      // Active processor mask.
+            1,      // Logical processor count.
+            586,    // PROCESSOR_INTEL_PENTIUM
+            0x1000, // Guest mappings are page-aligned.
+            5,      // Processor family and revision.
+        ],
+    );
+}
+
+#[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
     _lpAddress: Ptr<()>,
