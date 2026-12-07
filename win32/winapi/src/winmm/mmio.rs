@@ -5,9 +5,9 @@
 //! direct buffer instead of calling mmioRead get a pointer into a guest-side
 //! copy of the same data.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
-use runtime::Context;
+use runtime::{Context, Memory};
 use zerocopy::FromBytes;
 
 use crate::{dllexport::win32flags, heap::Heap, kernel32};
@@ -29,6 +29,7 @@ win32flags! {
 
 const FOURCC_RIFF: u32 = u32::from_le_bytes(*b"RIFF");
 const FOURCC_LIST: u32 = u32::from_le_bytes(*b"LIST");
+const FOURCC_MEM: u32 = u32::from_le_bytes(*b"MEM ");
 
 /// MMCKINFO, the chunk descriptor mmioDescend fills in and mmioAscend reads.
 #[repr(C)]
@@ -83,16 +84,32 @@ struct MMIOINFO {
     hmmio: u32,
 }
 
+enum FileData {
+    Disk(Vec<u8>),
+    Memory(Range<usize>),
+}
+
 struct File {
-    data: Vec<u8>,
+    data: FileData,
     pos: usize,
-    /// Guest-side copy of `data`, allocated on first direct-buffer access.
+    /// Guest-side copy for disk files, allocated on first direct-buffer access.
     buffer: u32,
 }
 
 impl File {
-    fn read_u32(&self, at: usize) -> Option<u32> {
-        let bytes = self.data.get(at..at + 4)?;
+    fn len(&self) -> usize {
+        match &self.data {
+            FileData::Disk(data) => data.len(),
+            FileData::Memory(range) => range.len(),
+        }
+    }
+
+    fn read_u32(&self, memory: &Memory, at: usize) -> Option<u32> {
+        let data = match &self.data {
+            FileData::Disk(data) => data.as_slice(),
+            FileData::Memory(range) => &memory.bytes[range.clone()],
+        };
+        let bytes = data.get(at..at + 4)?;
         Some(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 }
@@ -123,14 +140,19 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
     let mut winmm = super::state();
     let mmio = winmm.mmio();
     let file = mmio.files.get(&hmmio)?;
-    let (buffer, pos, len) = (file.buffer, file.pos as u32, file.data.len() as u32);
+    let (buffer, pos, len) = (file.buffer, file.pos as u32, file.len() as u32);
+    if let FileData::Memory(range) = &file.data {
+        return Some((range.start as u32, pos, len));
+    }
     if buffer != 0 {
         return Some((buffer, pos, len));
     }
-
-    let addr = mmio.heap().alloc(&mut ctx.memory, len.max(1));
-    let file = mmio.files.get_mut(&hmmio)?;
-    ctx.memory[addr..][..file.data.len()].copy_from_slice(&file.data);
+    let addr = mmio.heap().try_alloc(&mut ctx.memory, len.max(1))?;
+    let file = mmio.files.get_mut(&hmmio).unwrap();
+    let FileData::Disk(data) = &file.data else {
+        unreachable!();
+    };
+    ctx.memory[addr..][..data.len()].copy_from_slice(data);
     file.buffer = addr;
     Some((addr, pos, len))
 }
@@ -148,22 +170,59 @@ pub fn mciSendCommandA(
 }
 
 #[win32_derive::dllexport]
-pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, _lpmmioinfo: u32, _dwOpenFlags: u32) -> u32 {
-    if szFilename == 0 {
-        // Opening a memory buffer rather than a file; no caller needs it.
-        log::warn!("mmioOpenA: no filename");
-        return 0;
-    }
-    let name = ctx.memory.read_str(szFilename);
-    let path = kernel32::resolve_path(&name);
-    let data = match host::fs::read(&path) {
-        Ok(data) => data,
-        Err(err) => {
-            log::warn!("mmioOpenA({name:?}): {err}");
-            return 0; // a null HMMIO means the open failed
+pub fn mmioOpenA(ctx: &mut Context, filename: u32, info: u32, flags: u32) -> u32 {
+    let name = (filename != 0).then(|| ctx.memory.read_str(filename));
+    mmio_open(ctx, name.as_deref(), info, flags)
+}
+
+#[win32_derive::dllexport]
+pub fn mmioOpenW(ctx: &mut Context, filename: u32, info: u32, flags: u32) -> u32 {
+    let name = (filename != 0).then(|| ctx.memory.read_wstr(filename).to_string_lossy());
+    mmio_open(ctx, name.as_deref(), info, flags)
+}
+
+fn mmio_open(ctx: &mut Context, name: Option<&str>, info: u32, flags: u32) -> u32 {
+    let data = if flags & 3 != 0 {
+        None
+    } else if let Some(name) = name {
+        match host::fs::read(&kernel32::resolve_path(name)) {
+            Ok(data) => Some(FileData::Disk(data)),
+            Err(error) => {
+                log::debug!("mmioOpen({name:?}): {error}");
+                None
+            }
         }
+    } else {
+        let end = (info as usize).saturating_add(size_of::<MMIOINFO>());
+        ctx.memory
+            .bytes
+            .get(info as usize..end)
+            .and_then(|bytes| MMIOINFO::read_from_bytes(bytes).ok())
+            .filter(|info| {
+                info.fccIOProc == FOURCC_MEM && info.pIOProc == 0 && info.pchBuffer >= 0x1000
+            })
+            .and_then(|info| {
+                let start = info.pchBuffer as usize;
+                let end = start.checked_add(info.cchBuffer as usize)?;
+                (end <= ctx.memory.bytes.len()).then_some(FileData::Memory(start..end))
+            })
     };
 
+    if info >= 0x1000
+        && (info as usize).saturating_add(size_of::<MMIOINFO>()) <= ctx.memory.bytes.len()
+    {
+        let mut record = ctx.memory.read::<MMIOINFO>(info);
+        record.wErrorRet = if data.is_some() {
+            MMSYSERR_NOERROR
+        } else {
+            MMIOERR_CANNOTOPEN
+        };
+        ctx.memory.write(info, record);
+    }
+
+    let Some(data) = data else {
+        return 0;
+    };
     let mut winmm = super::state();
     let mmio = winmm.mmio();
     // Handle 0 is reserved for failure.
@@ -199,9 +258,24 @@ pub fn mmioRead(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
         return MMIO_FAILURE;
     };
-    let end = (file.pos + cch as usize).min(file.data.len());
-    let read = end - file.pos;
-    ctx.memory[pch..][..read].copy_from_slice(&file.data[file.pos..end]);
+    let end = file.pos.saturating_add(cch as usize).min(file.len());
+    let read = end.saturating_sub(file.pos);
+    if read == 0 {
+        return 0;
+    }
+    let dst = pch as usize;
+    if pch < 0x1000 || dst.saturating_add(read) > ctx.memory.bytes.len() {
+        return MMIO_FAILURE;
+    }
+    match &file.data {
+        FileData::Disk(data) => {
+            ctx.memory.bytes[dst..dst + read].copy_from_slice(&data[file.pos..end])
+        }
+        FileData::Memory(range) => ctx
+            .memory
+            .bytes
+            .copy_within(range.start + file.pos..range.start + end, dst),
+    }
     file.pos = end;
     read as i32
 }
@@ -213,13 +287,13 @@ pub fn mmioSeek(_ctx: &mut Context, hmmio: u32, lOffset: i32, iOrigin: i32) -> i
         return MMIO_FAILURE;
     };
     let base = match iOrigin {
-        0 => 0,                      // SEEK_SET
-        1 => file.pos as i64,        // SEEK_CUR
-        2 => file.data.len() as i64, // SEEK_END
+        0 => 0,                 // SEEK_SET
+        1 => file.pos as i64,   // SEEK_CUR
+        2 => file.len() as i64, // SEEK_END
         _ => return MMIO_FAILURE,
     };
     let pos = base + lOffset as i64;
-    if pos < 0 || pos as usize > file.data.len() {
+    if pos < 0 || pos as usize > file.len() {
         return MMIO_FAILURE;
     }
     file.pos = pos as usize;
@@ -244,17 +318,17 @@ pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wF
 
     loop {
         let header = file.pos;
-        if header + 8 > file.data.len() || header + 8 > parent_end {
+        if header + 8 > file.len() || header + 8 > parent_end {
             return MMIOERR_CHUNKNOTFOUND;
         }
-        let ckid = file.read_u32(header).unwrap();
-        let cksize = file.read_u32(header + 4).unwrap();
+        let ckid = file.read_u32(&ctx.memory, header).unwrap();
+        let cksize = file.read_u32(&ctx.memory, header + 4).unwrap();
         // RIFF and LIST chunks start with a form type, and the API reports
         // dwDataOffset pointing at it.
         let body = header + 8;
         let container = ckid == FOURCC_RIFF || ckid == FOURCC_LIST;
         let fcc_type = if container {
-            file.read_u32(body).unwrap_or(0)
+            file.read_u32(&ctx.memory, body).unwrap_or(0)
         } else {
             0
         };
@@ -284,7 +358,7 @@ pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wF
         // On to the next sibling; chunks are word-aligned.
         let mut next = body + cksize as usize;
         next += next % 2;
-        if next <= header || next >= file.data.len() || next >= parent_end {
+        if next <= header || next >= file.len() || next >= parent_end {
             return MMIOERR_CHUNKNOTFOUND;
         }
         file.pos = next;
@@ -300,7 +374,7 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
         return MMIOERR_CANNOTOPEN;
     };
-    file.pos = end.min(file.data.len());
+    file.pos = end.min(file.len());
     MMSYSERR_NOERROR
 }
 
@@ -341,7 +415,7 @@ pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
         return MMIOERR_CANNOTOPEN;
     };
-    file.pos = (next.saturating_sub(buffer) as usize).min(file.data.len());
+    file.pos = (next.saturating_sub(buffer) as usize).min(file.len());
     MMSYSERR_NOERROR
 }
 
