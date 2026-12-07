@@ -165,14 +165,20 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
-            Fimul => {
+            Fiadd | Fisub | Fisubr | Fimul | Fidiv | Fidivr => {
                 let size = op_size(instr, 0);
-                let expr = format!(
-                    "{} * {} as i{size} as f64",
-                    self.fpu_get_reg(0),
-                    self.get_op(instr, 0)
-                );
-                self.line(self.fpu_set_reg(0, expr));
+                let accumulator = self.fpu_get_reg(0);
+                let integer = format!("{} as i{size} as f64", self.get_op(instr, 0));
+                let expression = match instr.mnemonic() {
+                    Fiadd => format!("{accumulator} + {integer}"),
+                    Fisub => format!("{accumulator} - {integer}"),
+                    Fisubr => format!("{integer} - {accumulator}"),
+                    Fimul => format!("{accumulator} * {integer}"),
+                    Fidiv => format!("{accumulator} / {integer}"),
+                    Fidivr => format!("{integer} / {accumulator}"),
+                    _ => unreachable!(),
+                };
+                self.line(self.fpu_set_reg(0, expression));
             }
 
             Fprem => {
