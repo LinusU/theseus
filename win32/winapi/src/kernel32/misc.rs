@@ -81,10 +81,20 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
     lpStartupInfo.write(&mut ctx.memory, info).unwrap();
 }
 
+const WINDOWS_MAJOR_VERSION: u32 = 6;
+const WINDOWS_MINOR_VERSION: u32 = 0;
+
+#[win32_derive::dllexport]
+pub fn IsProcessorFeaturePresent(_ctx: &mut Context, _feature: u32) -> bool {
+    // Match the translator's baseline Pentium CPUID profile. The Win32 PF_*
+    // flags describe optional extensions and processor quirks.
+    false
+}
+
 #[win32_derive::dllexport]
 pub fn GetVersion(_ctx: &mut Context) -> u32 {
-    // Win95, version 4.0.
-    (1 << 31) | 0x4
+    // Match GetVersionExA's Win32 NT version and leave the Win9x bit clear.
+    WINDOWS_MAJOR_VERSION | (WINDOWS_MINOR_VERSION << 8)
 }
 
 #[repr(C)]
@@ -107,8 +117,10 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
     }
 
     let info = OSVERSIONINFO {
-        dwMajorVersion: 6, // ? pulled from debugger
-        dwPlatformId: 2,   /* VER_PLATFORM_WIN32_NT */
+        dwOSVersionInfoSize: size,
+        dwMajorVersion: WINDOWS_MAJOR_VERSION,
+        dwMinorVersion: WINDOWS_MINOR_VERSION,
+        dwPlatformId: 2, // VER_PLATFORM_WIN32_NT
         ..Default::default()
     };
     lpVersionInformation.write(&mut ctx.memory, info).unwrap();
@@ -163,6 +175,92 @@ pub fn VirtualAlloc(
         .alloc(memory.imp.mem(), dwSize, "VirtualAlloc".into());
     mapping.addr
     */
+}
+
+fn image_page_protection(ctx: &Context, image_base: u32, address: u32) -> u32 {
+    use exe::pe::IMAGE_SCN;
+    let header = &ctx.memory.bytes[image_base as usize..];
+    if let Ok(exe::Parse::PE(image)) = exe::parse(header) {
+        let rva = address - image_base;
+        for section in image.sections {
+            let start = section.VirtualAddress;
+            if (start..start.saturating_add(section.SizeOfRawData.max(section.VirtualSize)))
+                .contains(&rva)
+                && let Ok(flags) = section.characteristics()
+            {
+                return match (
+                    flags.contains(IMAGE_SCN::MEM_EXECUTE),
+                    flags.contains(IMAGE_SCN::MEM_READ),
+                    flags.contains(IMAGE_SCN::MEM_WRITE),
+                ) {
+                    (true, _, true) => 0x40,       // PAGE_EXECUTE_READWRITE
+                    (true, true, false) => 0x20,   // PAGE_EXECUTE_READ
+                    (true, false, false) => 0x10,  // PAGE_EXECUTE
+                    (false, _, true) => 0x04,      // PAGE_READWRITE
+                    (false, true, false) => 0x02,  // PAGE_READONLY
+                    (false, false, false) => 0x01, // PAGE_NOACCESS
+                };
+            }
+        }
+    }
+    0x02 // The PE header is read-only.
+}
+
+#[win32_derive::dllexport]
+pub fn VirtualQuery(ctx: &mut Context, address: u32, info: Ptr<[u32; 7]>, length: u32) -> u32 {
+    const INFORMATION_BYTES: u32 = 28;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_FREE: u32 = 0x10000;
+    const MEM_PRIVATE: u32 = 0x20000;
+    const MEM_IMAGE: u32 = 0x1000000;
+    if length < INFORMATION_BYTES
+        || info.addr < 0x1000
+        || (info.addr as usize).saturating_add(INFORMATION_BYTES as usize) > ctx.memory.bytes.len()
+        || address as usize >= ctx.memory.bytes.len()
+    {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let page = address & !0xfff;
+    let state = lock();
+    let mappings = state.mappings.vec();
+    let values = if let Some(mapping) = mappings.iter().find(|m| m.contains(page)) {
+        let length = mapping.range().end - page;
+        if mapping.addr == 0 {
+            [page, 0, 0x01, length, MEM_RESERVE, 0, MEM_PRIVATE]
+        } else if mapping.section && mapping.addr >= state.image_base {
+            let protection = image_page_protection(ctx, state.image_base, address);
+            [
+                page,
+                state.image_base,
+                protection,
+                length,
+                MEM_COMMIT,
+                protection,
+                MEM_IMAGE,
+            ]
+        } else {
+            // Allocated guest memory is committed and writable in the current mapping model.
+            [
+                page,
+                mapping.addr,
+                0x04,
+                length,
+                MEM_COMMIT,
+                0x04,
+                MEM_PRIVATE,
+            ]
+        }
+    } else {
+        let end = mappings
+            .iter()
+            .find(|m| m.addr > page)
+            .map_or(ctx.memory.bytes.len() as u32, |m| m.addr);
+        [page, 0, 0, end - page, MEM_FREE, 0, 0]
+    };
+    ctx.memory.write(info.addr, values);
+    INFORMATION_BYTES
 }
 
 #[win32_derive::dllexport]
