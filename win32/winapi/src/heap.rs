@@ -47,20 +47,13 @@ impl Heap {
         in_place_only: bool,
         zero_memory: bool,
     ) -> Option<u32> {
-        let header = address.checked_sub(4)?;
-        let range = self.range();
+        let old_size = self.allocation_size(mem, address)?;
+        let header = address - 4;
         let size = new_size.checked_add(4)?;
-        if size > self.size || !range.contains(&header) || address > range.end {
+        if size > self.size {
             return None;
         }
         let mut free = self.freelist.borrow_mut();
-        if free.nodes.iter().any(|node| node.range().contains(&header)) {
-            return None;
-        }
-        let old_size = mem.read::<u32>(header).checked_sub(4)?;
-        if address.checked_add(old_size)? > range.end {
-            return None;
-        }
         let out = if free.resize(mem, header, old_size + 4, size) {
             address
         } else if in_place_only {
@@ -80,13 +73,32 @@ impl Heap {
         Some(out)
     }
 
-    #[allow(unused)]
-    pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
-        mem.read::<u32>(addr - 4) - 4
+    pub fn contains(&self, address: u32) -> bool {
+        address
+            .checked_sub(4)
+            .is_some_and(|header| self.range().contains(&header))
+    }
+
+    pub fn allocation_size(&self, mem: &Memory, address: u32) -> Option<u32> {
+        if !self.contains(address) {
+            return None;
+        }
+        let header = address - 4;
+        if self
+            .freelist
+            .borrow()
+            .nodes
+            .iter()
+            .any(|node| node.range().contains(&header))
+        {
+            return None;
+        }
+        let size = mem.read::<u32>(header).checked_sub(4)?;
+        (address.checked_add(size)? <= self.range().end).then_some(size)
     }
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
-        if !self.range().contains(&(addr - 4)) {
+        if !self.contains(addr) {
             log::error!("free of addr not on heap");
             return;
         }

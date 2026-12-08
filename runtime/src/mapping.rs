@@ -58,6 +58,32 @@ impl Mappings {
         return addr;
     }
 
+    pub fn try_alloc_bounded(&mut self, desc: String, size: u32, limit: u32) -> Option<u32> {
+        let size = size.checked_add(0xfff)? & !0xfff;
+        let mut mapping = Mapping {
+            desc,
+            addr: 0,
+            section: false,
+            size,
+        };
+        let index = self.insert_index(&mut mapping);
+        let addr = mapping.addr;
+        if size == 0 || addr.checked_add(size)? > limit {
+            return None;
+        }
+        self.mappings.insert(index, mapping);
+        Some(addr)
+    }
+
+    pub fn release(&mut self, addr: u32) {
+        let index = self
+            .mappings
+            .binary_search_by_key(&addr, |mapping| mapping.addr)
+            .unwrap();
+        assert!(!self.mappings[index].section);
+        self.mappings.remove(index);
+    }
+
     /// Choose the index into self.mappings to add this mapping, potentially assigning it an address.
     fn insert_index(&self, new_mapping: &mut Mapping) -> usize {
         let mut prev_end = 0;

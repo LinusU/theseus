@@ -11,7 +11,7 @@ use crate::{
 
 pub struct State {
     pub mappings: Mappings,
-    pub heaps: HashMap<u32, Heap>,
+    pub(super) heaps: HashMap<u32, super::heap::PrivateHeap>,
     pub process_heap: Heap,
     pub image_base: u32,
     pub image_path: String,
