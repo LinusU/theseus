@@ -477,6 +477,8 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
 /// most recent `*`, which keeps a pattern like `*a*a*a*b` linear instead of
 /// exponential in the length of the name.
 fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    // Win32 treats the DOS match-all pattern as `*`, including names with no dot.
+    let pattern = if pattern == b"*.*" { b"*" } else { pattern };
     let (mut p, mut n) = (0, 0);
     // Where to resume from if the current guess for how much `*` ate fails.
     let mut star: Option<(usize, usize)> = None;
@@ -583,7 +585,8 @@ mod tests {
             ("*.txt", "notes.txt", true),
             ("*.txt", "notes.txtx", false),
             ("*.*", "a.b", true),
-            ("*.*", "noext", false),
+            ("*.*", "noext", true),
+            ("*.*", "Directory", true),
             ("a?c", "abc", true),
             ("a?c", "ac", false),
             ("ABC", "abc", true), // case insensitive
