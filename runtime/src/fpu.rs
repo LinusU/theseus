@@ -3,6 +3,7 @@
 use bitflags::bitflags;
 
 bitflags! {
+    #[derive(Clone, Copy)]
     pub struct Status: u16 {
         const C3 = 1 << 14;
         const C2 = 1 << 10;
@@ -19,6 +20,7 @@ pub struct FPU {
     /// The result of the last fcom, used to generate the status word.
     /// None is unordered: one of the operands was a NaN.
     pub cmp: Option<std::cmp::Ordering>,
+    condition: Option<Status>,
     /// Control word, as managed by fldcw/fnstcw. Explicit rounding operations
     /// use its rounding control field.
     pub control: u16,
@@ -30,6 +32,7 @@ impl Default for FPU {
             st: [0.; 8],
             st_top: 8,
             cmp: Some(std::cmp::Ordering::Equal),
+            condition: None,
             control: 0x037f,
         }
     }
@@ -92,6 +95,32 @@ impl FPU {
         self.st[self.st_offset(ofs)] = val;
     }
 
+    pub fn compare(&mut self, lhs: f64, rhs: f64) {
+        self.cmp = lhs.partial_cmp(&rhs);
+        self.condition = None;
+    }
+
+    pub fn examine(&mut self) {
+        use std::num::FpCategory;
+        let flags = if let Some(&value) = self.st.get(self.st_top) {
+            let class = match value.classify() {
+                FpCategory::Nan => Status::C0,
+                FpCategory::Infinite => Status::C2 | Status::C0,
+                FpCategory::Zero => Status::C3,
+                FpCategory::Subnormal => Status::C3 | Status::C2,
+                FpCategory::Normal => Status::C2,
+            };
+            if value.is_sign_negative() {
+                class | Status::C1
+            } else {
+                class
+            }
+        } else {
+            Status::C3 | Status::C0
+        };
+        self.condition = Some(flags);
+    }
+
     pub fn status(&self) -> u16 {
         let status = match self.cmp {
             Some(std::cmp::Ordering::Less) => Status::C0,
@@ -102,7 +131,7 @@ impl FPU {
             None => Status::C0 | Status::C2 | Status::C3,
         };
         // Our status register impl doesn't include st_top so include it here.
-        let mut status = status.bits();
+        let mut status = self.condition.unwrap_or(status).bits();
         status |= (self.st_top as u16 & 0b111) << 11;
         status
     }
@@ -122,6 +151,50 @@ impl FPU {
             1 => val.floor(),
             2 => val.ceil(),
             _ => val.trunc(),
+        }
+    }
+
+    pub fn partial_remainder(&mut self) {
+        let dividend = self.get(0);
+        let divisor = self.get(1);
+        self.condition = Some(Status::empty());
+        if !dividend.is_finite() || !divisor.is_finite() || divisor == 0.0 || dividend == 0.0 {
+            self.set(0, dividend % divisor);
+            return;
+        }
+        let difference = libm::ilogb(dividend) - libm::ilogb(divisor);
+        if difference >= 64 {
+            let modulus = libm::scalbn(divisor, difference - 32);
+            self.set(0, dividend % modulus);
+            self.condition = Some(Status::C2);
+            return;
+        }
+        let (nearest_remainder, nearest_quotient) = libm::remquo(dividend.abs(), divisor.abs());
+        // remquo rounds to nearest. A negative remainder for positive operands
+        // means it rounded up, so subtract one for the truncating quotient.
+        let mut quotient = (nearest_quotient - i32::from(nearest_remainder < 0.0)) & 7;
+        if dividend.is_sign_negative() != divisor.is_sign_negative() {
+            quotient = (-quotient) & 7;
+        }
+        let mut status = Status::empty();
+        status.set(Status::C0, quotient & 4 != 0);
+        status.set(Status::C3, quotient & 2 != 0);
+        status.set(Status::C1, quotient & 1 != 0);
+        self.condition = Some(status);
+        self.set(0, dividend % divisor);
+    }
+
+    pub fn partial_tangent(&mut self) {
+        let angle = self.get(0);
+        let out_of_range = angle.is_finite() && angle.abs() >= (1u64 << 63) as f64;
+        self.condition = Some(if out_of_range {
+            Status::C2
+        } else {
+            Status::empty()
+        });
+        if !out_of_range {
+            self.set(0, angle.tan());
+            self.push(1.0);
         }
     }
 
@@ -258,6 +331,74 @@ mod tests {
             condition_codes(&fpu),
             (Status::C0 | Status::C2 | Status::C3).bits()
         );
+    }
+
+    #[test]
+    fn partial_remainder_replaces_operand_classification() {
+        let mut fpu = FPU::default();
+        fpu.push(2.0);
+        fpu.push(11.5);
+        fpu.examine();
+        assert_eq!(condition_codes(&fpu), Status::C2.bits());
+        fpu.partial_remainder();
+        assert_eq!(condition_codes(&fpu), (Status::C0 | Status::C1).bits());
+        assert_eq!(fpu.get(0), 1.5);
+        assert_eq!(fpu.get(1), 2.0);
+
+        fpu.set(0, 2.0f64.powi(100));
+        fpu.set(1, 3.0);
+        fpu.partial_remainder();
+        assert_ne!(condition_codes(&fpu) & Status::C2.bits(), 0);
+        for _ in 0..3 {
+            fpu.partial_remainder();
+            if condition_codes(&fpu) & Status::C2.bits() == 0 {
+                break;
+            }
+        }
+        assert_eq!(condition_codes(&fpu) & Status::C2.bits(), 0);
+        assert_eq!(fpu.get(0), 1.0);
+    }
+
+    #[test]
+    fn partial_tangent_preserves_the_stack_on_range_error() {
+        let mut fpu = FPU::default();
+        let too_large = (1u64 << 63) as f64;
+        fpu.push(too_large);
+        fpu.partial_tangent();
+        assert_eq!(fpu.st_top, 7);
+        assert_eq!(fpu.get(0), too_large);
+        assert_ne!(fpu.status() & Status::C2.bits(), 0);
+
+        fpu.set(0, std::f64::consts::FRAC_PI_4);
+        fpu.partial_tangent();
+        assert_eq!(fpu.st_top, 6);
+        assert_eq!(fpu.get(0), 1.0);
+        assert!((fpu.get(1) - 1.0).abs() <= f64::EPSILON);
+        assert_eq!(fpu.status() & Status::C2.bits(), 0);
+    }
+
+    #[test]
+    fn examine_classifies_values_without_changing_the_stack() {
+        let mut fpu = FPU::default();
+        fpu.examine();
+        assert_eq!(condition_codes(&fpu), (Status::C3 | Status::C0).bits());
+        let cases = [
+            (-0.0, Status::C3 | Status::C1),
+            (1.0, Status::C2),
+            (f64::NEG_INFINITY, Status::C2 | Status::C1 | Status::C0),
+            (f64::NAN, Status::C0),
+            (f64::from_bits(1), Status::C3 | Status::C2),
+        ];
+        for (value, expected) in cases {
+            fpu.push(value);
+            fpu.examine();
+            assert_eq!(condition_codes(&fpu), expected.bits());
+            assert_eq!(fpu.get(0).to_bits(), value.to_bits());
+            assert_eq!(fpu.st_top, 7);
+            fpu.pop();
+        }
+        fpu.compare(1.0, 1.0);
+        assert_eq!(condition_codes(&fpu), Status::C3.bits());
     }
 
     #[test]

@@ -186,12 +186,7 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_reg(0, expression));
             }
 
-            Fprem => {
-                self.line(self.fpu_set_reg(
-                    0,
-                    format!("{} % {}", self.fpu_get_reg(0), self.fpu_get_reg(1)),
-                ));
-            }
+            Fprem => self.line("ctx.cpu.fpu.partial_remainder();"),
 
             Fchs => {
                 self.line(self.fpu_set_reg(0, format!("-{}", self.fpu_get_reg(0))));
@@ -224,10 +219,7 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_reg(0, format!("{}.cos()", self.fpu_get_reg(0))));
             }
 
-            Fptan => {
-                self.line(self.fpu_set_reg(0, format!("{}.tan()", self.fpu_get_reg(0))));
-                self.line("ctx.cpu.fpu.push(1.0);");
-            }
+            Fptan => self.line("ctx.cpu.fpu.partial_tangent();"),
 
             Fsincos => {
                 self.line(format!(
@@ -254,6 +246,8 @@ impl<'a> CodeGen<'a> {
                 self.line(self.fpu_set_reg(0, "result".into()));
             }
 
+            Fxam => self.line("ctx.cpu.fpu.examine();"),
+            Ftst => self.line("ctx.cpu.fpu.compare(ctx.cpu.fpu.get(0), 0.0);"),
             Fxch => {
                 assert_eq!(instr.op_count(), 2);
                 self.line(format!("let t = {};", self.fpu_get_op(instr, 0)));
@@ -267,10 +261,7 @@ impl<'a> CodeGen<'a> {
                     2 => (self.fpu_get_op(instr, 0), self.fpu_get_op(instr, 1)),
                     _ => unreachable!(),
                 };
-                self.line(format!(
-                    "ctx.cpu.fpu.cmp = {}.partial_cmp(&({}));",
-                    arg0, arg1
-                ));
+                self.line(format!("ctx.cpu.fpu.compare({}, ({}));", arg0, arg1));
                 if instr.mnemonic() == Fcomp {
                     self.line("ctx.cpu.fpu.pop();");
                 }
@@ -278,7 +269,7 @@ impl<'a> CodeGen<'a> {
 
             Fcompp => {
                 self.line(format!(
-                    "ctx.cpu.fpu.cmp = {}.partial_cmp(&{});",
+                    "ctx.cpu.fpu.compare({}, {});",
                     self.fpu_get_reg(0),
                     self.fpu_get_reg(1)
                 ));
@@ -297,8 +288,7 @@ impl<'a> CodeGen<'a> {
             Fninit => {
                 // Also empties the stack, which is how a program recovers from
                 // leaving values on it.
-                self.line("ctx.cpu.fpu.control = 0x037f;");
-                self.line("ctx.cpu.fpu.st_top = 8;");
+                self.line("ctx.cpu.fpu = Default::default();");
             }
 
             Fnstcw => {
