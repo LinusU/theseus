@@ -28,15 +28,130 @@ pub fn FileTimeToLocalFileTime(
     lpLocalFileTime.write(&mut ctx.memory, time).is_some()
 }
 
+const FIRST_YEAR: u64 = 1601;
+// The signed FILETIME limit falls partway through this calendar year.
+const LAST_YEAR: u64 = 30_828;
+const TICKS_PER_MILLISECOND: u64 = 10_000;
+const MILLIS_PER_DAY: u64 = 86_400_000;
+
+fn days_before_year(year: u64) -> u64 {
+    let completed = year - 1;
+    completed * 365 + completed / 4 - completed / 100 + completed / 400
+}
+
+fn month_lengths(year: u64) -> [u64; 12] {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    [
+        31,
+        28 + u64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
+}
+
+fn filetime_from_calendar(fields: [u16; 8]) -> Option<u64> {
+    let [year, month, _, day, hour, minute, second, millis] = fields.map(u64::from);
+    if !(FIRST_YEAR..=LAST_YEAR).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+        || millis >= 1000
+    {
+        return None;
+    }
+    let months = month_lengths(year);
+    let month_index = month as usize - 1;
+    if !(1..=months[month_index]).contains(&day) {
+        return None;
+    }
+    let days = days_before_year(year) - days_before_year(FIRST_YEAR)
+        + months[..month_index].iter().sum::<u64>()
+        + day
+        - 1;
+    let ms = days * MILLIS_PER_DAY + ((hour * 60 + minute) * 60 + second) * 1000 + millis;
+    let time = ms * TICKS_PER_MILLISECOND;
+    (time <= i64::MAX as u64).then_some(time)
+}
+
+fn calendar_from_filetime(time: u64) -> Option<[u16; 8]> {
+    if time > i64::MAX as u64 {
+        return None;
+    }
+    let ms = time / TICKS_PER_MILLISECOND;
+    let days = ms / MILLIS_PER_DAY;
+    let absolute_days = days + days_before_year(FIRST_YEAR);
+    let mut year = FIRST_YEAR;
+    let mut next = LAST_YEAR + 1;
+    while next - year > 1 {
+        let middle = year + (next - year) / 2;
+        if days_before_year(middle) <= absolute_days {
+            year = middle;
+        } else {
+            next = middle;
+        }
+    }
+    let mut day = absolute_days - days_before_year(year);
+    let mut month = 1;
+    for length in month_lengths(year) {
+        if day < length {
+            break;
+        }
+        month += 1;
+        day -= length;
+    }
+    let seconds = (ms % MILLIS_PER_DAY) / 1000;
+    Some(
+        [
+            year,
+            month,
+            (days + 1) % 7,
+            day + 1,
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60,
+            ms % 1000,
+        ]
+        .map(|field| field as u16),
+    )
+}
+
 #[win32_derive::dllexport]
 pub fn FileTimeToSystemTime(
     ctx: &mut Context,
-    _lpFileTime: crate::Ptr<u64>,
-    lpSystemTime: crate::Ptr<u8>,
+    file: crate::Ptr<u64>,
+    system: crate::Ptr<[u16; 8]>,
 ) -> bool {
-    // SYSTEMTIME is 16 bytes; the game only shows these values incidentally.
-    ctx.memory[lpSystemTime.addr..][..16].fill(0);
-    true
+    if let Some(fields) = file.read(&ctx.memory).and_then(calendar_from_filetime)
+        && system.write(&mut ctx.memory, fields).is_some()
+    {
+        return true;
+    }
+    super::SetLastError(ctx, 87);
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn SystemTimeToFileTime(
+    ctx: &mut Context,
+    system: crate::Ptr<[u16; 8]>,
+    file: crate::Ptr<u64>,
+) -> bool {
+    if let Some(time) = system.read(&ctx.memory).and_then(filetime_from_calendar)
+        && file.write(&mut ctx.memory, time).is_some()
+    {
+        return true;
+    }
+    super::SetLastError(ctx, 87);
+    false
 }
 
 #[win32_derive::dllexport]
@@ -65,4 +180,36 @@ pub(super) fn filetime_from_host(time: std::time::SystemTime) -> u64 {
         Err(earlier) => -(earlier.duration().as_nanos() as i128),
     };
     (offset.div_euclid(100) + 116_444_736_000_000_000).clamp(0, i128::from(u64::MAX)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_times_round_trip_gregorian_dates() {
+        assert_eq!(calendar_from_filetime(0), Some([1601, 1, 1, 1, 0, 0, 0, 0]));
+        let unix_epoch = 116_444_736_000_000_000;
+        assert_eq!(
+            calendar_from_filetime(unix_epoch),
+            Some([1970, 1, 4, 1, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            filetime_from_calendar([1970, 1, 0, 1, 0, 0, 0, 0]),
+            Some(unix_epoch)
+        );
+        let leap = [2000, 2, 2, 29, 23, 59, 59, 999];
+        assert_eq!(
+            filetime_from_calendar(leap).and_then(calendar_from_filetime),
+            Some(leap)
+        );
+        assert_eq!(filetime_from_calendar([1900, 2, 0, 29, 0, 0, 0, 0]), None);
+        let last = i64::MAX as u64;
+        let last_millisecond = last - last % TICKS_PER_MILLISECOND;
+        assert_eq!(
+            calendar_from_filetime(last).and_then(filetime_from_calendar),
+            Some(last_millisecond)
+        );
+        assert_eq!(calendar_from_filetime(1 << 63), None);
+    }
 }
