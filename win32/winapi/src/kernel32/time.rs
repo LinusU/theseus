@@ -161,6 +161,20 @@ pub fn GetSystemTimeAsFileTime(ctx: &mut Context, file_time: crate::Ptr<u64>) {
 }
 
 #[win32_derive::dllexport]
+pub fn GetSystemTime(ctx: &mut Context, output: crate::Ptr<[u16; 8]>) {
+    let time = filetime_from_host(std::time::SystemTime::now());
+    if let Some(fields) = calendar_from_filetime(time) {
+        let _ = output.write(&mut ctx.memory, fields);
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetLocalTime(ctx: &mut Context, output: crate::Ptr<[u16; 8]>) {
+    // The guest time zone is UTC.
+    GetSystemTime(ctx, output);
+}
+
+#[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, counter: crate::Ptr<u64>) -> bool {
     counter
         .write(&mut ctx.memory, host::host().performance_counter())
