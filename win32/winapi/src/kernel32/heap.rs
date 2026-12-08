@@ -17,13 +17,23 @@ win32flags! {
     }
 }
 
+fn find_heap(state: &kernel32::State, handle: HANDLE) -> Option<&Heap> {
+    if handle != 0 && handle == state.process_heap.addr {
+        Some(&state.process_heap)
+    } else {
+        state.heaps.get(&handle)
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
     let state = kernel32::lock();
-    let heap = state.heaps.get(&hHeap).unwrap();
-    let addr = heap.alloc(&mut ctx.memory, dwBytes);
-    drop(state);
-    if addr != 0 && dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) {
+    let Some(addr) =
+        find_heap(&state, hHeap).and_then(|heap| heap.try_alloc(&mut ctx.memory, dwBytes))
+    else {
+        return 0;
+    };
+    if dwFlags.contains(HEAP_FLAGS::ZERO_MEMORY) {
         ctx.memory[addr..][..dwBytes as usize].fill(0);
     }
     addr
@@ -59,10 +69,12 @@ pub fn HeapSize(
     lpMem: Ptr<()>,
 ) -> u32 {
     if dwFlags != 0 {
-        log::warn!("HeapFree flags {dwFlags:x}");
+        log::warn!("HeapSize flags {dwFlags:x}");
     }
     let state = kernel32::lock();
-    let heap = state.heaps.get(&hHeap).unwrap();
+    let Some(heap) = find_heap(&state, hHeap) else {
+        return u32::MAX;
+    };
     heap.size(&mut ctx.memory, lpMem.addr)
 }
 
@@ -77,7 +89,9 @@ pub fn HeapFree(
         log::warn!("HeapFree flags {dwFlags:x}");
     }
     let state = kernel32::lock();
-    let heap = state.heaps.get(&hHeap).unwrap();
+    let Some(heap) = find_heap(&state, hHeap) else {
+        return false;
+    };
     heap.free(&mut ctx.memory, lpMem.addr);
     true
 }
@@ -91,7 +105,7 @@ pub fn HeapReAlloc(
     size: u32,
 ) -> u32 {
     let state = kernel32::lock();
-    let Some(heap) = state.heaps.get(&heap) else {
+    let Some(heap) = find_heap(&state, heap) else {
         return 0;
     };
     heap.try_realloc(
