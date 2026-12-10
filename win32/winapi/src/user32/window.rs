@@ -25,27 +25,47 @@ pub struct Window {
 
 // Coordinate queries can come from guest workers. The host window and its
 // rendering state stay on the main thread.
-static WINDOW_ORIGIN: Mutex<Option<(HWND, POINT)>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct WindowGeometry {
+    hwnd: HWND,
+    origin: POINT,
+    width: u32,
+    height: u32,
+}
 
-pub(crate) fn window_origin(hwnd: HWND) -> Option<POINT> {
-    WINDOW_ORIGIN
+static WINDOW_GEOMETRY: Mutex<Option<WindowGeometry>> = Mutex::new(None);
+
+fn window_geometry(hwnd: HWND) -> Option<WindowGeometry> {
+    WINDOW_GEOMETRY
         .lock()
         .unwrap()
-        .filter(|(handle, _)| *handle == hwnd)
-        .map(|(_, origin)| origin)
+        .filter(|geometry| geometry.hwnd == hwnd)
+}
+
+pub(crate) fn window_origin(hwnd: HWND) -> Option<POINT> {
+    window_geometry(hwnd).map(|geometry| geometry.origin)
 }
 
 pub(super) fn screen_origin() -> POINT {
-    WINDOW_ORIGIN
+    WINDOW_GEOMETRY
         .lock()
         .unwrap()
-        .map_or_else(POINT::default, |(_, origin)| origin)
+        .map_or_else(POINT::default, |geometry| geometry.origin)
 }
 
 impl Window {
     pub fn resize(&mut self, ctx: &mut Context, width: u32, height: u32) {
         self.width = width;
         self.height = height;
+        if let Some(geometry) = WINDOW_GEOMETRY
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|geometry| geometry.hwnd == self.hwnd)
+        {
+            geometry.width = width;
+            geometry.height = height;
+        }
         self.host.resize(width, height);
         if let Some(pixels) = self.pixels {
             kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
@@ -150,7 +170,12 @@ impl State {
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
-        *WINDOW_ORIGIN.lock().unwrap() = Some((hwnd, origin));
+        *WINDOW_GEOMETRY.lock().unwrap() = Some(WindowGeometry {
+            hwnd,
+            origin,
+            width,
+            height,
+        });
         stub!(hwnd)
     }
 }
@@ -247,7 +272,14 @@ pub fn MoveWindow(
     let state = state();
     let window = state.window.borrow();
     let mut window = window.as_ref().unwrap().borrow_mut();
-    *WINDOW_ORIGIN.lock().unwrap() = Some((window.hwnd, POINT { x: X, y: Y }));
+    if let Some(geometry) = WINDOW_GEOMETRY
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|geometry| geometry.hwnd == window.hwnd)
+    {
+        geometry.origin = POINT { x: X, y: Y };
+    }
     window.resize(ctx, nWidth as u32, nHeight as u32);
     if bRepaint {
         // ...
@@ -559,11 +591,7 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
 
 #[win32_derive::dllexport]
 pub fn IsWindow(_ctx: &mut Context, hwnd: HWND) -> bool {
-    state()
-        .window
-        .borrow()
-        .as_ref()
-        .is_some_and(|window| window.borrow().hwnd == hwnd)
+    window_geometry(hwnd).is_some()
 }
 
 #[win32_derive::dllexport]
@@ -576,28 +604,25 @@ pub fn GetMenu(_ctx: &mut Context, hwnd: HWND) -> HMENU {
 
 #[win32_derive::dllexport]
 pub fn GetWindowRect(ctx: &mut Context, hwnd: HWND, out: Ptr<RECT>) -> bool {
-    let window = state().window.borrow();
-    let Some(window) = window.as_ref() else {
+    let Some(geometry) = window_geometry(hwnd) else {
         kernel32::SetLastError(ctx, 1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     };
-    let window = window.borrow();
-    if window.hwnd != hwnd {
-        kernel32::SetLastError(ctx, 1400);
-        return false;
-    }
-    let rect = window.rect().add(window_origin(hwnd).unwrap_or_default());
+    let rect = RECT::from_size(geometry.width, geometry.height).add(geometry.origin);
     out.write(&mut ctx.memory, rect).is_some()
 }
 
 #[win32_derive::dllexport]
-pub fn GetClientRect(ctx: &mut Context, _hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
-    let rect = {
-        let window = state().window.borrow();
-        let window = window.as_ref().unwrap().borrow();
-        window.rect()
+pub fn GetClientRect(ctx: &mut Context, hwnd: HWND, out: Ptr<RECT>) -> bool {
+    let Some(geometry) = window_geometry(hwnd) else {
+        kernel32::SetLastError(ctx, 1400);
+        return false;
     };
-    lpRect.write(&mut ctx.memory, rect).is_some()
+    out.write(
+        &mut ctx.memory,
+        RECT::from_size(geometry.width, geometry.height),
+    )
+    .is_some()
 }
 
 const GWL_STYLE: i32 = -16;

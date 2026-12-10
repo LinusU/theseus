@@ -92,9 +92,12 @@ pub struct MSG {
 #[derive(Default)]
 pub struct MessageQueue {
     pub window: Option<Rc<RefCell<Window>>>,
-    messages: VecDeque<MSG>,
     quit: Option<MSG>,
 }
+
+// Host events and messages posted by workers share the main window queue.
+// Keep it separate from SDL window state so posters never borrow that state.
+static MESSAGES: Mutex<VecDeque<MSG>> = Mutex::new(VecDeque::new());
 
 win32flags! {
     pub struct MK {
@@ -199,8 +202,7 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
 /// Post a message to the application's queue (e.g. synthetic activation
 /// messages from ShowWindow).
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
-    let mut queue = state().message_queue.borrow_mut();
-    queue.messages.push_back(MSG {
+    MESSAGES.lock().unwrap().push_back(MSG {
         hwnd,
         message,
         wParam,
@@ -237,8 +239,8 @@ impl MessageQueue {
     }
 
     fn peek(&mut self) -> Option<MSG> {
-        if let Some(msg) = self.messages.front() {
-            Some(*msg)
+        if let Some(msg) = MESSAGES.lock().unwrap().front().copied() {
+            Some(msg)
         } else if self.quit.is_some() {
             self.quit
         } else {
@@ -247,7 +249,7 @@ impl MessageQueue {
     }
 
     fn pop(&mut self) -> Option<MSG> {
-        if let Some(msg) = self.messages.pop_front() {
+        if let Some(msg) = MESSAGES.lock().unwrap().pop_front() {
             Some(msg)
         } else if self.quit.is_some() {
             self.quit.take()
@@ -299,7 +301,7 @@ impl MessageQueue {
 
         if matches!(msg, host::Message::MouseLeave) {
             if let Some(hwnd) = state().mouse_leave.take() {
-                self.messages.push_back(MSG {
+                MESSAGES.lock().unwrap().push_back(MSG {
                     hwnd,
                     message: WM::MOUSELEAVE as u32,
                     wParam: 0,
@@ -335,7 +337,7 @@ impl MessageQueue {
         if msg.message == WM::QUIT as u32 {
             self.quit = Some(msg);
         } else {
-            self.messages.push_back(msg);
+            MESSAGES.lock().unwrap().push_back(msg);
         }
     }
 
