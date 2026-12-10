@@ -31,14 +31,6 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     true
 }
 
-#[win32_derive::dllexport]
-pub fn ExitThread(_ctx: &mut Context, dwExitCode: u32) {
-    // Wrong for a thread from CreateThread, which should end just that thread.
-    // Loud because getting here from a worker kills the process.
-    log::warn!("ExitThread({dwExitCode}): exiting the whole process");
-    std::process::exit(dwExitCode as i32);
-}
-
 #[repr(C)]
 #[derive(Debug, Default, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct STARTUPINFOA {

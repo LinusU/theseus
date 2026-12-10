@@ -1,3 +1,5 @@
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
 use runtime::Context;
 
 use crate::{
@@ -10,6 +12,8 @@ use crate::{
 const DEFAULT_STACK_SIZE: u32 = 1 << 20;
 const TLS_OUT_OF_INDEXES: u32 = u32::MAX;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+
+struct ExitThreadSignal;
 
 #[repr(C)]
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
@@ -83,8 +87,13 @@ impl kernel32::State {
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
-            proc(&mut new_ctx);
+            let result = catch_unwind(AssertUnwindSafe(|| proc(&mut new_ctx)));
             completion.signal();
+            if let Err(error) = result
+                && !error.is::<ExitThreadSignal>()
+            {
+                resume_unwind(error);
+            }
         });
         if let Err(error) = spawned {
             log::warn!("CreateThread: {error}");
@@ -155,6 +164,16 @@ pub fn GetCurrentThread(ctx: &mut Context) -> HANDLE {
 #[win32_derive::dllexport]
 pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
     ctx.thread_id
+}
+
+#[win32_derive::dllexport]
+pub fn ExitThread(ctx: &mut Context, dwExitCode: u32) {
+    if ctx.thread_id == 1 {
+        std::process::exit(dwExitCode as i32);
+    }
+    // Leave the worker's translated call stack, including calls through
+    // native wrappers that have an inlined guest continuation.
+    resume_unwind(Box::new(ExitThreadSignal));
 }
 
 #[win32_derive::dllexport]
