@@ -506,14 +506,31 @@ fn current_directory() -> String {
 #[win32_derive::dllexport]
 pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u8>) -> u32 {
     let path = current_directory();
-    let bytes = path.as_bytes();
+    write_directory(ctx, lpBuffer, nBufferLength, path.as_bytes())
+}
+
+fn write_directory(ctx: &mut Context, lpBuffer: Ptr<u8>, nBufferLength: u32, bytes: &[u8]) -> u32 {
     if (nBufferLength as usize) < bytes.len() + 1 {
         return bytes.len() as u32 + 1;
+    }
+    if lpBuffer.addr == 0 {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
     }
     ctx.memory[lpBuffer.addr..][..bytes.len()].copy_from_slice(bytes);
     ctx.memory
         .write::<u8>(lpBuffer.addr + bytes.len() as u32, 0);
     bytes.len() as u32
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemDirectoryA(ctx: &mut Context, out: Ptr<u8>, size: u32) -> u32 {
+    write_directory(ctx, out, size, b"C:\\Windows\\System32")
+}
+
+#[win32_derive::dllexport]
+pub fn GetWindowsDirectoryA(ctx: &mut Context, out: Ptr<u8>, size: u32) -> u32 {
+    write_directory(ctx, out, size, b"C:\\Windows")
 }
 
 #[win32_derive::dllexport]
