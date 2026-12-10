@@ -145,6 +145,55 @@ pub fn UnhandledExceptionFilter(_ctx: &mut Context, _ExceptionInfo: Ptr<()>) -> 
 }
 
 #[win32_derive::dllexport]
+pub fn IsBadReadPtr(ctx: &mut Context, ptr: Ptr<()>, size: u32) -> bool {
+    size != 0
+        && (ptr.addr < 0x1000
+            || ptr
+                .addr
+                .checked_add(size)
+                .is_none_or(|end| end as usize > ctx.memory.bytes.len()))
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadWritePtr(ctx: &mut Context, ptr: Ptr<()>, size: u32) -> bool {
+    IsBadReadPtr(ctx, ptr, size)
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadCodePtr(ctx: &mut Context, ptr: Ptr<()>) -> bool {
+    ctx.blocks
+        .binary_search_by_key(&ptr.addr, |&(address, _)| address)
+        .is_err()
+}
+
+fn bad_string_ptr(ctx: &Context, ptr: u32, limit: u32, char_size: usize) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let Some(bytes) = ctx
+        .memory
+        .bytes
+        .get(ptr as usize..)
+        .filter(|_| ptr >= 0x1000)
+    else {
+        return true;
+    };
+    let characters = bytes.chunks_exact(char_size);
+    characters.len() < limit as usize
+        && !characters.into_iter().any(|ch| ch.iter().all(|&b| b == 0))
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadStringPtrA(ctx: &mut Context, ptr: Ptr<u8>, limit: u32) -> bool {
+    bad_string_ptr(ctx, ptr.addr, limit, 1)
+}
+
+#[win32_derive::dllexport]
+pub fn IsBadStringPtrW(ctx: &mut Context, ptr: Ptr<u16>, limit: u32) -> bool {
+    bad_string_ptr(ctx, ptr.addr, limit, 2)
+}
+
+#[win32_derive::dllexport]
 pub fn VirtualAlloc(
     _ctx: &mut Context,
     lpAddress: Ptr<()>,
