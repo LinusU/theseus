@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
     sync::{LazyLock, Mutex},
@@ -99,6 +99,32 @@ pub struct MessageQueue {
 // Keep it separate from SDL window state so posters never borrow that state.
 static MESSAGES: Mutex<VecDeque<MSG>> = Mutex::new(VecDeque::new());
 
+thread_local! {
+    static LAST_MESSAGE: Cell<(u32, POINT)> = const { Cell::new((0, POINT { x: 0, y: 0 })) };
+}
+
+#[win32_derive::dllexport]
+pub fn GetMessageTime(_ctx: &mut Context) -> i32 {
+    LAST_MESSAGE.get().0 as i32
+}
+
+#[win32_derive::dllexport]
+pub fn GetMessagePos(_ctx: &mut Context) -> u32 {
+    let point = LAST_MESSAGE.get().1;
+    u32::from(point.x as u16) | (u32::from(point.y as u16) << 16)
+}
+
+fn cursor_snapshot() -> POINT {
+    let point = {
+        let input = lock_input();
+        POINT {
+            x: input.mouse.x,
+            y: input.mouse.y,
+        }
+    };
+    point.add(super::window::screen_origin())
+}
+
 win32flags! {
     pub struct MK {
         const LBUTTON = 0x0001;
@@ -151,7 +177,7 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
         message: wm as u32,
         wParam: wParam.bits(),
         lParam: (message.y as u16 as u32) << 16 | message.x as u16 as u32,
-        time: 0, // todo
+        time: host::host().time(),
         pt: POINT {
             x: message.x as i32,
             y: message.y as i32,
@@ -195,21 +221,22 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
         wParam: message_vkey(key.vkey) as u32,
         lParam,
         time: host::host().time(),
-        pt: POINT::default(),
+        pt: cursor_snapshot(),
     }
 }
 
 /// Post a message to the application's queue (e.g. synthetic activation
 /// messages from ShowWindow).
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
-    MESSAGES.lock().unwrap().push_back(MSG {
+    let msg = MSG {
         hwnd,
         message,
         wParam,
         lParam,
-        time: 0,
-        pt: POINT::default(),
-    });
+        time: host::host().time(),
+        pt: cursor_snapshot(),
+    };
+    MESSAGES.lock().unwrap().push_back(msg);
 }
 
 #[win32_derive::dllexport]
@@ -233,8 +260,8 @@ impl MessageQueue {
             message: WM::PAINT as u32,
             wParam: 0,
             lParam: 0,
-            time: 0,
-            pt: POINT::default(),
+            time: host::host().time(),
+            pt: cursor_snapshot(),
         })
     }
 
@@ -307,7 +334,7 @@ impl MessageQueue {
                     wParam: 0,
                     lParam: 0,
                     time: host::host().time(),
-                    pt: POINT::default(),
+                    pt: cursor_snapshot(),
                 });
             }
             return;
@@ -360,8 +387,8 @@ impl MessageQueue {
                     message: WM::QUIT as u32,
                     wParam: 0, // todo
                     lParam: 0, // todo
-                    time: 0,   // todo
-                    pt: POINT::default(),
+                    time: host::host().time(),
+                    pt: cursor_snapshot(),
                 }
             }
         }
@@ -450,6 +477,7 @@ pub fn PeekMessageA(
         assert_eq!(msg.hwnd, hWnd);
     }
     lpMsg.write(&mut ctx.memory, msg).unwrap();
+    LAST_MESSAGE.set((msg.time, msg.pt));
     if remove {
         queue.pop();
     }
@@ -489,6 +517,8 @@ pub fn GetMessageW(
 ) -> i32 {
     let msg = state().message_queue.borrow_mut().read();
     if msg.message == WM::QUIT as u32 {
+        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        LAST_MESSAGE.set((msg.time, msg.pt));
         return 0;
     }
 
@@ -501,6 +531,7 @@ pub fn GetMessageW(
         assert_eq!(msg.hwnd, hWnd);
     }
     lpMsg.write(&mut ctx.memory, msg).unwrap();
+    LAST_MESSAGE.set((msg.time, msg.pt));
 
     1 // no error, no WM_QUIT
 }
@@ -576,8 +607,8 @@ pub fn PostQuitMessage(_ctx: &mut Context, nExitCode: i32) {
         message: WM::QUIT as u32,
         wParam: nExitCode as u32,
         lParam: 0,
-        time: 0,
-        pt: POINT::default(),
+        time: host::host().time(),
+        pt: cursor_snapshot(),
     });
 }
 
