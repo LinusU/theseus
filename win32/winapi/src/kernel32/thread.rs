@@ -67,8 +67,9 @@ impl kernel32::State {
         ctx: &mut Context,
         name: String,
         proc: impl FnOnce(&mut Context) + Send + 'static,
-    ) {
-        let handle = self.objects.add(Object::Thread);
+    ) -> HANDLE {
+        let completion = super::Event::completion();
+        let handle = self.objects.add(Object::Thread(completion.clone()));
         let mut new_ctx = Context {
             cpu: runtime::CPU::default(),
             thread_handle: handle.to_raw(),
@@ -81,10 +82,16 @@ impl kernel32::State {
         };
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
-        std::thread::Builder::new()
-            .name(name)
-            .spawn(move || proc(&mut new_ctx))
-            .unwrap();
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            proc(&mut new_ctx);
+            completion.signal();
+        });
+        if let Err(error) = spawned {
+            log::warn!("CreateThread: {error}");
+            self.objects.remove(handle);
+            return HANDLE::null();
+        }
+        handle
     }
 
     // shared between the process initial thread and create_thread
@@ -121,16 +128,23 @@ pub fn CreateThread(
     lpStartAddress: Ptr<()>,
     lpParameter: Ptr<()>,
     _dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
-    _lpThreadId: Ptr<u32>,
+    lpThreadId: Ptr<u32>,
 ) -> HANDLE {
+    if lpStartAddress.addr < 0x1000 {
+        super::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
     let mut lock = kernel32::lock();
     let id = lock.next_thread_id;
     let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
-    lock.create_thread(ctx, name, move |ctx| {
+    let handle = lock.create_thread(ctx, name, move |ctx| {
         let f = ctx.indirect32(lpStartAddress.addr);
         ctx.call32_x86(f, vec![lpParameter.addr]);
     });
-    HANDLE::from_raw(id)
+    if !handle.is_null() && lpThreadId.addr != 0 {
+        lpThreadId.write(&mut ctx.memory, id);
+    }
+    handle
 }
 
 #[win32_derive::dllexport]
