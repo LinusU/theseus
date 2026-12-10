@@ -364,12 +364,12 @@ impl Surface {
             }
             2..=4 if self.format.dwFlags & 0x40 != 0 => {
                 let size = self.bytes_per_pixel as usize;
-                let mut rgba = Vec::with_capacity(pixels.len() / size * 4);
-                for pixel in pixels.chunks_exact(size) {
+                let channels = PackedColor::new(&self.format);
+                let mut rgba = vec![0; pixels.len() / size * 4];
+                for (src, dst) in pixels.chunks_exact(size).zip(rgba.chunks_exact_mut(4)) {
                     let mut raw = [0; 4];
-                    raw[..size].copy_from_slice(pixel);
-                    let raw = u32::from_le_bytes(raw);
-                    rgba.extend(unpack_color(&self.format, raw));
+                    raw[..size].copy_from_slice(src);
+                    dst.copy_from_slice(&channels.unpack(u32::from_le_bytes(raw)));
                 }
                 rgba.into()
             }
@@ -485,41 +485,66 @@ pub(super) fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
     (r << 11) | (g << 5) | b
 }
 
-fn unpack_color(format: &DDPIXELFORMAT, raw: u32) -> [u8; 4] {
-    [
-        format.dwRBitMask,
-        format.dwGBitMask,
-        format.dwBBitMask,
-        format.dwRGBAlphaBitMask,
-    ]
-    .map(|mask| {
-        if mask == 0 {
-            return 255;
-        }
-        let shift = mask.trailing_zeros();
-        let max = u64::from(mask >> shift);
-        let value = u64::from((raw & mask) >> shift);
-        ((value * 255 + max / 2) / max) as u8
-    })
+struct ColorChannel {
+    mask: u32,
+    shift: u32,
+    max: u64,
 }
 
-pub(super) fn pack_color(format: &DDPIXELFORMAT, rgba: [u8; 4]) -> u32 {
-    let masks = [
-        format.dwRBitMask,
-        format.dwGBitMask,
-        format.dwBBitMask,
-        format.dwRGBAlphaBitMask,
-    ];
-    masks
-        .into_iter()
-        .zip(rgba)
-        .filter(|(mask, _)| *mask != 0)
-        .fold(0, |raw, (mask, value)| {
-            let shift = mask.trailing_zeros();
-            let max = u64::from(mask >> shift);
-            let component = (u64::from(value) * max + 127) / 255;
-            raw | ((component as u32) << shift) & mask
-        })
+impl ColorChannel {
+    fn new(mask: u32) -> Self {
+        let shift = mask.trailing_zeros().min(31);
+        Self {
+            mask,
+            shift,
+            max: u64::from(mask >> shift),
+        }
+    }
+
+    fn unpack(&self, raw: u32) -> u8 {
+        if self.mask == 0 {
+            return 255;
+        }
+        let value = u64::from((raw & self.mask) >> self.shift);
+        ((value * 255 + self.max / 2) / self.max) as u8
+    }
+
+    fn pack(&self, value: u8) -> u32 {
+        let component = (u64::from(value) * self.max + 127) / 255;
+        ((component as u32) << self.shift) & self.mask
+    }
+}
+
+pub(super) struct PackedColor {
+    r: ColorChannel,
+    g: ColorChannel,
+    b: ColorChannel,
+    a: ColorChannel,
+}
+
+impl PackedColor {
+    pub(super) fn new(format: &DDPIXELFORMAT) -> Self {
+        Self {
+            r: ColorChannel::new(format.dwRBitMask),
+            g: ColorChannel::new(format.dwGBitMask),
+            b: ColorChannel::new(format.dwBBitMask),
+            a: ColorChannel::new(format.dwRGBAlphaBitMask),
+        }
+    }
+
+    fn unpack(&self, raw: u32) -> [u8; 4] {
+        [
+            self.r.unpack(raw),
+            self.g.unpack(raw),
+            self.b.unpack(raw),
+            self.a.unpack(raw),
+        ]
+    }
+
+    pub(super) fn pack(&self, rgba: [u8; 4]) -> u32 {
+        let [r, g, b, a] = rgba;
+        self.r.pack(r) | self.g.pack(g) | self.b.pack(b) | self.a.pack(a)
+    }
 }
 
 /// Report capabilities for the implemented DirectDraw operations. All DDCAPS
@@ -968,16 +993,17 @@ mod tests {
     fn rgb565_fast_path_preserves_pixel_values() {
         let format = format_for_bpp(2);
         assert!(is_rgb565(&format));
+        let masks = PackedColor::new(&format);
         for raw in 0..=u16::MAX {
             let rgba = unpack_rgb565(raw);
-            assert_eq!(rgba, unpack_color(&format, u32::from(raw)));
+            assert_eq!(rgba, masks.unpack(u32::from(raw)));
             assert_eq!(pack_rgb565(rgba[0], rgba[1], rgba[2]), raw);
         }
         for value in 0..=u8::MAX {
             let rgba = [value, value, value, 255];
             assert_eq!(
                 u32::from(pack_rgb565(value, value, value)),
-                pack_color(&format, rgba)
+                masks.pack(rgba)
             );
         }
     }

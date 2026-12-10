@@ -10,7 +10,7 @@ use std::{
 use runtime::{Context, Memory};
 
 use super::{DD, Device, d3d_state, position_size, texcoord_count, texcoord_size, vertex_size};
-use crate::ddraw::{Surface, Target, gpu, is_rgb565, pack_color, pack_rgb565, state};
+use crate::ddraw::{PackedColor, Surface, Target, gpu, is_rgb565, pack_rgb565, state};
 
 struct BoundTarget {
     surface: u32,
@@ -51,8 +51,9 @@ impl Renderer {
                 dst.copy_from_slice(&pack_rgb565(src[0], src[1], src[2]).to_le_bytes());
             }
         } else {
+            let channels = PackedColor::new(&surface.format);
             for (dst, src) in dest.chunks_exact_mut(size).zip(pixels.chunks_exact(4)) {
-                let raw = pack_color(&surface.format, src.try_into().unwrap()).to_le_bytes();
+                let raw = channels.pack(src.try_into().unwrap()).to_le_bytes();
                 dst.copy_from_slice(&raw[..size]);
             }
         }
