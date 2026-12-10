@@ -49,6 +49,19 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const DSERR_NODRIVER: u32 = make_dserror(120);
 const DSERR_INVALIDPARAM: u32 = 0x80070057;
 
+pub(crate) const CLSID_DIRECTSOUND: crate::ddraw::GUID = crate::ddraw::GUID::new(
+    0x47d4d946,
+    0x62e8,
+    0x11cf,
+    [0x93, 0xbc, 0x44, 0x45, 0x53, 0x54, 0, 0],
+);
+pub(crate) const IID_IDIRECTSOUND: crate::ddraw::GUID = crate::ddraw::GUID::new(
+    0x279afa83,
+    0x4981,
+    0x11ce,
+    [0xa5, 0x21, 0, 0x20, 0xaf, 0x0b, 0xe5, 0x60],
+);
+
 /// DSBVOLUME/DSBPAN are in hundredths of a decibel of attenuation, with 0 as
 /// full volume and -10000 as silence.
 const DSBVOLUME_MIN: i32 = -10000;
@@ -181,6 +194,7 @@ impl Buffer {
 }
 
 struct State {
+    devices: HashMap<u32, u32>,
     buffers: HashMap<u32, Buffer>,
     stream: Option<host::AudioStream>,
     /// Heap holding the buffers' PCM data.
@@ -199,6 +213,7 @@ fn init() {
     let mut state = STATE.lock().unwrap();
     if state.is_none() {
         *state = Some(State {
+            devices: HashMap::new(),
             buffers: HashMap::default(),
             stream: None,
             heap: None,
@@ -313,6 +328,7 @@ pub fn DirectSoundCreate(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u
     let mut kernel32 = kernel32::lock();
     let addr = IDirectSound::new(ctx, &mut kernel32.process_heap);
     drop(kernel32);
+    lock().devices.insert(addr, 1);
     ctx.memory.write(ppDS, addr);
     DS_OK
 }
@@ -347,17 +363,52 @@ pub mod IDirectSound {
     ];
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        DSERR_INVALIDPARAM
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+        const E_POINTER: u32 = 0x8000_4003;
+        const E_NOINTERFACE: u32 = 0x8000_4002;
+        let iid = crate::ole32::read_guid(ctx, riid);
+        let start = out as usize;
+        let Some(slot) = ctx.memory.bytes.get_mut(start..start.saturating_add(4)) else {
+            return E_POINTER;
+        };
+        if out < 0x1000 {
+            return E_POINTER;
+        }
+        slot.fill(0);
+        let Some(iid) = iid else {
+            return E_POINTER;
+        };
+        if (iid != IID_IDIRECTSOUND && iid != crate::ole32::IID_IUNKNOWN) || AddRef(ctx, this) == 0
+        {
+            return E_NOINTERFACE;
+        }
+        ctx.memory.write(out, this);
+        DS_OK
     }
 
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        1
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        let mut state = lock();
+        let Some(refs) = state.devices.get_mut(&this) else {
+            return 0;
+        };
+        *refs += 1;
+        *refs
     }
 
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let mut state = lock();
+        let Some(refs) = state.devices.get_mut(&this) else {
+            return 0;
+        };
+        *refs -= 1;
+        if *refs != 0 {
+            return *refs;
+        }
+        state.devices.remove(&this);
+        drop(state);
+        kernel32::lock().process_heap.free(&mut ctx.memory, this);
         0
     }
 
