@@ -209,6 +209,99 @@ fn create_file(
     }
 }
 
+#[repr(C)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
+pub struct OFSTRUCT {
+    size: u8,
+    fixed_disk: u8,
+    error: u16,
+    reserved: [u16; 2],
+    path: [u8; 128],
+}
+
+#[win32_derive::dllexport]
+pub fn OpenFile(ctx: &mut Context, name: Ptr<u8>, reopen: Ptr<OFSTRUCT>, style: u32) -> i32 {
+    const OF_PARSE: u32 = 0x0100;
+    const OF_CREATE: u32 = 0x1000;
+    const OF_EXIST: u32 = 0x4000;
+    const OF_REOPEN: u32 = 0x8000;
+    const HFILE_ERROR: i32 = -1;
+
+    let start = reopen.addr as usize;
+    let size = std::mem::size_of::<OFSTRUCT>();
+    if start < 0x1000 || start.saturating_add(size) > ctx.memory.bytes.len() {
+        super::SetLastError(ctx, 87);
+        return HFILE_ERROR;
+    }
+    let path = if style & OF_REOPEN != 0 {
+        let saved = reopen.read(&ctx.memory).unwrap();
+        let length = saved
+            .path
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(saved.path.len());
+        String::from_utf8_lossy(&saved.path[..length]).into_owned()
+    } else if name.addr >= 0x1000 && (name.addr as usize) < ctx.memory.bytes.len() {
+        ctx.memory.read_str(name.addr)
+    } else {
+        String::new()
+    };
+
+    let resolved = resolve_path(&path);
+    let absolute = resolved.strip_prefix(initial_cwd()).map_or_else(
+        |_| path.replace('/', "\\"),
+        |relative| format!("C:\\{}", relative.to_string_lossy().replace('/', "\\")),
+    );
+    let mut info = OFSTRUCT {
+        size: size as u8,
+        fixed_disk: 1,
+        error: 0,
+        reserved: [0; 2],
+        path: [0; 128],
+    };
+    let mut result = HFILE_ERROR;
+    if path.is_empty() {
+        info.error = 2; // ERROR_FILE_NOT_FOUND
+    } else if absolute.len() >= info.path.len() {
+        info.error = 206; // ERROR_FILENAME_EXCED_RANGE
+    } else {
+        info.path[..absolute.len()].copy_from_slice(absolute.as_bytes());
+        if style & OF_PARSE != 0 {
+            result = 0;
+        } else if style & (0x0200 | 0x0400 | 0x2000) != 0 || style & 3 == 3 {
+            info.error = 50; // ERROR_NOT_SUPPORTED
+        } else {
+            let (access, disposition) = if style & OF_CREATE != 0 {
+                (
+                    GENERIC_READ | GENERIC_WRITE,
+                    CreationDisposition::CREATE_ALWAYS,
+                )
+            } else {
+                let access = match style & 3 {
+                    1 => GENERIC_WRITE,
+                    2 => GENERIC_READ | GENERIC_WRITE,
+                    _ => GENERIC_READ,
+                };
+                (access, CreationDisposition::OPEN_EXISTING)
+            };
+            let handle = create_file(ctx, &path, access, disposition);
+            if handle.is_invalid() {
+                info.error = super::GetLastError(ctx) as u16;
+            } else {
+                result = handle.to_raw() as i32;
+                if style & OF_EXIST != 0 {
+                    CloseHandle(ctx, handle);
+                }
+            }
+        }
+    }
+    if info.error != 0 {
+        super::SetLastError(ctx, u32::from(info.error));
+    }
+    reopen.write(&mut ctx.memory, info);
+    result
+}
+
 #[win32_derive::dllexport]
 pub fn ReadFile(
     ctx: &mut Context,
