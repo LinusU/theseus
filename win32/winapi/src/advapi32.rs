@@ -6,7 +6,7 @@
 //! update the tree but are not persisted.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     sync::{Mutex, MutexGuard},
 };
 
@@ -18,8 +18,10 @@ pub type HKEY = u32;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MORE_DATA: u32 = 234;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 const HKEY_CLASSES_ROOT: HKEY = 0x8000_0000;
 const HKEY_CURRENT_USER: HKEY = 0x8000_0001;
@@ -68,10 +70,15 @@ impl Value {
 pub struct Registry {
     /// Full key path (root name plus subkeys, case-insensitive) => values by
     /// name (case-insensitive; the default value is the empty name).
-    keys: HashMap<String, HashMap<String, Value>>,
+    keys: HashMap<String, BTreeMap<String, NamedValue>>,
     /// Open key handles => key path.
     handles: HashMap<HKEY, String>,
     next_handle: HKEY,
+}
+
+struct NamedValue {
+    name: String,
+    value: Value,
 }
 
 fn root_name(hkey: HKEY) -> Option<&'static str> {
@@ -118,16 +125,26 @@ impl Registry {
     }
 
     pub fn set(&mut self, path: &str, name: &str, value: Value) {
-        self.keys
-            .entry(normalize(path))
-            .or_default()
-            .insert(name.to_ascii_lowercase(), value);
+        let values = self.keys.entry(normalize(path)).or_default();
+        match values.entry(name.to_ascii_lowercase()) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().value = value;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(NamedValue {
+                    name: name.to_owned(),
+                    value,
+                });
+            }
+        }
     }
 
     pub fn get(&self, path: &str, name: &str) -> Option<&Value> {
-        self.keys
+        let entry = self
+            .keys
             .get(&normalize(path))?
-            .get(&name.to_ascii_lowercase())
+            .get(&name.to_ascii_lowercase())?;
+        Some(&entry.value)
     }
 
     /// Load a file in regedit's `.reg` export syntax:
@@ -374,6 +391,17 @@ fn query_value(
             }
         }
     };
+    copy_value(ctx, &value, lpType, lpData, lpcbData, wide)
+}
+
+fn copy_value(
+    ctx: &mut Context,
+    value: &Value,
+    lpType: Ptr<u32>,
+    lpData: u32,
+    lpcbData: Ptr<u32>,
+    wide: bool,
+) -> u32 {
     if lpType.addr != 0 {
         lpType.write(&mut ctx.memory, value.reg_type());
     }
@@ -391,6 +419,50 @@ fn query_value(
     }
     ctx.memory[lpData..][..bytes.len()].copy_from_slice(&bytes);
     ERROR_SUCCESS
+}
+
+#[win32_derive::dllexport]
+pub fn RegEnumValueA(
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpValueName: Ptr<u8>,
+    lpcchValueName: Ptr<u32>,
+    lpReserved: u32,
+    lpType: Ptr<u32>,
+    lpData: u32,
+    lpcbData: Ptr<u32>,
+) -> u32 {
+    if lpValueName.addr == 0
+        || lpcchValueName.addr == 0
+        || lpReserved != 0
+        || (lpData != 0 && lpcbData.addr == 0)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let lock = registry();
+    let registry = lock.as_ref().unwrap();
+    let Some(path) = registry.resolve(hKey, "") else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let Some(NamedValue { name, value }) = registry
+        .keys
+        .get(&normalize(&path))
+        .and_then(|values| values.values().nth(dwIndex as usize))
+    else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let capacity = lpcchValueName.read(&ctx.memory).unwrap_or(0);
+    if capacity as usize <= name.len() {
+        return ERROR_MORE_DATA;
+    }
+    let result = copy_value(ctx, value, lpType, lpData, lpcbData, false);
+    if result == ERROR_SUCCESS {
+        ctx.memory[lpValueName.addr..][..name.len()].copy_from_slice(name.as_bytes());
+        ctx.memory.write(lpValueName.addr + name.len() as u32, 0u8);
+        lpcchValueName.write(&mut ctx.memory, name.len() as u32);
+    }
+    result
 }
 
 #[win32_derive::dllexport]
