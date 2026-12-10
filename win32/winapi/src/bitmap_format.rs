@@ -85,6 +85,7 @@ pub struct Bitmap {
     pub height: u32,
     pub is_bottom_up: bool,
     pub bit_count: u8,
+    pub bgr32: bool,
     pub palette: Box<[COLORREF]>,
     pub pixels: u32,
 }
@@ -112,13 +113,14 @@ impl Bitmap {
             height,
             is_bottom_up: false,
             bit_count: 32,
+            bgr32: false,
             palette: Box::new([]),
             pixels,
         }
     }
 
     pub fn is_simple(&self) -> bool {
-        self.is_bottom_up == false && self.bit_count == 32 && self.palette.len() == 0
+        !self.is_bottom_up && self.bit_count == 32 && !self.bgr32
     }
 
     pub fn stride(&self) -> u32 {
@@ -138,6 +140,64 @@ impl Bitmap {
         &mut memory.bytes[self.pixels_range()]
     }
 
+    pub fn from_info(buf: &[u8]) -> Option<(Self, &[u8])> {
+        let (header, pixels) = BITMAPINFOHEADER::read_from_prefix(buf).ok()?;
+        if header.biSize != 40
+            || header.biWidth == 0
+            || header.biWidth > i32::MAX as u32
+            || header.biHeight == 0
+            || header.biHeight == i32::MIN as u32
+            || header.biPlanes != 1
+            || header.biCompression != BI::RGB as u32
+            || !matches!(header.biBitCount, 1 | 4 | 8 | 16 | 24 | 32)
+        {
+            return None;
+        }
+        let bits = u32::from(header.biBitCount);
+        let stride = header.biWidth.checked_mul(bits)?.checked_add(31)? & !31;
+        (stride / 8).checked_mul(header.height())?;
+        let colors = if bits <= 8 { 1 << bits } else { 0 };
+        let palette_len = if colors == 0 || header.biClrUsed == 0 {
+            colors
+        } else {
+            header.biClrUsed
+        };
+        if palette_len > colors {
+            return None;
+        }
+        let (palette, pixels) =
+            <[[u8; 4]]>::ref_from_prefix_with_elems(pixels, palette_len as usize).ok()?;
+        let palette = palette
+            .iter()
+            .map(|&[b, g, r, _]| COLORREF::from_rgb(r, g, b))
+            .collect();
+        Some((
+            Self {
+                width: header.biWidth,
+                height: header.height(),
+                is_bottom_up: header.is_bottom_up(),
+                bit_count: bits as u8,
+                bgr32: bits == 32,
+                palette,
+                pixels: 0,
+            },
+            pixels,
+        ))
+    }
+
+    pub fn from_file(buf: &[u8]) -> Option<(Self, &[u8])> {
+        if buf.get(..2)? != b"BM" {
+            return None;
+        }
+        let offset = u32::from_le_bytes(buf.get(10..14)?.try_into().ok()?) as usize;
+        let (bitmap, after_header) = Self::from_info(buf.get(14..)?)?;
+        if offset < buf.len() - after_header.len() {
+            return None;
+        }
+        let pixels = buf.get(offset..offset.checked_add(bitmap.pixels_len())?)?;
+        Some((bitmap, pixels))
+    }
+
     // TODO: when parsing a bitmap from memory it's unclear how much memory we'll need
     // to read until we've read the bitmap header.  This means the caller cannot know how
     // big of a slice to provide.
@@ -150,8 +210,9 @@ impl Bitmap {
                 Self::parseBMPv2(&header, rest)
             }
             40 => {
-                let (header, rest) = BITMAPINFOHEADER::read_from_prefix(buf).unwrap();
-                Self::parseBMPv3(&header, rest)
+                let (bitmap, pixels) = Self::from_info(buf).expect("unsupported bitmap info");
+                let len = bitmap.pixels_len();
+                (bitmap, &pixels[..len])
             }
             _ => unimplemented!("unimplemented bitmap header size {}", header_size),
         }
@@ -176,38 +237,7 @@ impl Bitmap {
             height: header.bcHeight as u32,
             is_bottom_up: true, // MSDN: "BITMAPCOREHEADER bitmaps cannot be top-down bitmaps"
             bit_count: header.bcBitCount as u8,
-            palette,
-            pixels: 0,
-        };
-        (bitmap, pixels)
-    }
-
-    /// buf is the bytes following the header.
-    fn parseBMPv3<'a>(header: &BITMAPINFOHEADER, buf: &'a [u8]) -> (Self, &'a [u8]) {
-        if header.biCompression != BI::RGB as u32 {
-            todo!("compression {:?}", header.biCompression);
-        }
-        let palette_len = if header.biClrUsed > 0 {
-            header.biClrUsed as usize
-        } else if header.biBitCount <= 8 {
-            2usize.pow(header.biBitCount as u32)
-        } else {
-            todo!()
-        };
-
-        let (palette, buf) = <[[u8; 4]]>::ref_from_prefix_with_elems(buf, palette_len).unwrap(); // RGBQUAD
-        let palette = palette
-            .into_iter()
-            .map(|&[b, g, r, _]| COLORREF::from_rgb(r, g, b))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        let pixels = &buf[..(header.height() as usize * header.stride())];
-        let bitmap = Bitmap {
-            width: header.biWidth,
-            height: header.height(),
-            is_bottom_up: header.is_bottom_up(),
-            bit_count: header.biBitCount as u8,
+            bgr32: false,
             palette,
             pixels: 0,
         };
@@ -218,24 +248,75 @@ impl Bitmap {
         match self.bit_count {
             32 => {
                 let len = ((x2 - x1) * 4) as usize;
-                dst[..len].copy_from_slice(&pixels[(y * self.stride() + x1 * 4) as usize..][..len]);
+                let source = &pixels[(y * self.stride() + x1 * 4) as usize..][..len];
+                dst[..len].copy_from_slice(source);
+                if self.bgr32 {
+                    for pixel in dst[..len].chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                        pixel[3] = 255;
+                    }
+                }
+            }
+            24 => {
+                let row = &pixels[(y * self.stride() + x1 * 3) as usize..];
+                for (src, dst) in row
+                    .chunks_exact(3)
+                    .zip(dst.chunks_exact_mut(4))
+                    .take((x2 - x1) as usize)
+                {
+                    dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                }
+            }
+            16 => {
+                let row = &pixels[(y * self.stride() + x1 * 2) as usize..];
+                for (src, dst) in row
+                    .chunks_exact(2)
+                    .zip(dst.chunks_exact_mut(4))
+                    .take((x2 - x1) as usize)
+                {
+                    let pixel = u16::from_le_bytes([src[0], src[1]]);
+                    let expand = |shift: u32| (((pixel >> shift) & 31u16) * 255 / 31) as u8;
+                    dst.copy_from_slice(&[expand(10), expand(5), expand(0), 255]);
+                }
             }
             8 => {
                 let src = &pixels[(y * self.stride()) as usize..];
                 for (srci, dsti) in (x1..x2).zip((0..).step_by(4)) {
-                    let color = self.palette[src[srci as usize] as usize];
+                    let color = self
+                        .palette
+                        .get(src[srci as usize] as usize)
+                        .copied()
+                        .unwrap_or_default();
                     dst[dsti..][..4].copy_from_slice(&color.to_pixel());
                 }
             }
             4 => {
                 let src = &pixels[(y * self.stride()) as usize..];
                 for (srci, dsti) in (x1..x2).zip((0..).step_by(4)) {
-                    let color = self.palette[if srci % 2 == 0 {
-                        src[(srci / 2) as usize] >> 4
-                    } else {
-                        src[(srci / 2) as usize] & 0xf
-                    } as usize];
+                    let color = self
+                        .palette
+                        .get(if srci % 2 == 0 {
+                            src[(srci / 2) as usize] >> 4
+                        } else {
+                            src[(srci / 2) as usize] & 0xf
+                        } as usize)
+                        .copied()
+                        .unwrap_or_default();
                     dst[dsti..][..4].copy_from_slice(&color.to_pixel());
+                }
+            }
+            1 => {
+                let src = &pixels[(y * self.stride()) as usize..];
+                for (x, dst) in (x1..x2).zip(dst.chunks_exact_mut(4)) {
+                    let index = (src[(x / 8) as usize] >> (7 - x % 8)) & 1;
+                    dst.copy_from_slice(
+                        &self
+                            .palette
+                            .get(index as usize)
+                            .copied()
+                            .unwrap_or_default()
+                            .to_pixel(),
+                    );
                 }
             }
             _ => todo!("{}", self.bit_count),

@@ -5,8 +5,24 @@ use crate::{gdi32::HDC, stub};
 pub type HGDIOBJ = u32;
 
 #[win32_derive::dllexport]
-pub fn DeleteObject(_ctx: &mut Context, _ho: HGDIOBJ) -> bool {
-    stub!(true)
+pub fn DeleteObject(ctx: &mut Context, handle: HGDIOBJ) -> bool {
+    let pixels = {
+        let mut state = crate::gdi32::lock();
+        let handle = crate::HANDLE::from_raw(handle);
+        let Some(&pixels) = state.owned_bitmap_pixels.get(&handle) else {
+            return stub!(true);
+        };
+        if state.dcs.iter().any(|(_, dc)| dc.bitmap.0 == handle) {
+            return false;
+        }
+        state.owned_bitmap_pixels.remove(&handle);
+        state.objects.remove(handle);
+        pixels
+    };
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, pixels);
+    true
 }
 
 #[win32_derive::dllexport]

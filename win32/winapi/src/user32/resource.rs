@@ -1,7 +1,7 @@
 use runtime::*;
 
 use super::*;
-use crate::{Ptr, dllexport::win32flags, gdi32, handle::HANDLE, kernel32, stub};
+use crate::{Ptr, gdi32, handle::HANDLE, kernel32, stub};
 
 #[win32_derive::dllexport]
 pub fn LoadIconA(_ctx: &mut Context, _hInstance: HINSTANCE, _lpIconName: Ptr<u8>) -> HICON {
@@ -13,12 +13,6 @@ pub enum IMAGE {
     BITMAP = 0,
     ICON = 1,
     CURSOR = 2,
-}
-
-win32flags! {
-    pub struct LR {
-        // TODO: add flags
-    }
 }
 
 fn is_intresource(x: u32) -> bool {
@@ -33,34 +27,68 @@ pub fn LoadImageA(
     typ: IMAGE,
     cx: u32,
     cy: u32,
-    fuLoad: LR,
+    flags: u32,
 ) -> HANDLE {
-    assert!(is_intresource(name.addr));
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    if flags & LR_LOADFROMFILE != 0 {
+        if typ != IMAGE::BITMAP || is_intresource(name.addr) {
+            return HANDLE::null();
+        }
+        return load_bitmap_file(ctx, name, cx, cy);
+    }
+    if typ == IMAGE::CURSOR {
+        return HANDLE::from_raw(LoadCursorA(ctx, hInst, name));
+    }
+    if typ != IMAGE::BITMAP || !is_intresource(name.addr) {
+        return HANDLE::null();
+    }
     let name = exe::ResourceName::Id(name.addr);
-
-    assert!(typ == IMAGE::BITMAP);
-    let typ = exe::ResourceName::Id(match typ {
-        IMAGE::CURSOR => exe::RT::CURSOR,
-        IMAGE::BITMAP => exe::RT::BITMAP,
-        IMAGE::ICON => exe::RT::ICON,
-    } as u32);
-
-    // assert!(cx == 0);
-    // assert!(cy == 0);
-    assert!(fuLoad.is_empty());
-
+    let typ = exe::ResourceName::Id(exe::RT::BITMAP as u32);
     let Some(buf) = kernel32::lock().find_module_resource(ctx, hInst, typ, name) else {
         log::warn!("LoadImage: resource not found");
         return HANDLE::null();
     };
     let (mut bitmap, pixels) = gdi32::Bitmap::parse(buf);
-    assert_eq!(bitmap.width, cx);
-    assert_eq!(bitmap.height, cy);
+    if (cx != 0 && bitmap.width != cx) || (cy != 0 && bitmap.height != cy) {
+        return HANDLE::null();
+    }
 
     let pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) };
     bitmap.pixels = pixels as u32;
 
     gdi32::lock().new_bitmap_handle(bitmap).0
+}
+
+fn load_bitmap_file(ctx: &mut Context, name: Ptr<u8>, cx: u32, cy: u32) -> HANDLE {
+    use std::io::Read;
+
+    let name = ctx.memory.read_str(name.addr);
+    let path = kernel32::resolve_path(&name);
+    let Ok(file) = host::fs::OpenOptions::new().read(true).open(path) else {
+        kernel32::SetLastError(ctx, 2); // ERROR_FILE_NOT_FOUND
+        return HANDLE::null();
+    };
+    let mut bytes = Vec::new();
+    if file.take(64 << 20).read_to_end(&mut bytes).is_err() {
+        return HANDLE::null();
+    }
+    let Some((mut bitmap, pixels)) = gdi32::Bitmap::from_file(&bytes) else {
+        kernel32::SetLastError(ctx, 13); // ERROR_INVALID_DATA
+        return HANDLE::null();
+    };
+    if (cx != 0 && bitmap.width != cx) || (cy != 0 && bitmap.height != cy) {
+        return HANDLE::null();
+    }
+    let pixels_addr = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, pixels.len() as u32);
+    let Some(pixels_addr) = pixels_addr else {
+        kernel32::SetLastError(ctx, 8); // ERROR_NOT_ENOUGH_MEMORY
+        return HANDLE::null();
+    };
+    bitmap.pixels = pixels_addr;
+    bitmap.pixels_mut(&mut ctx.memory).copy_from_slice(pixels);
+    gdi32::lock().new_owned_bitmap_handle(bitmap)
 }
 
 pub type HICON = u32;

@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 
 use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::LockedState};
 
@@ -20,6 +20,7 @@ pub struct State {
     pub objects: Handles<Object>,
     pub desktop_dc: Option<HDC>,
     pub system_color_brushes: [Option<HBRUSH>; 31],
+    owned_bitmap_pixels: HashMap<HBITMAP, u32>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -32,6 +33,7 @@ pub fn lock() -> Lock {
         dcs: Default::default(),
         desktop_dc: None,
         system_color_brushes: Default::default(),
+        owned_bitmap_pixels: Default::default(),
     })
 }
 

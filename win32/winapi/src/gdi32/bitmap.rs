@@ -15,6 +15,13 @@ impl State {
         let hbitmap = self.objects.add(Object::Bitmap(bitmap.clone()));
         (hbitmap, bitmap)
     }
+
+    pub fn new_owned_bitmap_handle(&mut self, bitmap: Bitmap) -> HBITMAP {
+        let pixels = bitmap.pixels;
+        let (handle, _) = self.new_bitmap_handle(bitmap);
+        self.owned_bitmap_pixels.insert(handle, pixels);
+        handle
+    }
 }
 
 #[win32_derive::dllexport]
