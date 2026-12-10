@@ -7,7 +7,7 @@ use crate::{
     Ptr,
     ddraw::{DD, GUID, Palette, get_pixel_format, state, types::*},
     heap::Heap,
-    kernel32, stub,
+    kernel32,
     user32::HWND,
 };
 
@@ -252,8 +252,15 @@ pub mod IDirectDraw {
     }
 
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> DD {
+        let mut ddraw = state().get_ddraw(this);
+        if let Some((width, height, bytes_per_pixel)) = ddraw.previous_mode.take() {
+            if let Some(window) = ddraw.window.as_ref() {
+                window.borrow_mut().resize(ctx, width, height);
+            }
+            ddraw.bytes_per_pixel = bytes_per_pixel;
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -264,16 +271,19 @@ pub mod IDirectDraw {
 
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(ctx: &mut Context, this: u32, width: u32, height: u32, bpp: u32) -> DD {
+        if width == 0 || height == 0 || !matches!(bpp, 8 | 16 | 24 | 32) {
+            return DD::ERR_INVALIDPARAMS;
+        }
         let mut ddraw = state().get_ddraw(this);
-        ddraw
-            .window
-            .as_ref()
-            .unwrap()
-            .borrow_mut()
-            .resize(ctx, width, height);
-        assert!(bpp % 8 == 0);
+        let Some(window) = ddraw.window.clone() else {
+            return DD::ERR_NOCOOPERATIVELEVELSET;
+        };
+        let mut window = window.borrow_mut();
+        let original_mode = (window.width, window.height, ddraw.bytes_per_pixel);
+        ddraw.previous_mode.get_or_insert(original_mode);
+        window.resize(ctx, width, height);
         ddraw.bytes_per_pixel = bpp / 8;
-        stub!(DD::OK)
+        DD::OK
     }
 
     #[win32_derive::dllexport]

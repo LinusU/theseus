@@ -21,6 +21,7 @@ pub struct DirectDraw {
     refs: u32,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
+    pub(super) previous_mode: Option<(u32, u32, u32)>,
 }
 
 pub(super) const IID_IDIRECTDRAW: GUID = GUID::new(
@@ -610,6 +611,7 @@ pub fn DirectDrawCreateEx(
         refs: 1,
         bytes_per_pixel: 4,
         window: None,
+        previous_mode: None,
     });
 
     ctx.memory.write(lplpDD, addr);

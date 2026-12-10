@@ -271,8 +271,8 @@ pub mod IDirectDraw7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> DD {
+        super::super::IDirectDraw::RestoreDisplayMode(ctx, this)
     }
 
     #[win32_derive::dllexport]
