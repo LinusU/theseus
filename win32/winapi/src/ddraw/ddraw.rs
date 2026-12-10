@@ -195,15 +195,10 @@ impl DirectDraw {
     }
 
     fn create_one_surface(&mut self, addr: u32, params: &SurfaceParams) -> Rc<RefCell<Surface>> {
-        let window = self.window.as_ref().unwrap();
         let target = if params.is_primary {
-            Target::Window(window.clone())
+            Target::Window(self.window.as_ref().unwrap().clone())
         } else {
-            let texture = window
-                .borrow_mut()
-                .host
-                .create_surface(params.width, params.height);
-            Target::Texture(texture)
+            Target::Offscreen
         };
 
         let surf = Rc::new(RefCell::new(Surface {
@@ -217,6 +212,7 @@ impl DirectDraw {
             z_buffer: None,
             generation: next_texture_generation(),
             present_texture: None,
+            flipped_generation: None,
             target,
             primary: Default::default(),
             attached: Default::default(),
@@ -235,7 +231,7 @@ impl DirectDraw {
 
 pub enum Target {
     Window(Rc<RefCell<user32::Window>>),
-    Texture(host::Surface),
+    Offscreen,
 }
 
 /// A DDCOLORKEY: the inclusive range of pixel values a blit treats as
@@ -265,6 +261,7 @@ pub struct Surface {
     pub z_buffer: Option<u32>,
     pub generation: u64,
     present_texture: Option<host::Surface>,
+    flipped_generation: Option<(u64, Option<u64>)>,
     pub target: Target,
 
     // How does surface attachment actually work?
@@ -311,10 +308,10 @@ impl Surface {
 
     pub fn unlock(&mut self, mem: &mut Memory) {
         self.mark_changed();
-        match self.target {
-            // Writes to the primary surface go straight to the screen.
-            Target::Window(_) => self.present(mem),
-            Target::Texture(_) => self.update_texture(mem, &None),
+        // Only the primary surface goes straight to the screen. Offscreen
+        // pixels stay in guest memory until a draw or flip consumes them.
+        if matches!(self.target, Target::Window(_)) {
+            self.present(mem);
         }
     }
 
@@ -383,21 +380,6 @@ impl Surface {
         })
     }
 
-    // App can write pixels to back buffer but attach palette to front buffer,
-    // so take palette as an argument.
-    fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
-        let Some(pixels) = self.to_rgba(mem, palette) else {
-            return;
-        };
-        let width = self.width;
-        match &mut self.target {
-            Target::Window(_) => unreachable!(),
-            Target::Texture(texture) => {
-                texture.set_pixels(&pixels, width * 4);
-            }
-        }
-    }
-
     /// Present this surface's own pixel buffer to the window it targets, used
     /// when an app draws directly to the primary surface (via Lock or Blt)
     /// instead of flipping. No-op for non-primary surfaces.
@@ -424,15 +406,26 @@ impl Surface {
 
         let mut back = self.attached.as_ref().unwrap().borrow_mut();
         let updated = super::d3d7::sync_surface(mem, &mut back);
-        if updated || self.palette.is_some() {
-            back.update_texture(mem, &self.palette);
-        }
-        let Target::Texture(texture) = &mut back.target else {
-            unreachable!()
-        };
-
+        let palette = self.palette.as_ref().or(back.palette.as_ref()).cloned();
+        let generation = (
+            back.generation,
+            palette.as_ref().map(|palette| palette.borrow().generation),
+        );
         let mut window = window.borrow_mut();
-        window.host.render(texture);
+        if updated || back.flipped_generation != Some(generation) {
+            let Some(pixels) = back.to_rgba(mem, &palette) else {
+                return;
+            };
+            let (width, height) = (back.width, back.height);
+            let texture = back
+                .present_texture
+                .get_or_insert_with(|| window.host.create_surface(width, height));
+            texture.set_pixels(&pixels, width * 4);
+            back.flipped_generation = Some(generation);
+        }
+        if let Some(texture) = back.present_texture.as_mut() {
+            window.host.render(texture);
+        }
     }
 }
 

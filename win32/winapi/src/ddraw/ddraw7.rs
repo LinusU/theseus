@@ -542,22 +542,7 @@ pub mod IDirectDrawSurface7 {
         lpSrcRect: Ptr<RECT>,
         dwTrans: u32,
     ) -> DD {
-        let result = crate::ddraw::ddraw::blt_fast(
-            ctx,
-            this,
-            dwX,
-            dwY,
-            lpDDSrcSurface,
-            lpSrcRect.addr,
-            dwTrans,
-        );
-        // Apps on this interface draw to an offscreen surface and expect to see
-        // the result without flipping, so refresh its texture here.
-        let surfaces = state().surf.borrow();
-        if let Some(surface) = surfaces.get(&this) {
-            surface.borrow_mut().unlock(&mut ctx.memory);
-        }
-        result
+        crate::ddraw::ddraw::blt_fast(ctx, this, dwX, dwY, lpDDSrcSurface, lpSrcRect.addr, dwTrans)
     }
 
     #[win32_derive::dllexport]
