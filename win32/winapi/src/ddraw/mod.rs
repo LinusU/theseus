@@ -4,17 +4,19 @@ use std::{
     rc::Rc,
 };
 
+mod d3d7;
 mod ddraw;
 mod ddraw1;
 mod ddraw7;
 pub mod types;
 
+pub use d3d7::{IDirect3D7, IDirect3DDevice7, IDirect3DVertexBuffer7};
 pub use ddraw::*;
 pub use ddraw1::*;
 pub use ddraw7::*;
 pub use types::DD;
 
-pub const VTABLES: [(&'static str, &[&str]); 5] = [
+pub const VTABLES: [(&'static str, &[&str]); 8] = [
     ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES.as_slice()),
     (
         "IDirectDrawSurface",
@@ -29,24 +31,55 @@ pub const VTABLES: [(&'static str, &[&str]); 5] = [
         "IDirectDrawPalette",
         IDirectDrawPalette::VTABLE_ENTRIES.as_slice(),
     ),
+    ("IDirect3D7", &IDirect3D7::VTABLE_ENTRIES),
+    ("IDirect3DDevice7", &IDirect3DDevice7::VTABLE_ENTRIES),
+    (
+        "IDirect3DVertexBuffer7",
+        &IDirect3DVertexBuffer7::VTABLE_ENTRIES,
+    ),
 ];
 
 #[repr(C)]
-#[derive(PartialEq, zerocopy::FromBytes)]
-pub struct GUID(pub (u32, u16, u16, [u8; 8]));
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    PartialEq,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+impl GUID {
+    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+        Self {
+            data1,
+            data2,
+            data3,
+            data4,
+        }
+    }
+}
 
 impl std::fmt::Debug for GUID {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:08x}-{:04x}-{:04x}-{:04x}-",
-            self.0.0,
-            self.0.1,
-            self.0.2,
-            u16::from_le_bytes(self.0.3[..2].try_into().unwrap())
+            "{:08x}-{:04x}-{:04x}-",
+            self.data1, self.data2, self.data3
         )?;
-        for b in &self.0.3[2..] {
-            write!(f, "{:02x}", b)?;
+        for (index, byte) in self.data4.iter().enumerate() {
+            if index == 2 {
+                write!(f, "-")?;
+            }
+            write!(f, "{byte:02x}")?;
         }
         Ok(())
     }

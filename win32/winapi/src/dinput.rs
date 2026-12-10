@@ -9,19 +9,19 @@ use runtime::Context;
 
 use crate::{ddraw::GUID, heap::Heap, kernel32, locked_state::LockedState, user32};
 
-const GUID_SysMouse: GUID = GUID((
+const GUID_SysMouse: GUID = GUID::new(
     0x6F1D2B60,
     0xD5A0,
     0x11CF,
     [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
-));
+);
 
-const GUID_SysKeyboard: GUID = GUID((
+const GUID_SysKeyboard: GUID = GUID::new(
     0x6F1D2B61,
     0xD5A0,
     0x11CF,
     [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
-));
+);
 
 const DI_OK: u32 = 0;
 /// More events were buffered than the app's buffer could hold.

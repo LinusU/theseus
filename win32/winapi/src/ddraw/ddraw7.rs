@@ -11,12 +11,12 @@ use crate::{
     user32::HWND,
 };
 
-pub const IID_IDirectDraw7: GUID = GUID((
+pub const IID_IDirectDraw7: GUID = GUID::new(
     0x15e65ec0,
     0x3b9c,
     0x11d2,
     [0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b],
-));
+);
 
 pub mod IDirectDraw7 {
     use super::*;
@@ -55,8 +55,22 @@ pub mod IDirectDraw7 {
     ];
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> DD {
-        todo!()
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: Ptr<GUID>, ppv: Ptr<u32>) -> DD {
+        let Some(iid) = riid.read(&ctx.memory) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if ppv.write(&mut ctx.memory, 0).is_none() {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let addr = if iid == super::super::d3d7::IID_IDirect3D7 {
+            super::super::IDirect3D7::new(ctx, &mut kernel32::lock().process_heap)
+        } else if iid == IID_IDirectDraw7 || iid == super::super::d3d7::IID_IUNKNOWN {
+            this
+        } else {
+            return DD::E_NOINTERFACE;
+        };
+        ppv.write(&mut ctx.memory, addr);
+        DD::OK
     }
 
     #[win32_derive::dllexport]
