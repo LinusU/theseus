@@ -335,7 +335,7 @@ pub struct Palette {
     pub entries: Vec<PALETTEENTRY>,
 }
 
-fn format_for_bpp(bytes_per_pixel: u32) -> DDPIXELFORMAT {
+pub(super) fn format_for_bpp(bytes_per_pixel: u32) -> DDPIXELFORMAT {
     let mut format = get_pixel_format();
     format.dwRGBBitCount = bytes_per_pixel * 8;
     match bytes_per_pixel {

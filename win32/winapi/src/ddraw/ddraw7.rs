@@ -145,14 +145,64 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn EnumDisplayModes(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         _flags: u32,
-        _lpSurfaceDesc2: u32,
-        _lpContext: u32,
-        _lpEnumCallback: u32,
+        filter: Ptr<DDSURFACEDESC2>,
+        user_context: u32,
+        callback: u32,
     ) -> DD {
-        todo!()
+        if callback == 0 {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let filter = filter.read(&ctx.memory);
+        let callback = ctx.indirect32(callback);
+        let size = std::mem::size_of::<DDSURFACEDESC2>() as u32;
+        let buffer = kernel32::lock().process_heap.alloc(&mut ctx.memory, size);
+        'enumerate: for (width, height) in [
+            (640, 480),
+            (800, 600),
+            (1024, 768),
+            (1280, 960),
+            (1920, 1080),
+        ] {
+            for bpp in [8, 16, 32] {
+                if filter.as_ref().is_some_and(|filter| {
+                    let flags = filter.dwFlags;
+                    (flags.contains(DDSD::WIDTH) && filter.dwWidth != width)
+                        || (flags.contains(DDSD::HEIGHT) && filter.dwHeight != height)
+                        || (flags.contains(DDSD::PIXELFORMAT)
+                            && filter.ddpfPixelFormat.dwRGBBitCount != bpp)
+                }) {
+                    continue;
+                }
+                ctx.memory
+                    .write(buffer, display_mode(width, height, bpp / 8));
+                ctx.call32_x86(callback, vec![buffer, user_context]);
+                if ctx.cpu.regs.eax == 0 {
+                    break 'enumerate;
+                }
+            }
+        }
+        kernel32::lock().process_heap.free(&mut ctx.memory, buffer);
+        DD::OK
+    }
+
+    fn display_mode(width: u32, height: u32, bytes_per_pixel: u32) -> DDSURFACEDESC2 {
+        DDSURFACEDESC2 {
+            dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
+            dwFlags: DDSD::WIDTH
+                | DDSD::HEIGHT
+                | DDSD::PITCH
+                | DDSD::PIXELFORMAT
+                | DDSD::REFRESHRATE,
+            dwWidth: width,
+            dwHeight: height,
+            lPitch_dwLinearSize: width * bytes_per_pixel,
+            dwMipMapCount_dwRefreshRate_dwSrcVBHandle: 60,
+            ddpfPixelFormat: super::super::format_for_bpp(bytes_per_pixel),
+            ..Default::default()
+        }
     }
 
     #[win32_derive::dllexport]
@@ -178,8 +228,22 @@ pub mod IDirectDraw7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetDisplayMode(_ctx: &mut Context, _this: u32, _lpDDSurfaceDesc2: u32) -> DD {
-        todo!()
+    pub fn GetDisplayMode(ctx: &mut Context, this: u32, out: Ptr<DDSURFACEDESC2>) -> DD {
+        let ddraw = state().get_ddraw(this);
+        let (width, height) = ddraw.window.as_ref().map_or((640, 480), |window| {
+            let window = window.borrow();
+            (window.width, window.height)
+        });
+        if out
+            .write(
+                &mut ctx.memory,
+                display_mode(width, height, ddraw.bytes_per_pixel),
+            )
+            .is_none()
+        {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
