@@ -1,3 +1,4 @@
+mod cursor;
 mod dialog;
 mod input;
 mod message;
@@ -11,6 +12,7 @@ use std::{
     rc::Rc,
 };
 
+pub use cursor::*;
 pub use dialog::*;
 pub use input::*;
 pub use message::*;
@@ -33,6 +35,7 @@ pub struct State {
     pub window: RefCell<Option<Rc<RefCell<Window>>>>,
     message_queue: RefCell<MessageQueue>,
     pub input: RefCell<Input>,
+    pub cursors: RefCell<Cursors>,
 }
 
 // TODO: reuse locking pattern from kernel32
@@ -48,5 +51,6 @@ pub fn state() -> &'static State {
         wndclass: Default::default(),
         message_queue: Default::default(),
         input: Default::default(),
+        cursors: Default::default(),
     })
 }

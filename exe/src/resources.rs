@@ -48,6 +48,7 @@ struct IMAGE_RESOURCE_DIRECTORY_ENTRY {
 #[repr(u32)]
 pub enum RT {
     CURSOR = 1,
+    GROUP_CURSOR = 12,
     BITMAP = 2,
     ICON = 3,
     STRING = 6,
