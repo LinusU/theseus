@@ -39,6 +39,19 @@ pub fn FileTimeToSystemTime(
     true
 }
 
+#[win32_derive::dllexport]
+pub fn QueryPerformanceCounter(ctx: &mut Context, counter: crate::Ptr<u64>) -> bool {
+    counter
+        .write(&mut ctx.memory, host::host().performance_counter())
+        .is_some()
+}
+
+#[win32_derive::dllexport]
+pub fn QueryPerformanceFrequency(ctx: &mut Context, frequency: crate::Ptr<u64>) -> bool {
+    // Both host backends return a monotonic counter in microseconds.
+    frequency.write(&mut ctx.memory, 1_000_000).is_some()
+}
+
 // FILETIME counts 100 ns units since 1601-01-01 UTC.
 pub(super) fn filetime_from_host(time: std::time::SystemTime) -> u64 {
     let offset = match time.duration_since(std::time::UNIX_EPOCH) {

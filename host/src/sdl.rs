@@ -508,6 +508,10 @@ impl Host {
         unsafe { sdl::timer::SDL_GetTicks() as u32 }
     }
 
+    pub fn performance_counter(&self) -> u64 {
+        unsafe { sdl::timer::SDL_GetTicksNS() / 1_000 }
+    }
+
     pub fn console_write(&self, text: &[u8]) {
         use std::io::Write;
         std::io::stdout().write_all(text).unwrap();

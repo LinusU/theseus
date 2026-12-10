@@ -120,6 +120,18 @@ impl Host {
             .now() as u32
     }
 
+    pub fn performance_counter(&self) -> u64 {
+        (self.now_ms() * 1_000.0) as u64
+    }
+
+    fn now_ms(&self) -> f64 {
+        js_sys::global()
+            .unchecked_into::<web_sys::WorkerGlobalScope>()
+            .performance()
+            .unwrap()
+            .now()
+    }
+
     pub fn console_write(&self, text: &[u8]) {
         self.chan.lock().unwrap().console_write(text);
     }
