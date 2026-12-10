@@ -38,6 +38,13 @@ pub mod wsock32 {
 /// Statically imported functions need no entry here; only add a name when a
 /// program is seen looking it up by hand.
 pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
+    (
+        "kernel32",
+        &[
+            "InitializeCriticalSectionAndSpinCount",
+            "IsProcessorFeaturePresent",
+        ],
+    ),
     // The Microsoft C runtime loads user32 on demand to report fatal errors.
     (
         "user32",
