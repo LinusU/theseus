@@ -40,6 +40,12 @@ pub fn FileTimeToSystemTime(
 }
 
 #[win32_derive::dllexport]
+pub fn GetSystemTimeAsFileTime(ctx: &mut Context, file_time: crate::Ptr<u64>) {
+    let time = filetime_from_host(std::time::SystemTime::now());
+    file_time.write(&mut ctx.memory, time);
+}
+
+#[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, counter: crate::Ptr<u64>) -> bool {
     counter
         .write(&mut ctx.memory, host::host().performance_counter())
