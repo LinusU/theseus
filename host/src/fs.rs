@@ -168,6 +168,10 @@ mod imp {
         std::fs::remove_file(path)
     }
 
+    pub fn create_dir(path: &Path) -> Result<()> {
+        std::fs::create_dir(path)
+    }
+
     pub fn exists(path: &Path) -> bool {
         path.exists()
     }
@@ -188,18 +192,32 @@ mod imp {
 #[cfg(target_family = "wasm")]
 mod imp {
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         sync::{Mutex, MutexGuard},
     };
 
     use super::*;
 
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
-    /// Directories are implied by the paths of the files inside them.
+    /// Mounted files imply their parent directories.
     #[derive(Default)]
     struct MemFs {
         files: BTreeMap<String, Vec<u8>>,
+        directories: BTreeSet<String>,
         cwd: String,
+    }
+
+    impl MemFs {
+        fn is_dir(&self, path: &str) -> bool {
+            let prefix = dir_prefix(path);
+            path == "/"
+                || self.directories.contains(path)
+                || self
+                    .files
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(name, _)| name.starts_with(&prefix))
+        }
     }
 
     static FS: Mutex<Option<MemFs>> = Mutex::new(None);
@@ -209,6 +227,7 @@ mod imp {
         if fs.is_none() {
             *fs = Some(MemFs {
                 files: Default::default(),
+                directories: Default::default(),
                 cwd: "/".into(),
             });
         }
@@ -348,7 +367,12 @@ mod imp {
 
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
         let path = normalize(path);
-        let existing = fs().as_ref().unwrap().files.get(&path).cloned();
+        let state = fs();
+        let state = state.as_ref().unwrap();
+        if state.is_dir(&path) {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        let existing = state.files.get(&path).cloned();
         if existing.is_some() && options.create_new {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -374,8 +398,28 @@ mod imp {
     pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
         let dir = normalize(path);
         let prefix = dir_prefix(&dir);
+        let state = fs();
+        let state = state.as_ref().unwrap();
+        if !state.is_dir(&dir) {
+            return Err(not_found());
+        }
         let mut entries: BTreeMap<String, DirEntry> = BTreeMap::new();
-        for (path, data) in &fs().as_ref().unwrap().files {
+        for path in &state.directories {
+            if let Some(name) = path
+                .strip_prefix(&prefix)
+                .filter(|name| !name.contains('/'))
+            {
+                entries.insert(
+                    name.to_string(),
+                    DirEntry {
+                        name: name.to_string(),
+                        is_dir: true,
+                        len: 0,
+                    },
+                );
+            }
+        }
+        for (path, data) in &state.files {
             let Some(rest) = path.strip_prefix(&prefix) else {
                 continue;
             };
@@ -401,9 +445,6 @@ mod imp {
                 }
             }
         }
-        if entries.is_empty() {
-            return Err(not_found());
-        }
         Ok(entries.into_values().collect())
     }
 
@@ -413,6 +454,21 @@ mod imp {
             Some(_) => Ok(()),
             None => Err(not_found()),
         }
+    }
+
+    pub fn create_dir(path: &Path) -> Result<()> {
+        let path = normalize(path);
+        let mut state = fs();
+        let state = state.as_mut().unwrap();
+        if state.files.contains_key(&path) || state.is_dir(&path) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let (parent, _) = path.rsplit_once('/').unwrap();
+        if !state.is_dir(if parent.is_empty() { "/" } else { parent }) {
+            return Err(not_found());
+        }
+        state.directories.insert(path);
+        Ok(())
     }
 
     /// The prefix every path inside `dir` starts with, without doubling the
@@ -427,28 +483,14 @@ mod imp {
 
     pub fn exists(path: &Path) -> bool {
         let path = normalize(path);
-        // The root is always there, even before anything is mounted.
-        if path == "/" {
-            return true;
-        }
-        let fs = fs();
-        let files = &fs.as_ref().unwrap().files;
-        // Either a file, or a directory that has something in it.
-        let prefix = dir_prefix(&path);
-        files.contains_key(&path) || files.keys().any(|key| key.starts_with(&prefix))
+        let state = fs();
+        let state = state.as_ref().unwrap();
+        state.files.contains_key(&path) || state.is_dir(&path)
     }
 
     pub fn is_dir(path: &Path) -> bool {
         let path = normalize(path);
-        let prefix = format!("{}/", path.trim_end_matches('/'));
-        let state = fs();
-        path == "/"
-            || state
-                .as_ref()
-                .unwrap()
-                .files
-                .keys()
-                .any(|name| name.starts_with(&prefix))
+        fs().as_ref().unwrap().is_dir(&path)
     }
 
     pub fn current_dir() -> Result<PathBuf> {
@@ -467,4 +509,6 @@ mod imp {
 
 #[cfg(target_family = "wasm")]
 pub use imp::mount;
-pub use imp::{File, current_dir, exists, is_dir, open, read_dir, remove_file, set_current_dir};
+pub use imp::{
+    File, create_dir, current_dir, exists, is_dir, open, read_dir, remove_file, set_current_dir,
+};

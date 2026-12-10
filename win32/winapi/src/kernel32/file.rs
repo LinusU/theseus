@@ -466,6 +466,39 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     host::fs::remove_file(&resolve_path(&name)).is_ok()
 }
 
+fn create_directory(ctx: &mut Context, name: &str) -> bool {
+    if name.is_empty() {
+        super::SetLastError(ctx, 3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
+    let path = resolve_path(name);
+    match host::fs::create_dir(&path) {
+        Ok(()) => true,
+        Err(err) => {
+            use std::io::ErrorKind;
+            let code = match err.kind() {
+                ErrorKind::AlreadyExists => 183, // ERROR_ALREADY_EXISTS
+                ErrorKind::NotFound | ErrorKind::NotADirectory => 3, // ERROR_PATH_NOT_FOUND
+                _ => 5,                          // ERROR_ACCESS_DENIED
+            };
+            super::SetLastError(ctx, code);
+            false
+        }
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn CreateDirectoryA(ctx: &mut Context, name: Ptr<u8>, _security: Ptr<()>) -> bool {
+    let name = ctx.memory.read_str(name.addr);
+    create_directory(ctx, &name)
+}
+
+#[win32_derive::dllexport]
+pub fn CreateDirectoryW(ctx: &mut Context, name: Ptr<u16>, _security: Ptr<()>) -> bool {
+    let name = ctx.memory.read_wstr(name.addr).to_string_lossy();
+    create_directory(ctx, &name)
+}
+
 #[win32_derive::dllexport]
 pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     let FILE_TYPE_DISK = 0x1;
