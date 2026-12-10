@@ -116,8 +116,8 @@ impl State {
         let window = Rc::new(RefCell::new(Window {
             hwnd,
             dirty: true,
-            x: args.x,
-            y: args.y,
+            x: CW(args.x as u32).value().unwrap_or_default() as i32,
+            y: CW(args.y as u32).value().unwrap_or_default() as i32,
             width,
             height,
             style: args.style,
@@ -531,6 +531,25 @@ pub fn InvalidateRect(_ctx: &mut Context, hWnd: HWND, _lpRect: Ptr<RECT>, _bEras
 #[win32_derive::dllexport]
 pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     stub!(HWND::null())
+}
+
+#[win32_derive::dllexport]
+pub fn GetWindowRect(ctx: &mut Context, hwnd: HWND, out: Ptr<RECT>) -> bool {
+    let window = state().window.borrow();
+    let Some(window) = window.as_ref() else {
+        kernel32::SetLastError(ctx, 1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    };
+    let window = window.borrow();
+    if window.hwnd != hwnd {
+        kernel32::SetLastError(ctx, 1400);
+        return false;
+    }
+    let rect = window.rect().add(POINT {
+        x: window.x,
+        y: window.y,
+    });
+    out.write(&mut ctx.memory, rect).is_some()
 }
 
 #[win32_derive::dllexport]
