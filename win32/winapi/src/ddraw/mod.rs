@@ -96,7 +96,7 @@ pub struct State {
 impl State {
     pub fn get_ddraw(&self, ptr: u32) -> RefMut<'_, DirectDraw> {
         let ddraw = RefMut::map(self.ddraw.borrow_mut(), |ddraw| ddraw.as_mut().unwrap());
-        assert!(ptr == ddraw.addr);
+        assert!(ddraw.has_interface(ptr));
         ddraw
     }
 }

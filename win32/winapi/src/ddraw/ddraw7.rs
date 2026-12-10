@@ -56,31 +56,17 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: Ptr<GUID>, ppv: Ptr<u32>) -> DD {
-        let Some(iid) = riid.read(&ctx.memory) else {
-            return DD::ERR_INVALIDPARAMS;
-        };
-        if ppv.write(&mut ctx.memory, 0).is_none() {
-            return DD::ERR_INVALIDPARAMS;
-        }
-        let addr = if iid == super::super::d3d7::IID_IDirect3D7 {
-            super::super::IDirect3D7::new(ctx, &mut kernel32::lock().process_heap)
-        } else if iid == IID_IDirectDraw7 || iid == super::super::d3d7::IID_IUNKNOWN {
-            this
-        } else {
-            return DD::E_NOINTERFACE;
-        };
-        ppv.write(&mut ctx.memory, addr);
-        DD::OK
+        super::super::ddraw::query_interface(ctx, this, riid, ppv)
     }
 
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        todo!()
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        super::super::ddraw::add_ref(this)
     }
 
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
-        todo!()
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        super::super::ddraw::release(ctx, this)
     }
 
     #[win32_derive::dllexport]

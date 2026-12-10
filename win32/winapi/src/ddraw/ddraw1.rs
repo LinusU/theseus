@@ -41,22 +41,18 @@ pub mod IDirectDraw {
     ];
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
-        let iid = crate::Ptr::<GUID>::new(riid).read(&ctx.memory);
-        log::warn!("IDirectDraw::QueryInterface({iid:?}): not supported");
-        DD::E_NOINTERFACE
+    pub fn QueryInterface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out: Ptr<u32>) -> DD {
+        super::super::ddraw::query_interface(ctx, this, iid, out)
     }
 
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        // We don't reference count; the single DirectDraw object lives as long
-        // as the process.
-        1
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        super::super::ddraw::add_ref(this)
     }
 
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
-        0
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        super::super::ddraw::release(ctx, this)
     }
 
     #[win32_derive::dllexport]

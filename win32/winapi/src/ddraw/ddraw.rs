@@ -16,11 +16,82 @@ use crate::{
 
 pub struct DirectDraw {
     pub addr: u32,
+    pub(super) legacy: Option<u32>,
+    pub(super) modern: Option<u32>,
+    refs: u32,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
 }
 
+pub(super) const IID_IDIRECTDRAW: GUID = GUID::new(
+    0x6c14db80,
+    0xa733,
+    0x11ce,
+    [0xa5, 0x21, 0, 0x20, 0xaf, 0x0b, 0xe5, 0x60],
+);
+
+pub(super) fn query_interface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out: Ptr<u32>) -> DD {
+    let Some(iid) = iid.read(&ctx.memory) else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    if out.write(&mut ctx.memory, 0).is_none() {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let mut slot = state().ddraw.borrow_mut();
+    let Some(ddraw) = slot.as_mut().filter(|ddraw| ddraw.has_interface(this)) else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    let interface = match iid {
+        super::d3d7::IID_IUNKNOWN => ddraw.addr,
+        IID_IDIRECTDRAW => *ddraw.legacy.get_or_insert_with(|| {
+            ddraw1::IDirectDraw::new(ctx, &mut kernel32::lock().process_heap)
+        }),
+        ddraw7::IID_IDirectDraw7 => *ddraw.modern.get_or_insert_with(|| {
+            ddraw7::IDirectDraw7::new(ctx, &mut kernel32::lock().process_heap)
+        }),
+        super::d3d7::IID_IDirect3D7 if ddraw.modern == Some(this) => {
+            let address = super::IDirect3D7::new(ctx, &mut kernel32::lock().process_heap);
+            out.write(&mut ctx.memory, address);
+            return DD::OK;
+        }
+        _ => return DD::E_NOINTERFACE,
+    };
+    ddraw.refs += 1;
+    out.write(&mut ctx.memory, interface);
+    DD::OK
+}
+
+pub(super) fn add_ref(this: u32) -> u32 {
+    let mut slot = state().ddraw.borrow_mut();
+    let Some(ddraw) = slot.as_mut().filter(|ddraw| ddraw.has_interface(this)) else {
+        return 0;
+    };
+    ddraw.refs += 1;
+    ddraw.refs
+}
+
+pub(super) fn release(ctx: &mut Context, this: u32) -> u32 {
+    let mut slot = state().ddraw.borrow_mut();
+    let Some(ddraw) = slot.as_mut().filter(|ddraw| ddraw.has_interface(this)) else {
+        return 0;
+    };
+    ddraw.refs -= 1;
+    if ddraw.refs > 0 {
+        return ddraw.refs;
+    }
+    let ddraw = slot.take().unwrap();
+    let heap = kernel32::lock();
+    for address in [ddraw.legacy, ddraw.modern].into_iter().flatten() {
+        heap.process_heap.free(&mut ctx.memory, address);
+    }
+    0
+}
+
 impl DirectDraw {
+    pub(super) fn has_interface(&self, address: u32) -> bool {
+        self.legacy == Some(address) || self.modern == Some(address)
+    }
+
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, _flags: u32) {
         let window = user32::state().window.borrow().as_ref().unwrap().clone();
         self.window = Some(window);
@@ -533,6 +604,9 @@ pub fn DirectDrawCreateEx(
     assert!(ddraw.is_none());
     *ddraw = Some(DirectDraw {
         addr,
+        legacy: iid.is_none().then_some(addr),
+        modern: iid.is_some().then_some(addr),
+        refs: 1,
         bytes_per_pixel: 4,
         window: None,
     });
