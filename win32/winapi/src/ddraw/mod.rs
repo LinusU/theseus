@@ -4,6 +4,7 @@ use std::{
     rc::Rc,
 };
 
+mod clipper;
 mod d3d7;
 mod ddraw;
 mod ddraw1;
@@ -11,14 +12,19 @@ mod ddraw7;
 mod gpu;
 pub mod types;
 
+pub use clipper::{DirectDrawCreateClipper, DirectDrawCreateClipper_stdcall, IDirectDrawClipper};
 pub use d3d7::{IDirect3D7, IDirect3DDevice7, IDirect3DVertexBuffer7};
 pub use ddraw::*;
 pub use ddraw1::*;
 pub use ddraw7::*;
 pub use types::DD;
 
-pub const VTABLES: [(&'static str, &[&str]); 8] = [
+pub const VTABLES: [(&'static str, &[&str]); 9] = [
     ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES.as_slice()),
+    (
+        "IDirectDrawClipper",
+        IDirectDrawClipper::VTABLE_ENTRIES.as_slice(),
+    ),
     (
         "IDirectDrawSurface",
         IDirectDrawSurface::VTABLE_ENTRIES.as_slice(),
@@ -91,6 +97,7 @@ pub struct State {
     pub ddraw: RefCell<Vec<DirectDraw>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
+    clippers: RefCell<HashMap<u32, clipper::Clipper>>,
 }
 
 impl State {

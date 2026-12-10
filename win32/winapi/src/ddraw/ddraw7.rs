@@ -90,13 +90,13 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn CreateClipper(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _flags: u32,
-        _lplpClipper: u32,
-        _pUnkOuter: u32,
+        flags: u32,
+        out: Ptr<u32>,
+        outer: u32,
     ) -> DD {
-        todo!()
+        super::super::DirectDrawCreateClipper(ctx, flags, out, outer)
     }
 
     #[win32_derive::dllexport]
@@ -667,8 +667,8 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetClipper(_ctx: &mut Context, _this: u32, _lplpDDClipper: u32) -> DD {
-        todo!()
+    pub fn GetClipper(ctx: &mut Context, this: u32, out: Ptr<u32>) -> DD {
+        super::super::clipper::get_surface_clipper(ctx, this, out)
     }
 
     #[win32_derive::dllexport]
@@ -810,8 +810,8 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn SetClipper(_ctx: &mut Context, _this: u32, _lpDDClipper: u32) -> DD {
-        todo!()
+    pub fn SetClipper(ctx: &mut Context, this: u32, clipper: u32) -> DD {
+        super::super::clipper::set_surface_clipper(ctx, this, clipper)
     }
 
     #[win32_derive::dllexport]

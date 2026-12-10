@@ -61,8 +61,14 @@ pub mod IDirectDraw {
     }
 
     #[win32_derive::dllexport]
-    pub fn CreateClipper(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn CreateClipper(
+        ctx: &mut Context,
+        _this: u32,
+        flags: u32,
+        out: Ptr<u32>,
+        outer: u32,
+    ) -> DD {
+        super::super::DirectDrawCreateClipper(ctx, flags, out, outer)
     }
 
     #[win32_derive::dllexport]
@@ -369,6 +375,10 @@ pub mod IDirectDrawSurface {
         if let Some(pixels) = surface.borrow_mut().pixels.take() {
             kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
         }
+        let clipper = surface.borrow().clipper;
+        if clipper != 0 {
+            super::super::IDirectDrawClipper::Release(ctx, clipper);
+        }
         0
     }
 
@@ -483,8 +493,8 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetClipper(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetClipper(ctx: &mut Context, this: u32, out: Ptr<u32>) -> DD {
+        super::super::clipper::get_surface_clipper(ctx, this, out)
     }
 
     #[win32_derive::dllexport]
@@ -610,8 +620,8 @@ pub mod IDirectDrawSurface {
     }
 
     #[win32_derive::dllexport]
-    pub fn SetClipper(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn SetClipper(ctx: &mut Context, this: u32, clipper: u32) -> DD {
+        super::super::clipper::set_surface_clipper(ctx, this, clipper)
     }
 
     #[win32_derive::dllexport]

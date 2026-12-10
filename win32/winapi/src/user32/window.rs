@@ -27,7 +27,7 @@ pub struct Window {
 // rendering state stay on the main thread.
 static WINDOW_ORIGIN: Mutex<Option<(HWND, POINT)>> = Mutex::new(None);
 
-pub(super) fn window_origin(hwnd: HWND) -> Option<POINT> {
+pub(crate) fn window_origin(hwnd: HWND) -> Option<POINT> {
     WINDOW_ORIGIN
         .lock()
         .unwrap()

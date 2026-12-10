@@ -14,6 +14,10 @@ pub enum DD {
     ERR_UNSUPPORTED = 0x80004001,
     ERR_NOTFOUND = 0x887600ff,
     ERR_NOCOLORKEY = 0x887600d4,
+    ERR_NOCLIPLIST = 0x887600cd,
+    ERR_REGIONTOOSMALL = 0x88760236,
+    ERR_CLIPPERISUSINGHWND = 0x88760237,
+    ERR_NOCLIPPERATTACHED = 0x88760238,
 }
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation

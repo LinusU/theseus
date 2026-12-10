@@ -8,7 +8,7 @@ use runtime::*;
 
 use super::types::*;
 use crate::{
-    Ptr, RECT,
+    POINT, Ptr, RECT,
     ddraw::{GUID, ddraw1, ddraw7, state},
     kernel32,
     user32::{self, HWND},
@@ -214,6 +214,7 @@ impl DirectDraw {
             attached: Default::default(),
             pixels: None,
             palette: None,
+            clipper: 0,
             src_color_key: None,
             dst_color_key: None,
         }));
@@ -268,6 +269,7 @@ pub struct Surface {
     pub pixels: Option<u32>,
 
     pub palette: Option<Rc<RefCell<Palette>>>,
+    pub(super) clipper: u32,
 
     /// Pixel values that read as transparent when this surface is the source
     /// of a blit — how sprites get their transparent background.
@@ -756,7 +758,18 @@ pub fn blt(
         log::warn!("Blt: ignoring flags {:#x}", dwFlags & !KNOWN);
     }
 
-    let dst_rect = read_rect(ctx, lpDstRect);
+    let dst_rect = read_rect(ctx, lpDstRect).map(|rect| {
+        let surfaces = state().surf.borrow();
+        let surface = surfaces[&this].borrow();
+        // A primary surface takes screen coordinates, while its SDL texture
+        // begins at the client origin of the clipper's associated window.
+        if matches!(surface.target, Target::Window(_))
+            && let Some(origin) = super::clipper::clipper_window_origin(surface.clipper)
+        {
+            return rect.add(POINT::default().sub(origin));
+        }
+        rect
+    });
     if dwFlags & DDBLT_COLORFILL != 0 {
         // DDBLTFX.dwFillColor is at offset 80.
         let color = ctx.memory.read::<u32>(lpDDBLTFX + 80);
