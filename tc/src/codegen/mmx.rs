@@ -25,11 +25,7 @@ impl<'a> CodeGen<'a> {
         use iced_x86::OpKind::*;
         match instr.op_kind(n) {
             Register => mmx_reg(instr.op_register(n)),
-            Memory => {
-                let addr = self.gen_addr(instr);
-                let size = codegen::mem_size(instr);
-                codegen::get_mem(format!("u{size}"), addr)
-            }
+            Memory => codegen::get_mem("u64".into(), self.gen_addr(instr)),
             Immediate8 => format!("{:#x}u64", instr.immediate8()),
             k => todo!("{k:?}"),
         }
@@ -37,13 +33,13 @@ impl<'a> CodeGen<'a> {
 
     fn mmx_get_32(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
-        if matches!(instr.op_kind(n), Register) {
-            let reg = instr.op_register(n);
-            if is_mmx_reg(reg) {
-                return format!("{} as u32", mmx_reg(instr.op_register(n)));
+        match instr.op_kind(n) {
+            Register if is_mmx_reg(instr.op_register(n)) => {
+                format!("{} as u32", mmx_reg(instr.op_register(n)))
             }
+            Memory => codegen::get_mem("u32".into(), self.gen_addr(instr)),
+            _ => self.get_op(instr, n),
         }
-        self.get_op(instr, n)
     }
 
     fn mmx_set(&self, instr: &iced_x86::Instruction, n: u32, expr: String) -> String {
@@ -129,6 +125,24 @@ impl<'a> CodeGen<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_memory_operands_use_the_mmx_operand_width() {
+        let mut state = crate::State {
+            module: crate::Module::Windows(Default::default()),
+            ..Default::default()
+        };
+        let mut codegen = CodeGen::new(&mut state, false);
+        let mut decoder = iced_x86::Decoder::new(
+            32,
+            &[0x0f, 0xed, 0x00, 0x0f, 0x60, 0x00],
+            iced_x86::DecoderOptions::NONE,
+        );
+        assert!(codegen.codegen_mmx(&decoder.decode())); // paddsw mm0, [eax]
+        assert!(codegen.codegen_mmx(&decoder.decode())); // punpcklbw mm0, [eax]
+        assert!(codegen.buf.contains("read::<u64>(ctx.cpu.regs.eax)"));
+        assert!(codegen.buf.contains("read::<u32>(ctx.cpu.regs.eax)"));
+    }
 
     #[test]
     fn movd_dispatches_only_the_mmx_encoding_to_mmx() {
