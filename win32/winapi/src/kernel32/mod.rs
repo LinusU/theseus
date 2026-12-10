@@ -1,8 +1,10 @@
+mod critical_section;
 mod dll;
 mod env;
 mod event;
 mod file;
 mod heap;
+mod interlocked;
 mod misc;
 mod nls;
 mod process;
@@ -12,11 +14,13 @@ mod strings;
 mod thread;
 mod time;
 
+pub use critical_section::*;
 pub use dll::*;
 pub use env::*;
 pub use event::*;
 pub use file::*;
 pub use heap::*;
+pub use interlocked::*;
 pub use misc::*;
 pub use nls::*;
 pub use process::*;

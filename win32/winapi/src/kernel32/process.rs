@@ -128,6 +128,14 @@ impl kernel32::State {
 // MSDN: "A pseudo handle is a special constant, currently (HANDLE)-1, that is interpreted as the current process handle."
 pub const CURRENT_PROCESS_HANDLE: HANDLE = -1i32 as u32;
 
+// This Win32 environment has a single guest process.
+pub(super) const PROCESS_ID: u32 = 1;
+
+#[win32_derive::dllexport]
+pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
+    PROCESS_ID
+}
+
 #[win32_derive::dllexport]
 pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE

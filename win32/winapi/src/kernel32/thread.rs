@@ -89,6 +89,8 @@ impl kernel32::State {
         );
         let teb = Ptr::<TEB>::new(teb_addr).aligned_mut(&mut ctx.memory);
         teb.Peb = peb_addr;
+        teb.ClientId_UniqueProcess = super::PROCESS_ID;
+        teb.ClientId_UniqueThread = ctx.thread_id;
         teb.Tib._Self = teb_addr;
         ctx.cpu.regs.fs_base = teb_addr;
 
