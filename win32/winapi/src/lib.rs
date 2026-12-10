@@ -97,7 +97,7 @@ pub fn load(exe: &EXEData) -> Context {
         cpu: CPU::default(),
         thread_handle: lock
             .objects
-            .add(kernel32::Object::Thread(kernel32::Event::completion()))
+            .add(kernel32::Object::Thread(kernel32::ThreadObject::new(false)))
             .to_raw(),
         thread_id: 1,
         memory,

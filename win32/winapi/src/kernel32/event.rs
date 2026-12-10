@@ -6,7 +6,7 @@ use runtime::Context;
 use crate::{HANDLE, Ptr, kernel32::lock};
 
 pub enum Object {
-    Thread(Arc<Event>),
+    Thread(Arc<super::ThreadObject>),
     Event(Arc<Event>),
     Mutex,
     File(host::fs::File),
@@ -50,7 +50,8 @@ pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u
     let event = {
         let kernel32 = lock();
         match kernel32.objects.get(hHandle) {
-            Some(Object::Event(event) | Object::Thread(event)) => event.clone(),
+            Some(Object::Event(event)) => event.clone(),
+            Some(Object::Thread(thread)) => thread.completion.clone(),
             Some(Object::Mutex) => return WAIT_OBJECT_0,
             _ => {
                 super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE

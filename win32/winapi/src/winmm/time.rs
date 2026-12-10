@@ -58,7 +58,7 @@ pub fn timeSetEvent(
         callback: lpTimeProc,
         user_data: dwUser,
     });
-    kernel32::lock().create_thread(ctx, "winmm".into(), |ctx| {
+    kernel32::lock().create_thread(ctx, "winmm".into(), false, |ctx| {
         winmm_main(ctx);
     });
 

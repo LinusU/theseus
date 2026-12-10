@@ -1,4 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Condvar, Mutex};
 
 use runtime::Context;
 
@@ -14,6 +15,39 @@ const TLS_OUT_OF_INDEXES: u32 = u32::MAX;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 struct ExitThreadSignal;
+
+pub struct ThreadObject {
+    pub(super) completion: Arc<super::Event>,
+    suspended: Mutex<bool>,
+    resumed: Condvar,
+}
+
+impl ThreadObject {
+    pub(crate) fn new(suspended: bool) -> Arc<Self> {
+        Arc::new(Self {
+            completion: super::Event::completion(),
+            suspended: Mutex::new(suspended),
+            resumed: Condvar::new(),
+        })
+    }
+
+    fn wait_to_start(&self) {
+        let suspended = self.suspended.lock().unwrap();
+        drop(
+            self.resumed
+                .wait_while(suspended, |suspended| *suspended)
+                .unwrap(),
+        );
+    }
+
+    fn resume(&self) -> u32 {
+        let was_suspended = std::mem::take(&mut *self.suspended.lock().unwrap());
+        if was_suspended {
+            self.resumed.notify_one();
+        }
+        u32::from(was_suspended)
+    }
+}
 
 #[repr(C)]
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
@@ -70,10 +104,11 @@ impl kernel32::State {
         &mut self,
         ctx: &mut Context,
         name: String,
+        suspended: bool,
         proc: impl FnOnce(&mut Context) + Send + 'static,
     ) -> HANDLE {
-        let completion = super::Event::completion();
-        let handle = self.objects.add(Object::Thread(completion.clone()));
+        let thread = ThreadObject::new(suspended);
+        let handle = self.objects.add(Object::Thread(thread.clone()));
         let mut new_ctx = Context {
             cpu: runtime::CPU::default(),
             thread_handle: handle.to_raw(),
@@ -87,8 +122,9 @@ impl kernel32::State {
         self.next_thread_id += 1;
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            thread.wait_to_start();
             let result = catch_unwind(AssertUnwindSafe(|| proc(&mut new_ctx)));
-            completion.signal();
+            thread.completion.signal();
             if let Err(error) = result
                 && !error.is::<ExitThreadSignal>()
             {
@@ -136,7 +172,7 @@ pub fn CreateThread(
     _dwStackSize: u32,
     lpStartAddress: Ptr<()>,
     lpParameter: Ptr<()>,
-    _dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
+    dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
     if lpStartAddress.addr < 0x1000 {
@@ -146,14 +182,30 @@ pub fn CreateThread(
     let mut lock = kernel32::lock();
     let id = lock.next_thread_id;
     let name = format!("thread {}@{:x}", id, lpStartAddress.addr);
-    let handle = lock.create_thread(ctx, name, move |ctx| {
-        let f = ctx.indirect32(lpStartAddress.addr);
-        ctx.call32_x86(f, vec![lpParameter.addr]);
-    });
+    const CREATE_SUSPENDED: u32 = 0x4;
+    let handle = lock.create_thread(
+        ctx,
+        name,
+        dwCreationFlags & CREATE_SUSPENDED != 0,
+        move |ctx| {
+            let f = ctx.indirect32(lpStartAddress.addr);
+            ctx.call32_x86(f, vec![lpParameter.addr]);
+        },
+    );
     if !handle.is_null() && lpThreadId.addr != 0 {
         lpThreadId.write(&mut ctx.memory, id);
     }
     handle
+}
+
+#[win32_derive::dllexport]
+pub fn ResumeThread(ctx: &mut Context, thread: HANDLE) -> u32 {
+    let lock = kernel32::lock();
+    let Some(Object::Thread(thread)) = lock.objects.get(thread) else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return u32::MAX;
+    };
+    thread.resume()
 }
 
 #[win32_derive::dllexport]
