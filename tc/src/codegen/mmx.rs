@@ -71,6 +71,12 @@ impl<'a> CodeGen<'a> {
 
     pub fn codegen_mmx(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
+        // Some packed integer mnemonics have both MMX and XMM forms.
+        if instr.mnemonic() != Emms
+            && !(0..instr.op_count()).any(|n| is_mmx_reg(instr.op_register(n)))
+        {
+            return false;
+        }
         match instr.mnemonic() {
             Movd => self.line(self.mmx_set_32(instr, 0, self.mmx_get_32(instr, 1))),
             Movq => self.line(self.mmx_set(instr, 0, self.mmx_get(instr, 1))),
@@ -117,5 +123,23 @@ impl<'a> CodeGen<'a> {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movd_dispatches_only_the_mmx_encoding_to_mmx() {
+        let mut state = crate::State::default();
+        let mut codegen = CodeGen::new(&mut state, false);
+        let mut decoder = iced_x86::Decoder::new(
+            32,
+            &[0x0f, 0x6e, 0xf0, 0x66, 0x0f, 0x6e, 0xf0],
+            iced_x86::DecoderOptions::NONE,
+        );
+        assert!(codegen.codegen_mmx(&decoder.decode())); // movd mm6, eax
+        assert!(!codegen.codegen_mmx(&decoder.decode())); // movd xmm6, eax
     }
 }
