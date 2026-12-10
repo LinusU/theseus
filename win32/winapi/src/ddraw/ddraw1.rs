@@ -4,6 +4,7 @@ use runtime::Context;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{
+    Ptr,
     ddraw::{DD, GUID, Palette, get_pixel_format, state, types::*},
     heap::Heap,
     kernel32, stub,
@@ -201,8 +202,8 @@ pub mod IDirectDraw {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetCaps(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn GetCaps(ctx: &mut Context, _this: u32, driver: Ptr<u32>, emulation: Ptr<u32>) -> DD {
+        crate::ddraw::ddraw::write_driver_caps(ctx, driver, emulation)
     }
 
     #[win32_derive::dllexport]

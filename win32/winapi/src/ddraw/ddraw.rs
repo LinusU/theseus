@@ -4,7 +4,7 @@ use runtime::*;
 
 use super::types::*;
 use crate::{
-    RECT,
+    Ptr, RECT,
     ddraw::{GUID, ddraw1, ddraw7, state},
     kernel32,
     user32::{self, HWND},
@@ -393,6 +393,78 @@ pub(super) fn pack_color(format: &DDPIXELFORMAT, rgba: [u8; 4]) -> u32 {
             let component = (u64::from(value) * max + 127) / 255;
             raw | ((component as u32) << shift) & mask
         })
+}
+
+/// Report capabilities for the implemented DirectDraw operations. All DDCAPS
+/// versions share the leading words; newer layouts additionally have DDSCAPS2.
+pub(super) fn write_driver_caps(ctx: &mut Context, driver: Ptr<u32>, emulation: Ptr<u32>) -> DD {
+    const DDCAPS_3D: u32 = 0x0000_0001;
+    const DDCAPS_BLT: u32 = 0x0000_0040;
+    const DDCAPS_BLTCOLORFILL: u32 = 0x0400_0000;
+    const DDCAPS2_CANRENDERWINDOWED: u32 = 0x0008_0000;
+    const DDSCAPS2_OFFSET: usize = 364;
+    const DD_CAPS_MAX_SIZE: usize = DDSCAPS2_OFFSET + 16;
+    let (total, free) = video_memory();
+    for (out, hardware) in [(driver, true), (emulation, false)] {
+        if out.addr == 0 {
+            continue;
+        }
+        let Some(size) = out.read(&ctx.memory).map(|size| size as usize) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if size < 68 || size > DD_CAPS_MAX_SIZE || size % 4 != 0 {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let start = out.addr as usize;
+        let Some(buffer) = ctx.memory.bytes.get_mut(start..start.saturating_add(size)) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        buffer.fill(0);
+        let mut word = |offset: usize, value: u32| {
+            if let Some(slot) = buffer.get_mut(offset..offset + 4) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        };
+        let can_draw_3d = hardware && cfg!(not(target_family = "wasm"));
+        let mut caps = DDCAPS_BLT | DDCAPS_BLTCOLORFILL;
+        let mut surfaces = DDSCAPS::OFFSCREENPLAIN
+            | DDSCAPS::PRIMARYSURFACE
+            | DDSCAPS::FLIP
+            | DDSCAPS::BACKBUFFER
+            | DDSCAPS::SYSTEMMEMORY;
+        if can_draw_3d {
+            caps |= DDCAPS_3D;
+            surfaces |=
+                DDSCAPS::_3DDEVICE | DDSCAPS::TEXTURE | DDSCAPS::ZBUFFER | DDSCAPS::VIDEOMEMORY;
+            word(8, DDCAPS2_CANRENDERWINDOWED);
+            word(56, 0x200 | 0x800); // 16-bit and 32-bit depth surfaces
+        }
+        word(0, size as u32);
+        word(4, caps);
+        word(60, total);
+        word(64, free);
+        // SRCCOPY (0xcc) is bit 12 of the seventh ROP capability word.
+        word(100 + (0xcc / 32) * 4, 1 << (0xcc % 32));
+        word(132, surfaces.bits());
+        word(DDSCAPS2_OFFSET, surfaces.bits());
+    }
+    DD::OK
+}
+
+pub(super) fn video_memory() -> (u32, u32) {
+    let used: u64 = state()
+        .surf
+        .borrow()
+        .values()
+        .map(|surface| {
+            let surface = surface.borrow();
+            u64::from(surface.width)
+                * u64::from(surface.height)
+                * u64::from(surface.bytes_per_pixel)
+        })
+        .sum();
+    let total = kernel32::lock().process_heap.size;
+    (total, u64::from(total).saturating_sub(used) as u32)
 }
 
 pub fn get_pixel_format() -> DDPIXELFORMAT {

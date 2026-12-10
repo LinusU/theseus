@@ -223,8 +223,8 @@ pub mod IDirectDraw7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetCaps(_ctx: &mut Context, _this: u32, _lpDDDriverCaps: u32, _lpDDEmulCaps: u32) -> DD {
-        todo!()
+    pub fn GetCaps(ctx: &mut Context, _this: u32, driver: Ptr<u32>, emulation: Ptr<u32>) -> DD {
+        crate::ddraw::ddraw::write_driver_caps(ctx, driver, emulation)
     }
 
     #[win32_derive::dllexport]
@@ -310,13 +310,20 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn GetAvailableVidMem(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _lpDDSCaps2: u32,
-        _lpdwTotal: u32,
-        _lpdwFree: u32,
+        _caps: Ptr<DDSCAPS2>,
+        total: Ptr<u32>,
+        free: Ptr<u32>,
     ) -> DD {
-        todo!()
+        let (capacity, available) = crate::ddraw::ddraw::video_memory();
+        if total.addr != 0 {
+            total.write(&mut ctx.memory, capacity);
+        }
+        if free.addr != 0 {
+            free.write(&mut ctx.memory, available);
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
