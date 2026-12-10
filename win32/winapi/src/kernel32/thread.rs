@@ -6,6 +6,9 @@ use crate::{
     stub,
 };
 
+// Matches the default SizeOfStackReserve written by the Win32 linker.
+const DEFAULT_STACK_SIZE: u32 = 1 << 20;
+
 #[repr(C)]
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
 pub struct NT_TIB {
@@ -95,11 +98,13 @@ impl kernel32::State {
         teb.Tib._Self = teb_addr;
         ctx.cpu.regs.fs_base = teb_addr;
 
-        let stack_size = 64 << 10;
-        let stack_addr = self
-            .mappings
-            .alloc(format!("thread {} stack", ctx.thread_id), stack_size);
-        let stack_pointer = stack_addr + stack_size;
+        let stack_addr = self.mappings.alloc(
+            format!("thread {} stack", ctx.thread_id),
+            DEFAULT_STACK_SIZE,
+        );
+        let stack_pointer = stack_addr + DEFAULT_STACK_SIZE;
+        teb.Tib.StackBase = stack_pointer;
+        teb.Tib.StackLimit = stack_addr;
         ctx.cpu.regs.esp = stack_pointer;
         ctx.cpu.regs.ebp = stack_pointer;
     }
