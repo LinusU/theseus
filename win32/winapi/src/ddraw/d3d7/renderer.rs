@@ -339,10 +339,12 @@ pub(super) fn draw(
         fog_color: argb(rs(34, 0))[..3].try_into().unwrap(),
         ..Default::default()
     };
+    let texcoord = ts(11, 0) & 0xffff; // D3DTSS_TEXCOORDINDEX
     let Ok(decoded) = vertex_bytes
         .chunks_exact(stride as usize)
         .map(|bytes| {
-            decode_vertex(bytes, fvf, device, width, height, template).ok_or(DD::ERR_UNSUPPORTED)
+            decode_vertex(bytes, fvf, device, width, height, template, texcoord)
+                .ok_or(DD::ERR_UNSUPPORTED)
         })
         .collect::<Result<Vec<_>, _>>()
     else {
@@ -363,7 +365,8 @@ pub(super) fn draw(
     let sampler = gpu::SamplerKey {
         linear_mag: ts(16, 1) == 2,
         linear_min: ts(17, 1) == 2,
-        address: ts(13, ts(12, 1)) as u8,
+        address_u: ts(13, 1) as u8,
+        address_v: ts(14, 1) as u8,
     };
     with_target(&mut ctx.memory, device.render_target, |gpu, mem| {
         let mut texture_key = None;
@@ -483,6 +486,7 @@ fn decode_vertex(
     width: u32,
     height: u32,
     mut vertex: gpu::Vertex,
+    texcoord: u32,
 ) -> Option<gpu::Vertex> {
     let (x, y, z) = (float(bytes, 0), float(bytes, 4), float(bytes, 8));
     let w = width as f32;
@@ -544,10 +548,12 @@ fn decode_vertex(
         vertex.specular = argb(int(bytes, offset));
         offset += 4;
     }
-    if fvf & 0xf00 != 0 {
+    if texcoord < texcoord_count(fvf) {
+        offset += (0..texcoord)
+            .map(|index| texcoord_size(fvf, index) as usize)
+            .sum::<usize>();
         vertex.uv[0] = float(bytes, offset);
-        if (fvf >> 16) & 3 != 3 {
-            // TEXCOORDSIZE1 has no second component
+        if texcoord_size(fvf, texcoord) >= 8 {
             vertex.uv[1] = float(bytes, offset + 4);
         }
     }

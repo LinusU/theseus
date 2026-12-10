@@ -157,14 +157,16 @@ pub struct SamplerKey {
     pub linear_mag: bool,
     pub linear_min: bool,
     /// D3DTADDRESS_*.
-    pub address: u8,
+    pub address_u: u8,
+    pub address_v: u8,
 }
 
 impl SamplerKey {
     pub const NEAREST: SamplerKey = SamplerKey {
         linear_mag: false,
         linear_min: false,
-        address: 3,
+        address_u: 3,
+        address_v: 3,
     };
 }
 
@@ -562,7 +564,7 @@ impl Gpu {
     fn bind_group(&mut self, texture: u64, sampler: SamplerKey) -> Option<wgpu::BindGroup> {
         let device = &self.device;
         let sampler_obj = self.samplers.entry(sampler).or_insert_with(|| {
-            let address = match sampler.address {
+            let address = |mode| match mode {
                 2 => wgpu::AddressMode::MirrorRepeat,
                 3 => wgpu::AddressMode::ClampToEdge,
                 _ => wgpu::AddressMode::Repeat,
@@ -576,8 +578,8 @@ impl Gpu {
             };
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("d3d"),
-                address_mode_u: address,
-                address_mode_v: address,
+                address_mode_u: address(sampler.address_u),
+                address_mode_v: address(sampler.address_v),
                 mag_filter: filter(sampler.linear_mag),
                 min_filter: filter(sampler.linear_min),
                 ..Default::default()

@@ -1297,7 +1297,7 @@ pub mod IDirect3DDevice7 {
             *device
                 .texture_stage_states
                 .get(&(dwStage, dwState))
-                .unwrap_or(&0),
+                .unwrap_or(&if matches!(dwState, 12..=14) { 1 } else { 0 }),
         );
         DD::OK
     }
@@ -1317,6 +1317,11 @@ pub mod IDirect3DDevice7 {
         device
             .texture_stage_states
             .insert((dwStage, dwState), dwValue);
+        if dwState == 12 {
+            // D3DTSS_ADDRESS sets both D3DTSS_ADDRESSU and D3DTSS_ADDRESSV.
+            device.texture_stage_states.insert((dwStage, 13), dwValue);
+            device.texture_stage_states.insert((dwStage, 14), dwValue);
+        }
         DD::OK
     }
 
