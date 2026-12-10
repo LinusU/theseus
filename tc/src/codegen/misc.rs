@@ -25,7 +25,9 @@ impl<'a> CodeGen<'a> {
             Popad => self.line("ctx.popad();"),
             Mov => {
                 let value = self.get_op(instr, 1);
-                let value = if op_size(instr, 0) != op_size(instr, 1) {
+                let segment_move = instr.op0_register().is_segment_register()
+                    || instr.op1_register().is_segment_register();
+                let value = if segment_move && op_size(instr, 0) != op_size(instr, 1) {
                     // Moves between segment and general registers can widen
                     // or truncate the 16-bit selector.
                     format!("{value} as _")
