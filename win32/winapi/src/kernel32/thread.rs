@@ -8,6 +8,8 @@ use crate::{
 
 // Matches the default SizeOfStackReserve written by the Win32 linker.
 const DEFAULT_STACK_SIZE: u32 = 1 << 20;
+const TLS_OUT_OF_INDEXES: u32 = u32::MAX;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 #[repr(C)]
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
@@ -97,6 +99,7 @@ impl kernel32::State {
         teb.ClientId_UniqueThread = ctx.thread_id;
         teb.Tib._Self = teb_addr;
         ctx.cpu.regs.fs_base = teb_addr;
+        self.thread_tebs.push(teb_addr);
 
         let stack_addr = self.mappings.alloc(
             format!("thread {} stack", ctx.thread_id),
@@ -141,21 +144,52 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn TlsAlloc(_ctx: &mut Context) -> u32 {
+pub fn TlsAlloc(ctx: &mut Context) -> u32 {
     let mut state = kernel32::lock();
-    let index = state.next_tls_index;
-    state.next_tls_index += 1;
+    let index = state.tls_allocated.trailing_ones();
+    if index == 64 {
+        super::SetLastError(ctx, 8); // ERROR_NOT_ENOUGH_MEMORY
+        return TLS_OUT_OF_INDEXES;
+    }
+    state.tls_allocated |= 1 << index;
     index
 }
 
 #[win32_derive::dllexport]
 pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
+    let state = kernel32::lock();
+    if dwTlsIndex >= 64 || state.tls_allocated & (1 << dwTlsIndex) == 0 {
+        super::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    super::SetLastError(ctx, 0);
     teb(ctx).TlsSlots[dwTlsIndex as usize]
 }
 
 #[win32_derive::dllexport]
 pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool {
+    let state = kernel32::lock();
+    if dwTlsIndex >= 64 || state.tls_allocated & (1 << dwTlsIndex) == 0 {
+        super::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return false;
+    }
     teb_mut(ctx).TlsSlots[dwTlsIndex as usize] = lpTlsValue;
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn TlsFree(ctx: &mut Context, index: u32) -> bool {
+    let mut state = kernel32::lock();
+    if index >= 64 || state.tls_allocated & (1 << index) == 0 {
+        super::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    state.tls_allocated &= !(1 << index);
+    for &address in &state.thread_tebs {
+        Ptr::<TEB>::new(address)
+            .aligned_mut(&mut ctx.memory)
+            .TlsSlots[index as usize] = 0;
+    }
     true
 }
 
