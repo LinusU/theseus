@@ -323,11 +323,18 @@ impl Surface {
     }
 }
 
+struct FrameRate {
+    title: String,
+    frames: u32,
+    started: u64,
+}
+
 pub struct Window {
     /// null when running in headless mode
     window: *mut sdl::video::SDL_Window,
     /// null when running in headless mode
     renderer: *mut sdl::render::SDL_Renderer,
+    fps: Option<FrameRate>,
 }
 
 impl Window {
@@ -391,6 +398,21 @@ impl Window {
             ));
             check(sdl::render::SDL_RenderPresent(self.renderer));
         }
+        if let Some(fps) = &mut self.fps {
+            fps.frames += 1;
+            let now = unsafe { sdl::timer::SDL_GetTicks() };
+            let elapsed = now.saturating_sub(fps.started);
+            if elapsed >= 1000 {
+                let rate = f64::from(fps.frames) * 1000.0 / elapsed as f64;
+                let title = CString::new(format!("{} — {rate:.1} fps", fps.title)).unwrap();
+                unsafe {
+                    sdl::video::SDL_SetWindowTitle(self.window, title.as_ptr());
+                }
+                log::info!(target: "guest_fps", "{rate:.1} fps");
+                fps.started = now;
+                fps.frames = 0;
+            }
+        }
     }
 }
 
@@ -400,6 +422,7 @@ impl MainThread {
             return Window {
                 window: std::ptr::null_mut(),
                 renderer: std::ptr::null_mut(),
+                fps: None,
             };
         }
         unsafe {
@@ -415,7 +438,18 @@ impl MainThread {
                 renderer,
                 sdl::surface::SDL_ScaleMode::NEAREST,
             ));
-            Window { window, renderer }
+            let fps = std::env::var_os("THESEUS_SHOW_FPS")
+                .filter(|value| !value.is_empty())
+                .map(|_| FrameRate {
+                    title: title.to_owned(),
+                    frames: 0,
+                    started: sdl::timer::SDL_GetTicks(),
+                });
+            Window {
+                window,
+                renderer,
+                fps,
+            }
         }
     }
 }
