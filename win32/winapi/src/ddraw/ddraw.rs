@@ -375,6 +375,29 @@ pub fn DirectDrawCreateEx(
     DD::OK
 }
 
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> DD {
+    if lpCallback == 0 {
+        return DD::ERR_INVALIDPARAMS;
+    }
+
+    const DESCRIPTION: &[u8] = b"Primary Display Driver\0";
+    const DRIVER_NAME: &[u8] = b"display\0";
+    let addr = kernel32::lock().process_heap.alloc(
+        &mut ctx.memory,
+        (DESCRIPTION.len() + DRIVER_NAME.len()) as u32,
+    );
+    let driver_addr = addr + DESCRIPTION.len() as u32;
+    ctx.memory[addr..driver_addr].copy_from_slice(DESCRIPTION);
+    ctx.memory[driver_addr..driver_addr + DRIVER_NAME.len() as u32].copy_from_slice(DRIVER_NAME);
+
+    // A null GUID identifies the primary display adapter.
+    let callback = ctx.indirect32(lpCallback);
+    ctx.call32_x86(callback, vec![0, addr, driver_addr, lpContext]);
+    kernel32::lock().process_heap.free(&mut ctx.memory, addr);
+    DD::OK
+}
+
 pub fn read_rect(ctx: &Context, addr: u32) -> Option<RECT> {
     if addr == 0 {
         None
