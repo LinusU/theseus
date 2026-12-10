@@ -237,9 +237,27 @@ impl<'a> Traverse<'a> {
             let Some(addr) = self.queue.pop_candidate(&self.blocks) else {
                 break;
             };
-            // Never split an existing block based on a mere scan hit; direct
-            // control flow that reaches the address will do that instead.
-            if self.find_containing_block(addr).is_some() {
+            if let Some(start) = self.find_containing_block(addr) {
+                // A pointer can name an instruction already discovered by
+                // fallthrough. Preserve that decode and make the instruction
+                // an entry point without accepting pointers into its bytes.
+                let BlockType::Instrs(instructions) = &mut self.blocks.get_mut(&start).unwrap().ty
+                else {
+                    unreachable!();
+                };
+                if let Some(index) = instructions
+                    .iter()
+                    .position(|instr| instr.ip.to_addr() == addr)
+                {
+                    let tail = instructions.split_off(index);
+                    self.blocks.insert(
+                        addr,
+                        Block {
+                            name: self.addr_info.get(&addr).map(|info| info.name.clone()),
+                            ty: BlockType::Instrs(tail),
+                        },
+                    );
+                }
                 continue;
             }
             if !self.looks_like_code(addr) {
