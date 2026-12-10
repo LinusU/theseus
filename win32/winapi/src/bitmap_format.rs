@@ -123,6 +123,14 @@ impl Bitmap {
         !self.is_bottom_up && self.bit_count == 32 && !self.bgr32
     }
 
+    pub fn physical_row(&self, y: u32) -> u32 {
+        if self.is_bottom_up {
+            self.height - 1 - y
+        } else {
+            y
+        }
+    }
+
     pub fn stride(&self) -> u32 {
         // Bitmap row stride is padded out to 4 bytes per row.
         (((self.width * self.bit_count as u32) + 31) & !31) / 8

@@ -561,6 +561,12 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     lock.dcs.add(dc)
 }
 
+// Theseus windows have no guest-managed non-client bitmap.
+#[win32_derive::dllexport]
+pub fn GetWindowDC(ctx: &mut Context, hwnd: HWND) -> HDC {
+    GetDC(ctx, hwnd)
+}
+
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
     if hWnd.is_null() {

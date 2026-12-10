@@ -55,54 +55,159 @@ pub fn StretchBlt(
     hSrc: i32,
     rop: u32, /* ROP_CODE */
 ) -> bool {
-    assert_eq!(rop, 0xcc0020);
+    if rop != 0x00cc0020 {
+        return false;
+    }
+    let (source, dest) = {
+        let state = gdi32::lock();
+        let Some(source) = state.dcs.get(hdcSrc) else {
+            return false;
+        };
+        let Some(dest) = state.dcs.get(hdcDest) else {
+            return false;
+        };
+        (Arc::clone(source.bitmap()), Arc::clone(dest.bitmap()))
+    };
+    if source.pixels == 0 || dest.pixels == 0 {
+        return false;
+    }
+    let Some(x) = BlitAxis::new(xDest, wDest, xSrc, wSrc, dest.width, source.width) else {
+        return true;
+    };
+    let Some(y) = BlitAxis::new(yDest, hDest, ySrc, hSrc, dest.height, source.height) else {
+        return true;
+    };
 
-    let state = gdi32::lock();
-    let dc_src = state.dcs.get(hdcSrc).unwrap();
-    let bmp_src = &dc_src.bitmap.1;
+    let source_range = source.pixels_range();
+    let dest_range = dest.pixels_range();
+    let temporary;
+    let (pixels_src, pixels_dst): (&[u8], &mut [u8]) =
+        if source_range.start < dest_range.end && dest_range.start < source_range.end {
+            temporary = ctx.memory.bytes[source_range].to_vec();
+            (&temporary, &mut ctx.memory.bytes[dest_range])
+        } else {
+            let Ok([source, dest]) = ctx
+                .memory
+                .bytes
+                .get_disjoint_mut([source_range, dest_range])
+            else {
+                return false;
+            };
+            (source, dest)
+        };
 
-    let dc_dst = state.dcs.get(hdcDest).unwrap();
-    let bmp_dst = &dc_dst.bitmap.1;
-    assert!(bmp_dst.is_simple());
-
-    let [pixels_src, pixels_dst] = ctx
-        .memory
-        .bytes
-        .get_disjoint_mut([bmp_src.pixels_range(), bmp_dst.pixels_range()])
-        .unwrap();
-
-    // stretching not implemented yet
-    assert_eq!(wDest, wSrc);
-    assert_eq!(hDest, hSrc);
-
-    let xSrc = xSrc as u32;
-    let ySrc = ySrc as u32;
-    let xDst = xDest as u32;
-    let yDst = yDest as u32;
-    let wSrc = wSrc as u32;
-    let hSrc = hSrc as u32;
-    let wDst = wDest as u32;
-    for y in 0..hDest as u32 {
-        let dst = &mut pixels_dst[(((yDst + y) * bmp_dst.stride()) + (xDst * 4)) as usize..]
-            [..wDst as usize * 4];
-        let y_src = ySrc + y;
-        bmp_src.read_pixels(
-            &pixels_src,
-            if bmp_src.is_bottom_up {
-                hSrc - y_src - 1
-            } else {
-                y_src
-            },
-            xSrc,
-            xSrc + wSrc,
-            dst,
-        );
+    let mut palette = std::collections::HashMap::new();
+    let dest_stride = dest.stride() as usize;
+    for row in y.first..y.last {
+        let source_row = source.physical_row(y.sample(row) as u32);
+        let dest_offset = dest.physical_row(row) as usize * dest_stride;
+        let output = &mut pixels_dst[dest_offset..][..dest_stride];
+        if dest.is_simple() && wDest == wSrc && wSrc > 0 {
+            let column = x.sample(x.first) as u32;
+            source.read_pixels(
+                pixels_src,
+                source_row,
+                column,
+                column + x.last - x.first,
+                &mut output[x.first as usize * 4..],
+            );
+            continue;
+        }
+        for column in x.first..x.last {
+            let source_column = x.sample(column) as u32;
+            let mut color = [0; 4];
+            source.read_pixels(
+                pixels_src,
+                source_row,
+                source_column,
+                source_column + 1,
+                &mut color,
+            );
+            let [r, g, b, _] = color;
+            let column = column as usize;
+            match dest.bit_count {
+                1 | 4 | 8 => {
+                    let index = *palette.entry([r, g, b]).or_insert_with(|| {
+                        dest.palette
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, entry)| {
+                                let [er, eg, eb] = entry.to_rgb();
+                                (i32::from(r) - i32::from(er)).pow(2)
+                                    + (i32::from(g) - i32::from(eg)).pow(2)
+                                    + (i32::from(b) - i32::from(eb)).pow(2)
+                            })
+                            .map_or(0, |(index, _)| index as u8)
+                    });
+                    let bits = dest.bit_count as usize;
+                    let shift = 8 - bits - column * bits % 8;
+                    let mask = ((1u16 << bits) - 1) as u8;
+                    let byte = &mut output[column * bits / 8];
+                    *byte = (*byte & !(mask << shift)) | index << shift;
+                }
+                16 => {
+                    let quantize = |channel: u8| u16::from(channel) >> 3;
+                    let rgb555 = quantize(r) << 10 | quantize(g) << 5 | quantize(b);
+                    output[column * 2..][..2].copy_from_slice(&rgb555.to_le_bytes());
+                }
+                24 => output[column * 3..][..3].copy_from_slice(&[b, g, r]),
+                32 => {
+                    if dest.bgr32 {
+                        color = [b, g, r, 0];
+                    }
+                    output[column * 4..][..4].copy_from_slice(&color);
+                }
+                _ => return false,
+            }
+        }
     }
 
     true
 }
 
 pub type HBITMAP = HANDLE;
+
+#[win32_derive::dllexport]
+pub fn CreateDIBSection(
+    ctx: &mut Context,
+    _hdc: HDC,
+    info: Ptr<u8>,
+    color_use: u32,
+    bits: Ptr<u32>,
+    section: HANDLE,
+    offset: u32,
+) -> HBITMAP {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+    if bits.addr < 0x1000 || bits.write(&mut ctx.memory, 0).is_none() {
+        kernel32::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return HBITMAP::null();
+    }
+    if color_use != 0 || !section.is_null() || offset != 0 || info.addr < 0x1000 {
+        kernel32::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return HBITMAP::null();
+    }
+    let Some((mut bitmap, _)) = ctx
+        .memory
+        .bytes
+        .get(info.addr as usize..)
+        .and_then(Bitmap::from_info)
+    else {
+        kernel32::SetLastError(ctx, ERROR_INVALID_PARAMETER);
+        return HBITMAP::null();
+    };
+    let address = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, bitmap.pixels_len() as u32);
+    let Some(address) = address else {
+        kernel32::SetLastError(ctx, ERROR_NOT_ENOUGH_MEMORY);
+        return HBITMAP::null();
+    };
+    bitmap.pixels = address;
+    bitmap.pixels_mut(&mut ctx.memory).fill(0);
+    bits.write(&mut ctx.memory, address).unwrap();
+    gdi32::lock().new_owned_bitmap_handle(bitmap)
+}
 
 #[win32_derive::dllexport]
 pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
