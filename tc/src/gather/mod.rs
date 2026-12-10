@@ -392,7 +392,7 @@ impl<'a> Traverse<'a> {
             for (offset, start) in data.windows(3).enumerate() {
                 let frame_pointer = start == [0x55, 0x8b, 0xec];
                 let exception_frame =
-                    start == [0x64, 0xa1, 0] && seh_prologue(&data[offset..], &code);
+                    start == [0x64, 0xa1, 0] && seh_prologue(&data[offset..], code);
                 if frame_pointer || exception_frame {
                     self.queue.add_candidate(gap.start + offset as u32);
                 }
@@ -414,7 +414,7 @@ impl<'a> Traverse<'a> {
 }
 
 /// mov eax, fs:[0]; push -1; push handler; push eax; mov fs:[0], esp.
-fn seh_prologue(bytes: &[u8], code: &std::ops::Range<u32>) -> bool {
+fn seh_prologue(bytes: &[u8], code: &[std::ops::Range<u32>]) -> bool {
     let Some(
         [
             0x64,
@@ -440,5 +440,6 @@ fn seh_prologue(bytes: &[u8], code: &std::ops::Range<u32>) -> bool {
     else {
         return false;
     };
-    code.contains(&u32::from_le_bytes(handler.try_into().unwrap()))
+    let handler = u32::from_le_bytes(handler.try_into().unwrap());
+    code.iter().any(|range| range.contains(&handler))
 }
