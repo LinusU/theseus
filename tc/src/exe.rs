@@ -56,7 +56,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
     let image_base = f.opt_header.ImageBase;
     mem.reserve("exe header".into(), image_base, 0x1000);
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
-    let mut code_range = None;
+    let mut code_memory = Vec::new();
     for sec in &f.sections {
         let addr = image_base + sec.VirtualAddress;
         let size = runtime::round_to_page(sec.SizeOfRawData.max(sec.VirtualSize));
@@ -71,13 +71,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
             mem.write_bytes(addr, data);
         }
         if flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::MEM_EXECUTE) {
-            match &mut code_range {
-                None => code_range = Some(addr..addr + sec.SizeOfRawData),
-                Some(range) => {
-                    range.start = range.start.min(addr);
-                    range.end = range.end.max(addr + sec.SizeOfRawData);
-                }
-            }
+            code_memory.push(addr..addr + sec.SizeOfRawData);
         }
     }
 
@@ -94,7 +88,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE) -> WindowsModule {
         imports,
         image_base,
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
-        code_memory: code_range.unwrap(),
+        code_memory,
         resources,
         vtables: Default::default(),
         dynamic_exports: Default::default(),

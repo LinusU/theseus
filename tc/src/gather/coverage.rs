@@ -30,44 +30,39 @@ impl<'a> Traverse<'a> {
 
     /// Uncovered ranges within the code section.
     pub fn gaps(&self) -> Vec<std::ops::Range<u32>> {
-        let code = self.module.code_memory();
+        let covered = self.covered_ranges();
         let mut gaps = Vec::new();
-        let mut pos = code.start;
-        for r in self.covered_ranges() {
-            if r.end <= code.start {
-                continue;
+        for code in self.module.code_memory() {
+            let mut pos = code.start;
+            for range in covered.iter().skip_while(|range| range.end <= code.start) {
+                if range.start >= code.end {
+                    break;
+                }
+                if range.start > pos {
+                    gaps.push(pos..range.start);
+                }
+                pos = pos.max(range.end);
             }
-            if r.start >= code.end {
-                break;
+            if pos < code.end {
+                gaps.push(pos..code.end);
             }
-            if r.start > pos {
-                gaps.push(pos..r.start.min(code.end));
-            }
-            pos = pos.max(r.end);
-            if pos >= code.end {
-                break;
-            }
-        }
-        if pos < code.end {
-            gaps.push(pos..code.end);
         }
         gaps
     }
 
     pub fn report_coverage(&self) {
-        let code = self.module.code_memory();
-        let total = code.end - code.start;
+        let total: u32 = self
+            .module
+            .code_memory()
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum();
         if total == 0 {
             return;
         }
-        let mut covered = 0u32;
-        for r in self.covered_ranges() {
-            let start = r.start.max(code.start);
-            let end = r.end.min(code.end);
-            if start < end {
-                covered += end - start;
-            }
-        }
+        let mut gaps = self.gaps();
+        let uncovered: u32 = gaps.iter().map(|range| range.end - range.start).sum();
+        let covered = total - uncovered;
         let blocks = self
             .blocks
             .values()
@@ -77,7 +72,6 @@ impl<'a> Traverse<'a> {
             "code coverage: {covered:#x}/{total:#x} bytes ({:.1}%), {blocks} blocks",
             covered as f64 / total as f64 * 100.0
         );
-        let mut gaps = self.gaps();
         gaps.sort_by_key(|r| std::cmp::Reverse(r.end - r.start));
         for gap in gaps.iter().take(5) {
             log::info!(
@@ -87,5 +81,31 @@ impl<'a> Traverse<'a> {
                 gap.end - gap.start
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Gather, Module, State, WindowsModule};
+
+    #[test]
+    fn gaps_exclude_space_between_executable_sections() {
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                code_memory: vec![0x1000..0x2000, 0x4000..0x5000],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let gather = Gather {
+            scan_immediates: false,
+            scan_memory: false,
+            scan_prologues: false,
+            entry_points: Vec::new(),
+        };
+        let mut traverse = Traverse::new(&mut state, &gather);
+        traverse.data_ranges.push(0x1800..0x4200);
+        assert_eq!(traverse.gaps(), vec![0x1000..0x1800, 0x4200..0x5000]);
     }
 }

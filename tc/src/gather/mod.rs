@@ -296,7 +296,7 @@ impl<'a> Traverse<'a> {
     /// Cheap validation for scanned code address candidates: the bytes must
     /// decode as plausible instructions.
     fn looks_like_code(&self, addr: u32) -> bool {
-        if !self.module.code_memory().contains(&addr) {
+        if !self.module.is_code(addr) {
             return false;
         }
         let data = self.mem.slice_all(addr);
@@ -353,7 +353,7 @@ impl<'a> Traverse<'a> {
         let code = self.module.code_memory();
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
-            if mapping.addr == 0 || mapping.addr == code.start {
+            if mapping.addr == 0 || code.iter().any(|range| mapping.addr == range.start) {
                 continue;
             }
             log::info!("scanning mapping {:?}", mapping);
@@ -361,7 +361,7 @@ impl<'a> Traverse<'a> {
             for ofs in 0..data.len().saturating_sub(4) {
                 let value =
                     u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
-                if code.contains(&value) {
+                if self.module.is_code(value) {
                     found.push(value);
                 }
             }

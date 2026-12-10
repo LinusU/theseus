@@ -149,7 +149,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         for i in 0..instr.op_count() {
             if instr.op_kind(i) == iced_x86::OpKind::Immediate32 {
                 let imm = instr.immediate32();
-                if self.traverse.module.code_memory().contains(&imm) {
+                if self.traverse.module.is_code(imm) {
                     log::info!("{ip} {instr}  ; {imm:x} looks like a code pointer");
                     assert!(!self.traverse.module.segment_addressed());
                     self.traverse.queue.add_candidate(imm);
@@ -291,7 +291,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     anyhow::bail!("jmp to invalid address");
                 }
                 let target = self.traverse.mem.read::<u32>(addr);
-                if self.traverse.module.code_memory().contains(&target) {
+                if self.traverse.module.is_code(target) {
                     self.traverse.queue.add_candidate(target);
                 }
                 log::warn!("{ip} {instr}  ; indirect via memory");

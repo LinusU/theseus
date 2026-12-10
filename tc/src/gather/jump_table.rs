@@ -34,7 +34,6 @@ impl<'a> Traverse<'a> {
         direction: i32,
         known_len: Option<usize>,
     ) -> usize {
-        let code = self.module.code_memory();
         let limit = known_len.unwrap_or(2048);
         let mut addr = table;
         let mut count = 0;
@@ -50,7 +49,7 @@ impl<'a> Traverse<'a> {
                 break;
             }
             let target = self.mem.read::<u32>(addr);
-            let valid = code.contains(&target) && self.looks_like_code(target);
+            let valid = self.looks_like_code(target);
             if !valid && known_len.is_none() {
                 break;
             }
