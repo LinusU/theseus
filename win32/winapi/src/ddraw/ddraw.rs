@@ -27,7 +27,8 @@ struct SurfaceParams {
     is_primary: bool,
     width: u32,
     height: u32,
-    bytes_per_pixel: u32,
+    format: DDPIXELFORMAT,
+    caps: DDSCAPS2,
 }
 
 impl DirectDraw {
@@ -55,24 +56,21 @@ impl DirectDraw {
         // An offscreen surface takes the display mode's format unless the app
         // asks for a specific one, which is what lets a palettized game blit
         // between its buffers without conversion.
-        let bytes_per_pixel = if desc.dwFlags.contains(DDSD::PIXELFORMAT) {
-            let bits = desc.ddpfPixelFormat.dwRGBBitCount;
-            if bits == 0 {
-                self.bytes_per_pixel
-            } else {
-                bits.div_ceil(8)
-            }
+        let format = if desc.dwFlags.contains(DDSD::PIXELFORMAT)
+            && desc.ddpfPixelFormat.dwRGBBitCount != 0
+        {
+            desc.ddpfPixelFormat.clone()
         } else {
-            self.bytes_per_pixel
+            format_for_bpp(self.bytes_per_pixel)
         };
-
         let surface = self.create_one_surface(
             new_pointer(),
             &SurfaceParams {
                 is_primary,
                 width,
                 height,
-                bytes_per_pixel,
+                format: format.clone(),
+                caps: desc.ddsCaps.clone(),
             },
         );
 
@@ -91,13 +89,18 @@ impl DirectDraw {
 
         if let Some(count) = desc.back_buffer_count() {
             assert_eq!(count, 1);
+            let mut caps = desc.ddsCaps.clone();
+            caps.dwCaps
+                .remove(DDSCAPS::PRIMARYSURFACE | DDSCAPS::FRONTBUFFER);
+            caps.dwCaps.insert(DDSCAPS::BACKBUFFER | DDSCAPS::FLIP);
             let back = self.create_one_surface(
                 new_pointer(),
                 &SurfaceParams {
                     is_primary: false,
                     width,
                     height,
-                    bytes_per_pixel,
+                    format,
+                    caps,
                 },
             );
             back.borrow_mut().primary.replace(surface.clone());
@@ -124,7 +127,12 @@ impl DirectDraw {
             refs: 1,
             width: params.width,
             height: params.height,
-            bytes_per_pixel: params.bytes_per_pixel,
+            bytes_per_pixel: params.format.dwRGBBitCount.div_ceil(8),
+            format: params.format.clone(),
+            caps: params.caps.clone(),
+            z_buffer: None,
+            generation: 0,
+            present_texture: None,
             target,
             primary: Default::default(),
             attached: Default::default(),
@@ -166,6 +174,11 @@ pub struct Surface {
     pub width: u32,
     pub height: u32,
     pub bytes_per_pixel: u32,
+    pub format: DDPIXELFORMAT,
+    pub caps: DDSCAPS2,
+    pub z_buffer: Option<u32>,
+    pub generation: u64,
+    present_texture: Option<host::Surface>,
     pub target: Target,
 
     // How does surface attachment actually work?
@@ -190,6 +203,11 @@ pub struct Surface {
 
 impl Surface {
     pub fn lock(&mut self, mem: &mut Memory) -> u32 {
+        super::d3d7::sync_surface(mem, self);
+        self.lock_pixels(mem)
+    }
+
+    pub(super) fn lock_pixels(&mut self, mem: &mut Memory) -> u32 {
         match self.pixels {
             Some(addr) => addr,
             None => {
@@ -204,6 +222,7 @@ impl Surface {
     }
 
     pub fn unlock(&mut self, mem: &mut Memory) {
+        self.generation = self.generation.wrapping_add(1);
         match self.target {
             // Writes to the primary surface go straight to the screen.
             Target::Window(_) => self.present(mem),
@@ -215,7 +234,7 @@ impl Surface {
     /// `palette` for palettized formats. Borrows the pixels directly when they
     /// are already RGBA. Returns None when there is nothing to show, e.g. an
     /// 8-bit surface with no palette attached yet.
-    fn to_rgba<'a>(
+    pub(super) fn to_rgba<'a>(
         &self,
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
@@ -234,26 +253,24 @@ impl Surface {
                     buf.push(entry.peRed);
                     buf.push(entry.peGreen);
                     buf.push(entry.peBlue);
-                    buf.push(0);
+                    buf.push(255);
                 }
                 buf.into()
             }
-            2 => {
-                // RGB565, the standard 16-bit display format.
-                let mut buf = Vec::with_capacity(pixels.len() * 2);
-                for pixel in pixels.chunks_exact(2) {
-                    let pixel = u16::from_le_bytes([pixel[0], pixel[1]]);
-                    let (r, g, b) = (pixel >> 11, (pixel >> 5) & 0x3f, pixel & 0x1f);
-                    // Replicate the high bits into the low ones so full-scale
-                    // values stay full-scale.
-                    buf.push((r << 3 | r >> 2) as u8);
-                    buf.push((g << 2 | g >> 4) as u8);
-                    buf.push((b << 3 | b >> 2) as u8);
-                    buf.push(0);
-                }
-                buf.into()
+            4 if self.format.dwRBitMask == 0xff && self.format.dwRGBAlphaBitMask == 0xff000000 => {
+                pixels.into()
             }
-            4 => pixels.into(),
+            2..=4 if self.format.dwFlags & 0x40 != 0 => {
+                let size = self.bytes_per_pixel as usize;
+                let mut rgba = Vec::with_capacity(pixels.len() / size * 4);
+                for pixel in pixels.chunks_exact(size) {
+                    let mut raw = [0; 4];
+                    raw[..size].copy_from_slice(pixel);
+                    let raw = u32::from_le_bytes(raw);
+                    rgba.extend(unpack_color(&self.format, raw));
+                }
+                rgba.into()
+            }
             bpp => {
                 log::warn!("unsupported surface format: {bpp} bytes per pixel");
                 return None;
@@ -283,19 +300,15 @@ impl Surface {
         let Target::Window(window) = &self.target else {
             return;
         };
-        // We have no texture of our own; borrow the back buffer's.
-        let Some(back) = self.attached.clone() else {
-            return;
-        };
         let Some(pixels) = self.to_rgba(mem, &self.palette) else {
             return;
         };
-        let mut back = back.borrow_mut();
-        let Target::Texture(texture) = &mut back.target else {
-            return;
-        };
+        let mut window = window.borrow_mut();
+        let texture = self
+            .present_texture
+            .get_or_insert_with(|| window.host.create_surface(self.width, self.height));
         texture.set_pixels(&pixels, self.width * 4);
-        window.borrow_mut().host.render(texture);
+        window.host.render(texture);
     }
 
     pub fn flip(&mut self, mem: &mut Memory) {
@@ -305,7 +318,8 @@ impl Surface {
         };
 
         let mut back = self.attached.as_ref().unwrap().borrow_mut();
-        if self.palette.is_some() {
+        let updated = super::d3d7::sync_surface(mem, &mut back);
+        if updated || self.palette.is_some() {
             back.update_texture(mem, &self.palette);
         }
         let Target::Texture(texture) = &mut back.target else {
@@ -319,6 +333,66 @@ impl Surface {
 
 pub struct Palette {
     pub entries: Vec<PALETTEENTRY>,
+}
+
+fn format_for_bpp(bytes_per_pixel: u32) -> DDPIXELFORMAT {
+    let mut format = get_pixel_format();
+    format.dwRGBBitCount = bytes_per_pixel * 8;
+    match bytes_per_pixel {
+        1 => {
+            format.dwFlags |= 0x20; // DDPF_PALETTEINDEXED8
+            format.dwRBitMask = 0;
+            format.dwGBitMask = 0;
+            format.dwBBitMask = 0;
+            format.dwRGBAlphaBitMask = 0;
+        }
+        2 => {
+            format.dwRBitMask = 0xf800;
+            format.dwGBitMask = 0x07e0;
+            format.dwBBitMask = 0x001f;
+            format.dwRGBAlphaBitMask = 0;
+        }
+        3 => format.dwRGBAlphaBitMask = 0,
+        _ => {}
+    }
+    format
+}
+
+fn unpack_color(format: &DDPIXELFORMAT, raw: u32) -> [u8; 4] {
+    [
+        format.dwRBitMask,
+        format.dwGBitMask,
+        format.dwBBitMask,
+        format.dwRGBAlphaBitMask,
+    ]
+    .map(|mask| {
+        if mask == 0 {
+            return 255;
+        }
+        let shift = mask.trailing_zeros();
+        let max = u64::from(mask >> shift);
+        let value = u64::from((raw & mask) >> shift);
+        ((value * 255 + max / 2) / max) as u8
+    })
+}
+
+pub(super) fn pack_color(format: &DDPIXELFORMAT, rgba: [u8; 4]) -> u32 {
+    let masks = [
+        format.dwRBitMask,
+        format.dwGBitMask,
+        format.dwBBitMask,
+        format.dwRGBAlphaBitMask,
+    ];
+    masks
+        .into_iter()
+        .zip(rgba)
+        .filter(|(mask, _)| *mask != 0)
+        .fold(0, |raw, (mask, value)| {
+            let shift = mask.trailing_zeros();
+            let max = u64::from(mask >> shift);
+            let component = (u64::from(value) * max + 127) / 255;
+            raw | ((component as u32) << shift) & mask
+        })
 }
 
 pub fn get_pixel_format() -> DDPIXELFORMAT {
@@ -485,7 +559,7 @@ pub fn blit_copy(
             }
         }
     }
-    dst.present(&mut ctx.memory);
+    dst.unlock(&mut ctx.memory);
 }
 
 pub fn surface_src_color_key(surface: u32) -> Option<ColorKey> {
@@ -540,7 +614,7 @@ pub fn blt(
                 _ => todo!("Blt colorfill bpp {bpp}"),
             }
         }
-        dst.present(&mut ctx.memory);
+        dst.unlock(&mut ctx.memory);
         return DD::OK;
     }
 

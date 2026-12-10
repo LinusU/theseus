@@ -1,10 +1,9 @@
 //! Direct3D 7 interfaces hung off `IDirectDraw7::QueryInterface`.
 //!
-//! There is no rasterizer in the emulated host: the device tracks all the
-//! state the API can express (transforms, viewports, materials, lights,
-//! render states, texture bindings, clip state) so Get/Set pairs round-trip
-//! correctly, while the drawing entry points are acknowledged without
-//! producing pixels.
+//! Draws are translated to the native wgpu fixed-function renderer.
+
+mod renderer;
+pub(super) use renderer::sync_surface;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -253,16 +252,16 @@ fn device_desc7(guid: GUID) -> D3DDEVICEDESC7 {
         dvGuardBandTop: 0.0,
         dvGuardBandBottom: 0.0,
         dvExtentsAdjust: 0.0,
-        dwStencilCaps: 0xFF,
+        dwStencilCaps: 0,
         dwFVFCaps: 0x0008_0008, // DONOTSTRIPELEMENTS | 8 texture coord sets
         dwTextureOpCaps: 0x03FF_FFFC,
-        wMaxTextureBlendStages: 8,
-        wMaxSimultaneousTextures: 4,
-        dwMaxActiveLights: u32::MAX,
+        wMaxTextureBlendStages: 1,
+        wMaxSimultaneousTextures: 1,
+        dwMaxActiveLights: 0,
         dvMaxVertexW: 1.0e10,
         deviceGUID: guid,
-        wMaxUserClipPlanes: 6,
-        wMaxVertexBlendMatrices: 4,
+        wMaxUserClipPlanes: 0,
+        wMaxVertexBlendMatrices: 0,
         dwVertexProcessingCaps: 0xFF,
         dwReserved1: 0,
         dwReserved2: 0,
@@ -347,6 +346,7 @@ fn vertex_size(fvf: u32) -> u32 {
 pub struct Device {
     pub d3d: u32,
     pub render_target: u32,
+    scene: bool,
     transforms: HashMap<u32, [f32; 16]>,
     viewport: Option<D3DVIEWPORT7>,
     material: Option<D3DMATERIAL7>,
@@ -364,6 +364,7 @@ impl Device {
         Device {
             d3d,
             render_target,
+            scene: false,
             transforms: HashMap::new(),
             viewport: None,
             material: None,
@@ -745,12 +746,27 @@ pub mod IDirect3DDevice7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn BeginScene(_ctx: &mut Context, _this: u32) -> DD {
+    pub fn BeginScene(_ctx: &mut Context, this: u32) -> DD {
+        let mut devices = d3d_state().devices.borrow_mut();
+        let Some(device) = devices.get_mut(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if std::mem::replace(&mut device.scene, true) {
+            return DD::ERR_GENERIC;
+        }
         DD::OK
     }
 
     #[win32_derive::dllexport]
-    pub fn EndScene(_ctx: &mut Context, _this: u32) -> DD {
+    pub fn EndScene(ctx: &mut Context, this: u32) -> DD {
+        let mut devices = d3d_state().devices.borrow_mut();
+        let Some(device) = devices.get_mut(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if !std::mem::replace(&mut device.scene, false) {
+            return DD::ERR_GENERIC;
+        }
+        renderer::end_scene(ctx, device);
         DD::OK
     }
 
@@ -801,16 +817,28 @@ pub mod IDirect3DDevice7 {
 
     #[win32_derive::dllexport]
     pub fn Clear(
-        _ctx: &mut Context,
-        _this: u32,
-        _dwCount: u32,
-        _lpRects: u32,
-        _dwFlags: u32,
-        _dwColor: u32,
-        _dvZ: u32,
-        _dwStencil: u32,
+        ctx: &mut Context,
+        this: u32,
+        count: u32,
+        rects: u32,
+        flags: u32,
+        color: u32,
+        depth: u32,
+        _stencil: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        let devices = d3d_state().devices.borrow();
+        let Some(device) = devices.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        renderer::clear(
+            ctx,
+            device,
+            count,
+            rects,
+            flags,
+            color,
+            f32::from_bits(depth),
+        )
     }
 
     #[win32_derive::dllexport]
@@ -1011,30 +1039,38 @@ pub mod IDirect3DDevice7 {
 
     #[win32_derive::dllexport]
     pub fn DrawPrimitive(
-        _ctx: &mut Context,
-        _this: u32,
-        _dptPrimitiveType: u32,
-        _dwVertexTypeDesc: u32,
-        _lpvVertices: u32,
-        _dwVertexCount: u32,
-        _dwFlags: u32,
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        fvf: u32,
+        vertices: u32,
+        count: u32,
+        _flags: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        renderer::draw(ctx, this, primitive, fvf, vertices, count, None)
     }
 
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitive(
-        _ctx: &mut Context,
-        _this: u32,
-        _dptPrimitiveType: u32,
-        _dwVertexTypeDesc: u32,
-        _lpvVertices: u32,
-        _dwVertexCount: u32,
-        _lpwIndices: u32,
-        _dwIndexCount: u32,
-        _dwFlags: u32,
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        fvf: u32,
+        vertices: u32,
+        count: u32,
+        indices: u32,
+        index_count: u32,
+        _flags: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        renderer::draw(
+            ctx,
+            this,
+            primitive,
+            fvf,
+            vertices,
+            count,
+            Some((indices, index_count)),
+        )
     }
 
     #[win32_derive::dllexport]
@@ -1095,30 +1131,62 @@ pub mod IDirect3DDevice7 {
 
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveVB(
-        _ctx: &mut Context,
-        _this: u32,
-        _dptPrimitiveType: u32,
-        _lpd3dVertexBuffer: u32,
-        _dwStartVertex: u32,
-        _dwNumVertices: u32,
-        _dwFlags: u32,
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        buffer: u32,
+        start: u32,
+        count: u32,
+        _flags: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        draw_vb(ctx, this, primitive, buffer, start, count, None)
     }
 
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveVB(
-        _ctx: &mut Context,
-        _this: u32,
-        _dptPrimitiveType: u32,
-        _lpd3dVertexBuffer: u32,
-        _dwStartVertex: u32,
-        _dwNumVertices: u32,
-        _lpwIndices: u32,
-        _dwIndexCount: u32,
-        _dwFlags: u32,
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        buffer: u32,
+        start: u32,
+        count: u32,
+        indices: u32,
+        index_count: u32,
+        _flags: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        draw_vb(
+            ctx,
+            this,
+            primitive,
+            buffer,
+            start,
+            count,
+            Some((indices, index_count)),
+        )
+    }
+
+    fn draw_vb(
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        buffer: u32,
+        start: u32,
+        count: u32,
+        indices: Option<(u32, u32)>,
+    ) -> DD {
+        let buffers = d3d_state().vertex_buffers.borrow();
+        let Some(buffer) = buffers.get(&buffer) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if start
+            .checked_add(count)
+            .is_none_or(|end| end > buffer.desc.dwNumVertices)
+        {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let fvf = buffer.desc.dwFVF;
+        let address = buffer.data + start * vertex_size(fvf);
+        renderer::draw(ctx, this, primitive, fvf, address, count, indices)
     }
 
     #[win32_derive::dllexport]

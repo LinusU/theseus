@@ -225,15 +225,18 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
-        _ctx: &mut Context,
-        _this: u32,
-        _width: u32,
-        _height: u32,
-        _bpp: u32,
+        ctx: &mut Context,
+        this: u32,
+        width: u32,
+        height: u32,
+        bpp: u32,
         _refresh: u32,
         _flags: u32,
     ) -> DD {
-        stub!(DD::OK)
+        if width == 0 || height == 0 || !matches!(bpp, 8 | 16 | 24 | 32) {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        super::super::IDirectDraw::SetDisplayMode(ctx, this, width, height, bpp)
     }
 
     #[win32_derive::dllexport]
@@ -368,18 +371,35 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        todo!()
+    pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
+        super::super::IDirectDrawSurface::AddRef(ctx, this)
     }
 
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
-        todo!()
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        super::super::IDirectDrawSurface::Release(ctx, this)
     }
 
     #[win32_derive::dllexport]
-    pub fn AddAttachedSurface(_ctx: &mut Context, _this: u32, _lpDDSAttachedSurface: u32) -> DD {
-        todo!()
+    pub fn AddAttachedSurface(ctx: &mut Context, this: u32, lpDDSAttachedSurface: u32) -> DD {
+        let surfaces = state().surf.borrow();
+        let (Some(surface), Some(depth)) =
+            (surfaces.get(&this), surfaces.get(&lpDDSAttachedSurface))
+        else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if this == lpDDSAttachedSurface || !depth.borrow().caps.dwCaps.contains(DDSCAPS::ZBUFFER) {
+            return DD::ERR_UNSUPPORTED;
+        }
+        let mut surface = surface.borrow_mut();
+        if surface.z_buffer.is_some() {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        surface.z_buffer = Some(lpDDSAttachedSurface);
+        drop(surface);
+        drop(surfaces);
+        AddRef(ctx, lpDDSAttachedSurface);
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -449,12 +469,24 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn DeleteAttachedSurface(
-        _ctx: &mut Context,
-        _this: u32,
+        ctx: &mut Context,
+        this: u32,
         _dwFlags: u32,
-        _lpDDSAttachedSurface: u32,
+        lpDDSAttachedSurface: u32,
     ) -> DD {
-        todo!()
+        let surfaces = state().surf.borrow();
+        let Some(surface) = surfaces.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let mut surface = surface.borrow_mut();
+        if surface.z_buffer != Some(lpDDSAttachedSurface) {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        surface.z_buffer = None;
+        drop(surface);
+        drop(surfaces);
+        Release(ctx, lpDDSAttachedSurface);
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -500,15 +532,34 @@ pub mod IDirectDrawSurface7 {
     pub fn GetAttachedSurface(
         ctx: &mut Context,
         this: u32,
-        _lpDDSCaps: u32,
-        lplpDDAttachedSurface: u32,
+        lpDDSCaps: Ptr<DDSCAPS2>,
+        out: Ptr<u32>,
     ) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let surface = surfaces.get(&this).unwrap().borrow();
-        ctx.memory.write(
-            lplpDDAttachedSurface,
-            surface.attached.as_ref().unwrap().borrow().addr,
-        );
+        let Some(caps) = lpDDSCaps.read(&ctx.memory) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let surfaces = state().surf.borrow();
+        let Some(surface) = surfaces.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let surface = surface.borrow();
+        let address = if caps.dwCaps.contains(DDSCAPS::ZBUFFER) {
+            surface.z_buffer
+        } else {
+            surface.attached.as_ref().and_then(|back| {
+                let back = back.borrow();
+                back.caps.dwCaps.contains(caps.dwCaps).then_some(back.addr)
+            })
+        };
+        drop(surface);
+        drop(surfaces);
+        let Some(address) = address else {
+            return DD::ERR_NOTFOUND;
+        };
+        if out.write(&mut ctx.memory, address).is_none() {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        AddRef(ctx, address);
         DD::OK
     }
 
@@ -562,28 +613,44 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn GetPixelFormat(_ctx: &mut Context, _this: u32, _lpDDPixelFormat: u32) -> DD {
-        todo!()
+    pub fn GetPixelFormat(ctx: &mut Context, this: u32, out: Ptr<DDPIXELFORMAT>) -> DD {
+        let surfaces = state().surf.borrow();
+        let Some(surface) = surfaces.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        if out
+            .write(&mut ctx.memory, surface.borrow().format.clone())
+            .is_none()
+        {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
-    pub fn GetSurfaceDesc(ctx: &mut Context, this: u32, lpDDSurfaceDesc2: u32) -> DD {
-        let surfaces = state().surf.borrow_mut();
-        let surface = surfaces.get(&this).unwrap().borrow();
-        let size = ctx.memory.read::<u32>(lpDDSurfaceDesc2);
-        assert_eq!(size, std::mem::size_of::<DDSURFACEDESC2>() as u32);
-        ctx.memory.write(
-            lpDDSurfaceDesc2,
-            DDSURFACEDESC2 {
-                dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
-                dwFlags: DDSD::WIDTH | DDSD::HEIGHT,
-                dwWidth: surface.width,
-                dwHeight: surface.height,
-                ..Default::default()
-            },
-        );
-
+    pub fn GetSurfaceDesc(ctx: &mut Context, this: u32, out: Ptr<DDSURFACEDESC2>) -> DD {
+        let surfaces = state().surf.borrow();
+        let Some(surface) = surfaces.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let surface = surface.borrow();
+        if out.write(&mut ctx.memory, describe(&surface)).is_none() {
+            return DD::ERR_INVALIDPARAMS;
+        }
         DD::OK
+    }
+
+    fn describe(surface: &super::super::Surface) -> DDSURFACEDESC2 {
+        DDSURFACEDESC2 {
+            dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
+            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT | DDSD::CAPS,
+            dwWidth: surface.width,
+            dwHeight: surface.height,
+            lPitch_dwLinearSize: surface.width * surface.bytes_per_pixel,
+            ddpfPixelFormat: surface.format.clone(),
+            ddsCaps: surface.caps.clone(),
+            ..Default::default()
+        }
     }
 
     #[win32_derive::dllexport]
@@ -598,14 +665,41 @@ pub mod IDirectDrawSurface7 {
 
     #[win32_derive::dllexport]
     pub fn Lock(
-        _ctx: &mut Context,
-        _this: u32,
-        _lpDestRect: u32,
-        _lpDDSurfaceDesc2: u32,
-        _dwFlags: u32,
-        _hEvent: u32,
+        ctx: &mut Context,
+        this: u32,
+        rect: Ptr<RECT>,
+        out: Ptr<DDSURFACEDESC2>,
+        _flags: u32,
+        _event: u32,
     ) -> DD {
-        todo!()
+        let surfaces = state().surf.borrow();
+        let Some(surface) = surfaces.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let mut surface = surface.borrow_mut();
+        let mut desc = describe(&surface);
+        let mut offset = 0;
+        if let Some(rect) = rect.read(&ctx.memory) {
+            if rect.left < 0
+                || rect.top < 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+                || rect.right as u32 > surface.width
+                || rect.bottom as u32 > surface.height
+            {
+                return DD::ERR_INVALIDPARAMS;
+            }
+            offset = rect.top as u32 * desc.lPitch_dwLinearSize
+                + rect.left as u32 * surface.bytes_per_pixel;
+            desc.dwWidth = (rect.right - rect.left) as u32;
+            desc.dwHeight = (rect.bottom - rect.top) as u32;
+        }
+        desc.dwFlags |= DDSD::LPSURFACE;
+        desc.lpSurface = surface.lock(&mut ctx.memory) + offset;
+        if out.write(&mut ctx.memory, desc).is_none() {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        DD::OK
     }
 
     #[win32_derive::dllexport]
@@ -643,8 +737,8 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn Unlock(_ctx: &mut Context, _this: u32, _lpSurfaceData: u32) -> DD {
-        todo!()
+    pub fn Unlock(ctx: &mut Context, this: u32, _lpRect: u32) -> DD {
+        super::super::IDirectDrawSurface::Unlock(ctx, this, 0)
     }
 
     #[win32_derive::dllexport]

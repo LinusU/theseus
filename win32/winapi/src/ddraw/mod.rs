@@ -8,6 +8,7 @@ mod d3d7;
 mod ddraw;
 mod ddraw1;
 mod ddraw7;
+mod gpu;
 pub mod types;
 
 pub use d3d7::{IDirect3D7, IDirect3DDevice7, IDirect3DVertexBuffer7};

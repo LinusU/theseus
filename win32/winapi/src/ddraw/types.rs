@@ -12,6 +12,7 @@ pub enum DD {
     ERR_GENERIC = 0x80004005,
     ERR_INVALIDPARAMS = 0x80070057,
     ERR_UNSUPPORTED = 0x80004001,
+    ERR_NOTFOUND = 0x887600ff,
     ERR_NOCOLORKEY = 0x887600d4,
 }
 
@@ -31,6 +32,7 @@ impl Into<ABIReturn> for DD {
 #[repr(C)]
 #[derive(
     Debug,
+    Clone,
     Default,
     zerocopy::FromBytes,
     zerocopy::Immutable,
