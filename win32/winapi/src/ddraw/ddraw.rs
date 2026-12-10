@@ -223,6 +223,7 @@ impl DirectDraw {
             pixels: None,
             palette: None,
             clipper: 0,
+            texture2: None,
             src_color_key: None,
             dst_color_key: None,
         }));
@@ -278,6 +279,7 @@ pub struct Surface {
 
     pub palette: Option<Rc<RefCell<Palette>>>,
     pub(super) clipper: u32,
+    pub(super) texture2: Option<u32>,
 
     /// Pixel values that read as transparent when this surface is the source
     /// of a blit — how sprites get their transparent background.

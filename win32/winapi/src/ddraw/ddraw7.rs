@@ -459,8 +459,8 @@ pub mod IDirectDrawSurface7 {
     ];
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> DD {
-        todo!()
+    pub fn QueryInterface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out: Ptr<u32>) -> DD {
+        super::super::d3d_texture2::query_surface(ctx, this, iid, out)
     }
 
     #[win32_derive::dllexport]

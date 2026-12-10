@@ -6,6 +6,7 @@ use std::{
 
 mod clipper;
 mod d3d7;
+mod d3d_texture2;
 mod ddraw;
 mod ddraw1;
 mod ddraw2;
@@ -14,6 +15,7 @@ mod gpu;
 pub mod types;
 
 pub use clipper::{DirectDrawCreateClipper, DirectDrawCreateClipper_stdcall, IDirectDrawClipper};
+pub use d3d_texture2::IDirect3DTexture2;
 pub use d3d7::{IDirect3D7, IDirect3DDevice7, IDirect3DVertexBuffer7};
 pub use ddraw::*;
 pub use ddraw1::*;
@@ -21,7 +23,7 @@ pub use ddraw2::IDirectDraw2;
 pub use ddraw7::*;
 pub use types::DD;
 
-pub const VTABLES: [(&'static str, &[&str]); 10] = [
+pub const VTABLES: [(&'static str, &[&str]); 11] = [
     ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES.as_slice()),
     ("IDirectDraw2", IDirectDraw2::VTABLE_ENTRIES.as_slice()),
     (
@@ -42,6 +44,7 @@ pub const VTABLES: [(&'static str, &[&str]); 10] = [
         IDirectDrawPalette::VTABLE_ENTRIES.as_slice(),
     ),
     ("IDirect3D7", &IDirect3D7::VTABLE_ENTRIES),
+    ("IDirect3DTexture2", &IDirect3DTexture2::VTABLE_ENTRIES),
     ("IDirect3DDevice7", &IDirect3DDevice7::VTABLE_ENTRIES),
     (
         "IDirect3DVertexBuffer7",
@@ -101,6 +104,7 @@ pub struct State {
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
     clippers: RefCell<HashMap<u32, clipper::Clipper>>,
+    legacy_textures: RefCell<HashMap<u32, u32>>,
 }
 
 impl State {

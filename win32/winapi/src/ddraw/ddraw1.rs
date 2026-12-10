@@ -343,10 +343,8 @@ pub mod IDirectDrawSurface {
     ];
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, _ppvObject: u32) -> DD {
-        let iid = crate::Ptr::<GUID>::new(riid).read(&ctx.memory);
-        log::warn!("IDirectDrawSurface::QueryInterface({iid:?}): not supported");
-        DD::E_NOINTERFACE
+    pub fn QueryInterface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out: Ptr<u32>) -> DD {
+        super::super::d3d_texture2::query_surface(ctx, this, iid, out)
     }
 
     #[win32_derive::dllexport]
@@ -388,6 +386,10 @@ pub mod IDirectDrawSurface {
         let clipper = surface.borrow().clipper;
         if clipper != 0 {
             super::super::IDirectDrawClipper::Release(ctx, clipper);
+        }
+        if let Some(texture) = surface.borrow().texture2 {
+            state().legacy_textures.borrow_mut().remove(&texture);
+            kernel32::lock().process_heap.free(&mut ctx.memory, texture);
         }
         0
     }
