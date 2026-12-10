@@ -206,6 +206,21 @@ pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
 }
 
 #[win32_derive::dllexport]
+pub fn GetProcessVersion(ctx: &mut Context, id: u32) -> u32 {
+    if id != 0 && id != PROCESS_ID {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let image_base = lock().image_base;
+    let Ok(exe::Parse::PE(image)) = exe::parse(&ctx.memory[image_base..]) else {
+        super::SetLastError(ctx, 193); // ERROR_BAD_EXE_FORMAT
+        return 0;
+    };
+    (u32::from(image.opt_header.MajorSubsystemVersion) << 16)
+        | u32::from(image.opt_header.MinorSubsystemVersion)
+}
+
+#[win32_derive::dllexport]
 pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
