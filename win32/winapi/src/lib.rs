@@ -38,6 +38,7 @@ pub mod wsock32 {
 /// Statically imported functions need no entry here; only add a name when a
 /// program is seen looking it up by hand.
 pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
+    ("dsound", &["DirectSoundCreate"]),
     (
         "kernel32",
         &[

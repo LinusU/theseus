@@ -227,7 +227,9 @@ impl State {
             ("dsound", winapi::dsound::VTABLES.as_slice()),
             ("dinput", winapi::dinput::VTABLES.as_slice()),
         ] {
-            if !module.imports.iter().any(|imp| imp.dll == dll) {
+            let dynamically_loaded = winapi::DYNAMIC_EXPORTS.iter().any(|(name, _)| *name == dll)
+                && !module.dlls.iter().any(|image| image.name == dll);
+            if !dynamically_loaded && !module.imports.iter().any(|imp| imp.dll == dll) {
                 continue;
             }
             if addr == 0 {
@@ -250,7 +252,7 @@ impl State {
         }
 
         for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
-            if !module.imports.iter().any(|imp| imp.dll == *dll) {
+            if module.dlls.iter().any(|image| image.name == *dll) {
                 continue;
             }
             for func in funcs.iter() {
