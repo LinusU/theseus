@@ -1,4 +1,5 @@
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use runtime::Context;
 
@@ -19,32 +20,43 @@ pub struct Event {
     cond: Condvar,
 }
 
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = u32::MAX;
+
 #[win32_derive::dllexport]
-pub fn WaitForSingleObject(_ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
+pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
     let event = {
         let kernel32 = lock();
-        let Object::Event(event) = kernel32.objects.get(hHandle).unwrap() else {
-            panic!()
-        };
-        event.clone()
+        match kernel32.objects.get(hHandle) {
+            Some(Object::Event(event)) => event.clone(),
+            Some(Object::Mutex) => return WAIT_OBJECT_0,
+            _ => {
+                super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+                return WAIT_FAILED;
+            }
+        }
     };
 
+    let deadline = (dwMilliseconds != u32::MAX)
+        .then(|| Instant::now() + Duration::from_millis(u64::from(dwMilliseconds)));
     let mut signaled = event.signaled.lock().unwrap();
     while !*signaled {
-        signaled = event
-            .cond
-            .wait_timeout(
-                signaled,
-                std::time::Duration::from_millis(dwMilliseconds as u64),
-            )
-            .unwrap()
-            .0;
+        signaled = match deadline {
+            Some(deadline) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return WAIT_TIMEOUT;
+                };
+                event.cond.wait_timeout(signaled, remaining).unwrap().0
+            }
+            None => event.cond.wait(signaled).unwrap(),
+        };
     }
     if !event.manual_reset {
         *signaled = false;
     }
-    0
+    WAIT_OBJECT_0
 }
 
 #[win32_derive::dllexport]
@@ -55,9 +67,13 @@ pub fn CreateEventA(
     bInitialState: bool,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    let name = ctx.memory.read_str(lpName.addr);
+    let name = if lpName.addr == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpName.addr)
+    };
     let event = Event {
-        _name: name.to_string(),
+        _name: name,
         manual_reset: bManualReset,
         signaled: Mutex::new(bInitialState),
         cond: Condvar::new(),
@@ -94,14 +110,28 @@ pub fn WaitForMultipleObjects(
 }
 
 #[win32_derive::dllexport]
-pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
+pub fn SetEvent(ctx: &mut Context, hEvent: HANDLE) -> bool {
     let kernel32 = lock();
-    let Object::Event(event) = kernel32.objects.get(hEvent).unwrap() else {
-        panic!()
+    let Some(Object::Event(event)) = kernel32.objects.get(hEvent) else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return false;
     };
     *event.signaled.lock().unwrap() = true;
-    // TODO: the number of threads notified are different between manual reset and auto reset events!
-    assert!(!event.manual_reset);
-    event.cond.notify_one();
+    if event.manual_reset {
+        event.cond.notify_all();
+    } else {
+        event.cond.notify_one();
+    }
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn ResetEvent(ctx: &mut Context, hEvent: HANDLE) -> bool {
+    let kernel32 = lock();
+    let Some(Object::Event(event)) = kernel32.objects.get(hEvent) else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return false;
+    };
+    *event.signaled.lock().unwrap() = false;
     true
 }
