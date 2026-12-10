@@ -214,6 +214,30 @@ pub fn LocalAlloc(ctx: &mut Context, flags: GMEM, size: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
+pub fn LocalReAlloc(ctx: &mut Context, address: Ptr<()>, size: u32, flags: GMEM) -> u32 {
+    let state = lock();
+    let heap = &state.process_heap;
+    if heap.allocation_size(&ctx.memory, address.addr).is_none() {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    if flags.contains(GMEM::MODIFY) {
+        return address.addr;
+    }
+    let new_address = heap.try_realloc(
+        &mut ctx.memory,
+        address.addr,
+        size,
+        !flags.contains(GMEM::MOVEABLE),
+        flags.contains(GMEM::ZEROINIT),
+    );
+    new_address.unwrap_or_else(|| {
+        super::SetLastError(ctx, 8); // ERROR_NOT_ENOUGH_MEMORY
+        0
+    })
+}
+
+#[win32_derive::dllexport]
 pub fn LocalFree(ctx: &mut Context, address: Ptr<()>) -> u32 {
     if address.addr == 0 {
         return 0;
