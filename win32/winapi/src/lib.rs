@@ -22,6 +22,7 @@ mod rect;
 pub mod shell32;
 pub mod trace;
 pub mod user32;
+pub mod version;
 pub mod winmm;
 pub mod ws2_32;
 
