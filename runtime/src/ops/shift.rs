@@ -68,6 +68,41 @@ pub fn shrd(x: u32, y: u32, count: u8, flags: &mut Flags) -> u32 {
     result
 }
 
+/// Shift a 16-bit destination left, filling from the source word.
+pub fn shld16(x: u16, y: u16, count: u8, flags: &mut Flags) -> u16 {
+    let count = u32::from(count & 31);
+    if count == 0 {
+        return x;
+    }
+    let pair = (u32::from(x) << 16) | u32::from(y);
+    let result = (pair.rotate_left(count) >> 16) as u16;
+    flags.set(Flags::CF, pair & (1 << (32 - count)) != 0);
+    update_double_shift16(x, result, count, flags);
+    result
+}
+
+/// Shift a 16-bit destination right, filling from the source word.
+pub fn shrd16(x: u16, y: u16, count: u8, flags: &mut Flags) -> u16 {
+    let count = u32::from(count & 31);
+    if count == 0 {
+        return x;
+    }
+    let pair = (u32::from(y) << 16) | u32::from(x);
+    let result = pair.rotate_right(count) as u16;
+    flags.set(Flags::CF, pair & (1 << (count - 1)) != 0);
+    update_double_shift16(x, result, count, flags);
+    result
+}
+
+fn update_double_shift16(x: u16, result: u16, count: u32, flags: &mut Flags) {
+    if count == 1 {
+        flags.set(Flags::OF, (x ^ result) & 0x8000 != 0);
+    }
+    flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
+    flags.set(Flags::SF, result & 0x8000 != 0);
+    flags.set(Flags::ZF, result == 0);
+}
+
 pub fn shr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
     assert!(I::bits() < 64);
     let y = y % 32;
@@ -184,6 +219,20 @@ pub fn rcr<I: Int>(x: I, y: u8, flags: &mut Flags) -> I {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_shifts_fill_from_the_source_word() {
+        let mut flags = Flags::empty();
+        assert_eq!(shrd16(0x8001, 0x2201, 1, &mut flags), 0xc000);
+        assert!(flags.contains(Flags::CF | Flags::PF | Flags::SF));
+        assert!(!flags.contains(Flags::OF));
+        assert_eq!(shld16(0x4000, 0x8000, 1, &mut flags), 0x8001);
+        assert!(flags.contains(Flags::OF | Flags::SF));
+        assert!(!flags.contains(Flags::CF));
+        let previous = flags.bits();
+        assert_eq!(shrd16(0xabcd, 0x1234, 32, &mut flags), 0xabcd);
+        assert_eq!(flags.bits(), previous);
+    }
 
     #[test]
     fn shrd() {
