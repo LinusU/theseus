@@ -52,6 +52,14 @@ impl OpenOptions {
     }
 }
 
+/// File information that can be queried without changing the open handle's offset.
+pub struct FileInfo {
+    pub length: u64,
+    pub created: Option<std::time::SystemTime>,
+    pub accessed: Option<std::time::SystemTime>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
 /// One entry of a directory listing.
 pub struct DirEntry {
     pub name: String,
@@ -75,6 +83,16 @@ mod imp {
     pub struct File(std::fs::File);
 
     impl File {
+        pub fn info(&self) -> Result<FileInfo> {
+            let metadata = self.0.metadata()?;
+            Ok(FileInfo {
+                length: metadata.len(),
+                created: metadata.created().ok(),
+                accessed: metadata.accessed().ok(),
+                modified: metadata.modified().ok(),
+            })
+        }
+
         pub fn set_len(&mut self, len: u64) -> Result<()> {
             self.0.set_len(len)
         }
@@ -211,6 +229,15 @@ mod imp {
     }
 
     impl File {
+        pub fn info(&self) -> Result<FileInfo> {
+            Ok(FileInfo {
+                length: self.data.len() as u64,
+                created: None,
+                accessed: None,
+                modified: None,
+            })
+        }
+
         pub fn set_len(&mut self, len: u64) -> Result<()> {
             self.data.resize(len as usize, 0);
             self.dirty = true;

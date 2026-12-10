@@ -38,3 +38,12 @@ pub fn FileTimeToSystemTime(
     ctx.memory[lpSystemTime.addr..][..16].fill(0);
     true
 }
+
+// FILETIME counts 100 ns units since 1601-01-01 UTC.
+pub(super) fn filetime_from_host(time: std::time::SystemTime) -> u64 {
+    let offset = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_nanos() as i128,
+        Err(earlier) => -(earlier.duration().as_nanos() as i128),
+    };
+    (offset.div_euclid(100) + 116_444_736_000_000_000).clamp(0, i128::from(u64::MAX)) as u64
+}

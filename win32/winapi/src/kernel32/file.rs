@@ -269,6 +269,63 @@ pub fn SetFilePointer(
     }
 }
 
+fn file_info(ctx: &mut Context, file: crate::HANDLE) -> Option<host::fs::FileInfo> {
+    let files = lock();
+    let Some(Object::File(file)) = files.objects.get(file) else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return None;
+    };
+    match file.info() {
+        Ok(info) => Some(info),
+        Err(_) => {
+            super::SetLastError(ctx, 30); // ERROR_READ_FAULT
+            None
+        }
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileSize(ctx: &mut Context, file: crate::HANDLE, high: Ptr<u32>) -> u32 {
+    let Some(info) = file_info(ctx, file) else {
+        return u32::MAX;
+    };
+    if high.addr != 0 {
+        let _ = high.write(&mut ctx.memory, (info.length >> 32) as u32);
+    } else if info.length > u64::from(u32::MAX) {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return u32::MAX;
+    }
+    let low = info.length as u32;
+    if low == u32::MAX {
+        super::SetLastError(ctx, 0);
+    }
+    low
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileTime(
+    ctx: &mut Context,
+    file: crate::HANDLE,
+    created: Ptr<u64>,
+    accessed: Ptr<u64>,
+    modified: Ptr<u64>,
+) -> bool {
+    let Some(info) = file_info(ctx, file) else {
+        return false;
+    };
+    for (out, time) in [
+        (created, info.created),
+        (accessed, info.accessed),
+        (modified, info.modified),
+    ] {
+        if out.addr != 0 {
+            let value = time.map_or(0, super::time::filetime_from_host);
+            let _ = out.write(&mut ctx.memory, value);
+        }
+    }
+    true
+}
+
 #[win32_derive::dllexport]
 pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
