@@ -23,7 +23,17 @@ impl<'a> CodeGen<'a> {
             }
             Pushad => self.line("ctx.pushad();"),
             Popad => self.line("ctx.popad();"),
-            Mov => self.line(self.set_op(instr, 0, self.get_op(instr, 1))),
+            Mov => {
+                let value = self.get_op(instr, 1);
+                let value = if op_size(instr, 0) != op_size(instr, 1) {
+                    // Moves between segment and general registers can widen
+                    // or truncate the 16-bit selector.
+                    format!("{value} as _")
+                } else {
+                    value
+                };
+                self.line(self.set_op(instr, 0, value));
+            }
 
             Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns
             | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => {
