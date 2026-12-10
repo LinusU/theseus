@@ -17,6 +17,8 @@ pub struct Window {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    style: u32,
+    ex_style: u32,
     pub pixels: Option<u32>,
     pub host: host::Window,
     pub surface: Option<host::Surface>,
@@ -74,6 +76,8 @@ struct CreateWindowArgs {
     y: i32,
     width: Option<u32>,
     height: Option<u32>,
+    style: u32,
+    ex_style: u32,
 }
 
 const CW_USEDEFAULT: u32 = 0x8000_0000;
@@ -116,6 +120,8 @@ impl State {
             y: args.y,
             width,
             height,
+            style: args.style,
+            ex_style: args.ex_style,
             host: host::host().create_window(&args.name, width, height),
             pixels: None,
             surface: None,
@@ -129,10 +135,10 @@ impl State {
 #[win32_derive::dllexport]
 pub fn CreateWindowExA(
     ctx: &mut Context,
-    _dwExStyle: u32, /* WINDOW_EX_STYLE */
+    dwExStyle: u32, /* WINDOW_EX_STYLE */
     _lpClassName: Ptr<u8>,
     lpWindowName: Ptr<u8>,
-    _dwStyle: u32, /* WINDOW_STYLE */
+    dwStyle: u32, /* WINDOW_STYLE */
     X: i32,
     Y: i32,
     nWidth: CW,
@@ -149,16 +155,18 @@ pub fn CreateWindowExA(
         y: Y,
         width: nWidth.value(),
         height: nHeight.value(),
+        style: dwStyle,
+        ex_style: dwExStyle,
     })
 }
 
 #[win32_derive::dllexport]
 pub fn CreateWindowExW(
     ctx: &mut Context,
-    _dwExStyle: u32,        /* WINDOW_EX_STYLE */
+    dwExStyle: u32,         /* WINDOW_EX_STYLE */
     _lpClassName: Ptr<u16>, /* WSTR */
     lpWindowName: Ptr<u16>, /* WSTR */
-    _dwStyle: u32,          /* WINDOW_STYLE */
+    dwStyle: u32,           /* WINDOW_STYLE */
     X: i32,
     Y: i32,
     nWidth: CW,
@@ -175,6 +183,8 @@ pub fn CreateWindowExW(
         y: Y,
         width: nWidth.value(),
         height: nHeight.value(),
+        style: dwStyle,
+        ex_style: dwExStyle,
     })
 }
 
@@ -531,6 +541,54 @@ pub fn GetClientRect(ctx: &mut Context, _hWnd: HWND, lpRect: Ptr<RECT>) -> bool 
         window.rect()
     };
     lpRect.write(&mut ctx.memory, rect).is_some()
+}
+
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+
+fn window_style(ctx: &mut Context, hwnd: HWND, index: i32, new: Option<u32>) -> u32 {
+    let window = state().window.borrow();
+    let Some(window) = window.as_ref() else {
+        kernel32::SetLastError(ctx, 1400); // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    };
+    let mut window = window.borrow_mut();
+    if window.hwnd != hwnd {
+        kernel32::SetLastError(ctx, 1400);
+        return 0;
+    }
+    let field = match index {
+        GWL_STYLE => &mut window.style,
+        GWL_EXSTYLE => &mut window.ex_style,
+        _ => {
+            kernel32::SetLastError(ctx, 1413); // ERROR_INVALID_INDEX
+            return 0;
+        }
+    };
+    match new {
+        Some(value) => std::mem::replace(field, value),
+        None => *field,
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetWindowLongA(ctx: &mut Context, hwnd: HWND, index: i32) -> u32 {
+    GetWindowLongW(ctx, hwnd, index)
+}
+
+#[win32_derive::dllexport]
+pub fn GetWindowLongW(ctx: &mut Context, hwnd: HWND, index: i32) -> u32 {
+    window_style(ctx, hwnd, index, None)
+}
+
+#[win32_derive::dllexport]
+pub fn SetWindowLongA(ctx: &mut Context, hwnd: HWND, index: i32, value: u32) -> u32 {
+    SetWindowLongW(ctx, hwnd, index, value)
+}
+
+#[win32_derive::dllexport]
+pub fn SetWindowLongW(ctx: &mut Context, hwnd: HWND, index: i32, value: u32) -> u32 {
+    window_style(ctx, hwnd, index, Some(value))
 }
 
 #[win32_derive::dllexport]
