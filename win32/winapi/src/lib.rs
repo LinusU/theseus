@@ -23,6 +23,12 @@ pub mod shell32;
 pub mod trace;
 pub mod user32;
 pub mod winmm;
+pub mod ws2_32;
+
+/// The Winsock 1.1 DLL exposes the same socket API and legacy ordinals.
+pub mod wsock32 {
+    pub use crate::ws2_32::*;
+}
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address

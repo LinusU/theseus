@@ -41,6 +41,7 @@ pub struct TEB {
 
     // This is at the wrong offset, but it shouldn't matter.
     pub TlsSlots: [u32; 64],
+    pub WinsockAddress: [u8; 16],
 }
 
 #[allow(unused)]
