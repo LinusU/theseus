@@ -186,15 +186,40 @@ fn create_file(
             opts.create(true).truncate(true);
         }
         CreationDisposition::OPEN_EXISTING => {}
-        CreationDisposition::OPEN_ALWAYS => {
-            opts.create(true);
-        }
+        CreationDisposition::OPEN_ALWAYS => {}
         CreationDisposition::TRUNCATE_EXISTING => {
             opts.truncate(true);
         }
     }
-    match opts.open(&path) {
-        Ok(file) => lock().objects.add(Object::File(file)),
+    let mut existing = true;
+    let mut file = opts.open(&path);
+    if dwCreationDisposition == CreationDisposition::OPEN_ALWAYS
+        && file
+            .as_ref()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        // Host creation requires write access even if the caller only wants a
+        // read handle. Create separately, then reopen with the requested access.
+        let creation = host::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path);
+        file = match creation {
+            Ok(_) => {
+                existing = false;
+                opts.open(&path)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => opts.open(&path),
+            Err(err) => Err(err),
+        };
+    }
+    match file {
+        Ok(file) => {
+            if dwCreationDisposition == CreationDisposition::OPEN_ALWAYS {
+                super::SetLastError(ctx, if existing { 183 } else { 0 });
+            }
+            lock().objects.add(Object::File(file))
+        }
         Err(err) => {
             let error = match err.kind() {
                 std::io::ErrorKind::NotFound => 2,
