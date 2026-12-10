@@ -14,6 +14,44 @@ use crate::user32::state;
 /// "Key is down" bit, both in GetKeyState's result and in a DirectInput device
 /// state array.
 pub const KEY_DOWN: u8 = 0x80;
+
+#[win32_derive::dllexport]
+pub fn TrackMouseEvent(ctx: &mut runtime::Context, tracking: crate::Ptr<[u32; 4]>) -> bool {
+    const TME_LEAVE: u32 = 0x2;
+    const TME_QUERY: u32 = 0x4000_0000;
+    const TME_CANCEL: u32 = 0x8000_0000;
+    let Some([size, flags, hwnd, _]) = tracking.read(&ctx.memory) else {
+        return false;
+    };
+    let registration = &super::state().mouse_leave;
+    if size != 16 {
+        crate::kernel32::SetLastError(ctx, 87);
+        return false;
+    }
+    if flags == TME_QUERY {
+        let (flags, hwnd) = registration
+            .get()
+            .map_or((0, 0), |hwnd| (TME_LEAVE, hwnd.to_raw()));
+        return tracking
+            .write(&mut ctx.memory, [size, flags, hwnd, 0])
+            .is_some();
+    }
+    if flags & !TME_CANCEL != TME_LEAVE {
+        crate::kernel32::SetLastError(ctx, 87);
+        return false;
+    }
+    let hwnd = super::HWND::from_raw(hwnd);
+    if !super::IsWindow(ctx, hwnd) {
+        crate::kernel32::SetLastError(ctx, 1400);
+        return false;
+    }
+    registration.set(if flags & TME_CANCEL == 0 {
+        Some(hwnd)
+    } else {
+        None
+    });
+    true
+}
 /// "Key is toggled on" bit of GetKeyState's result (caps lock and friends).
 const KEY_TOGGLED: u8 = 0x01;
 

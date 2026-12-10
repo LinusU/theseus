@@ -41,6 +41,7 @@ pub struct State {
     pub cursors: RefCell<Cursors>,
     display_mode: Cell<display::DisplayMode>,
     accelerators: RefCell<HashMap<HACCEL, u32>>,
+    mouse_leave: Cell<Option<HWND>>,
 }
 
 // TODO: reuse locking pattern from kernel32
@@ -59,5 +60,6 @@ pub fn state() -> &'static State {
         cursors: Default::default(),
         display_mode: Default::default(),
         accelerators: Default::default(),
+        mouse_leave: Default::default(),
     })
 }

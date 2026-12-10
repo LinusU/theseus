@@ -4,6 +4,9 @@
 
 pub mod advapi32;
 pub mod bitmap_format;
+pub mod comctl32 {
+    pub use crate::user32::TrackMouseEvent_stdcall as _TrackMouseEvent_stdcall;
+}
 pub mod ddraw;
 pub mod dinput;
 mod dllexport;

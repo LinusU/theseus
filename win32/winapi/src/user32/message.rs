@@ -75,6 +75,7 @@ pub enum WM {
     RBUTTONUP = 0x205,
     MBUTTONDOWN = 0x207,
     MBUTTONUP = 0x208,
+    MOUSELEAVE = 0x2a3,
 }
 
 #[repr(C)]
@@ -296,6 +297,20 @@ impl MessageQueue {
             return;
         }
 
+        if matches!(msg, host::Message::MouseLeave) {
+            if let Some(hwnd) = state().mouse_leave.take() {
+                self.messages.push_back(MSG {
+                    hwnd,
+                    message: WM::MOUSELEAVE as u32,
+                    wParam: 0,
+                    lParam: 0,
+                    time: host::host().time(),
+                    pt: POINT::default(),
+                });
+            }
+            return;
+        }
+
         // Every host input event updates the shared input state, whether or not
         // the app reads it through the message queue: DirectInput reads the
         // same state, and this is the only place host events are consumed.
@@ -331,6 +346,7 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
+            MouseLeave => unreachable!(),
             KeyDown(key) => key_msg(hwnd, &key, true),
             KeyUp(key) => key_msg(hwnd, &key, false),
             #[cfg(not(target_family = "wasm"))]

@@ -199,6 +199,7 @@ impl MainThread {
             let typ: sdl::events::SDL_EventType = std::mem::transmute(event.r#type);
             match typ {
                 SDL_EventType::WINDOW_EXPOSED => return Some(host::Message::Paint),
+                SDL_EventType::WINDOW_MOUSE_LEAVE => return Some(host::Message::MouseLeave),
                 SDL_EventType::MOUSE_MOTION => {
                     let event = &event.motion;
                     // Motion events do carry the mask, so resync from them.
