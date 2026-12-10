@@ -772,7 +772,9 @@ pub mod IDirectDrawSurface7 {
         let mut surface = surface.borrow_mut();
         let mut desc = describe(&surface);
         let mut offset = 0;
-        if let Some(rect) = rect.read(&ctx.memory) {
+        if rect.addr != 0
+            && let Some(rect) = rect.read(&ctx.memory)
+        {
             if rect.left < 0
                 || rect.top < 0
                 || rect.right <= rect.left

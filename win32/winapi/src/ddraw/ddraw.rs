@@ -774,26 +774,30 @@ pub fn blt(
     });
     if dwFlags & DDBLT_COLORFILL != 0 {
         // DDBLTFX.dwFillColor is at offset 80.
-        let color = ctx.memory.read::<u32>(lpDDBLTFX + 80);
+        if lpDDBLTFX < 0x1000 || lpDDBLTFX as usize + 84 > ctx.memory.bytes.len() {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let color = ctx.memory.read::<[u8; 4]>(lpDDBLTFX + 80);
         let dst_rc = state().surf.borrow_mut().get(&this).unwrap().clone();
         let mut dst = dst_rc.borrow_mut();
         let bpp = dst.bytes_per_pixel;
+        if !(1..=4).contains(&bpp) {
+            return DD::ERR_UNSUPPORTED;
+        }
         let rect = dst_rect
             .unwrap_or_else(|| RECT::from_size(dst.width, dst.height))
             .clip_to_size(dst.width, dst.height);
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            return DD::OK;
+        }
         let addr = dst.lock(&mut ctx.memory);
         let stride = dst.width * bpp;
+        let width_bytes = ((rect.right - rect.left) as u32 * bpp) as usize;
+        let pixel = &color[..bpp as usize];
         for y in rect.top..rect.bottom {
             let start = addr + y as u32 * stride + rect.left as u32 * bpp;
-            let width_bytes = ((rect.right - rect.left).max(0) as u32 * bpp) as usize;
-            match bpp {
-                1 => ctx.memory[start..][..width_bytes].fill(color as u8),
-                4 => {
-                    for x in 0..(rect.right - rect.left).max(0) as u32 {
-                        ctx.memory.write::<u32>(start + x * 4, color);
-                    }
-                }
-                _ => todo!("Blt colorfill bpp {bpp}"),
+            for dest in ctx.memory[start..][..width_bytes].chunks_exact_mut(pixel.len()) {
+                dest.copy_from_slice(pixel);
             }
         }
         dst.unlock(&mut ctx.memory);
