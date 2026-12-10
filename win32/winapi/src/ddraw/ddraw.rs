@@ -358,6 +358,13 @@ impl Surface {
             4 if self.format.dwRBitMask == 0xff && self.format.dwRGBAlphaBitMask == 0xff000000 => {
                 pixels.into()
             }
+            2 if is_rgb565(&self.format) => {
+                let mut rgba = vec![0; pixels.len() * 2];
+                for (src, dst) in pixels.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
+                    dst.copy_from_slice(&unpack_rgb565(u16::from_le_bytes([src[0], src[1]])));
+                }
+                rgba.into()
+            }
             2..=4 if self.format.dwFlags & 0x40 != 0 => {
                 let size = self.bytes_per_pixel as usize;
                 let mut rgba = Vec::with_capacity(pixels.len() / size * 4);
@@ -460,6 +467,29 @@ pub(super) fn format_for_bpp(bytes_per_pixel: u32) -> DDPIXELFORMAT {
         _ => {}
     }
     format
+}
+
+pub(super) fn is_rgb565(format: &DDPIXELFORMAT) -> bool {
+    format.dwFlags & 0x40 != 0
+        && format.dwRGBBitCount == 16
+        && format.dwRBitMask == 0xf800
+        && format.dwGBitMask == 0x07e0
+        && format.dwBBitMask == 0x001f
+        && format.dwRGBAlphaBitMask == 0
+}
+
+fn unpack_rgb565(pixel: u16) -> [u8; 4] {
+    let r = ((pixel >> 11) * 255 + 15) / 31;
+    let g = (((pixel >> 5) & 63) * 255 + 31) / 63;
+    let b = ((pixel & 31) * 255 + 15) / 31;
+    [r as u8, g as u8, b as u8, 255]
+}
+
+pub(super) fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    let r = (u16::from(r) * 31 + 127) / 255;
+    let g = (u16::from(g) * 63 + 127) / 255;
+    let b = (u16::from(b) * 31 + 127) / 255;
+    (r << 11) | (g << 5) | b
 }
 
 fn unpack_color(format: &DDPIXELFORMAT, raw: u32) -> [u8; 4] {
@@ -935,4 +965,27 @@ pub fn get_color_key(ctx: &mut Context, this: u32, dwFlags: u32, lpDDColorKey: u
     ctx.memory.write::<u32>(lpDDColorKey, key.low);
     ctx.memory.write::<u32>(lpDDColorKey + 4, key.high);
     DD::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb565_fast_path_preserves_pixel_values() {
+        let format = format_for_bpp(2);
+        assert!(is_rgb565(&format));
+        for raw in 0..=u16::MAX {
+            let rgba = unpack_rgb565(raw);
+            assert_eq!(rgba, unpack_color(&format, u32::from(raw)));
+            assert_eq!(pack_rgb565(rgba[0], rgba[1], rgba[2]), raw);
+        }
+        for value in 0..=u8::MAX {
+            let rgba = [value, value, value, 255];
+            assert_eq!(
+                u32::from(pack_rgb565(value, value, value)),
+                pack_color(&format, rgba)
+            );
+        }
+    }
 }
