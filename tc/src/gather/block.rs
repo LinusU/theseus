@@ -223,7 +223,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                         self.traverse.queue.enqueue(ip);
                     }
                 }
-                Ret | Retf | Iret => {}
+                Ret | Retf | Iret | Iretd => {}
                 Into => {}        // terminates
                 Int1 | Int3 => {} // breakpoint
                 Int => {
@@ -231,7 +231,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     self.traverse.queue.enqueue(ip);
                 }
                 Syscall | Sysexit | Sysret => anyhow::bail!("syscall not implemented"),
-                _ => todo!("{ip} control flow {}", instr),
+                _ => anyhow::bail!("{ip} unsupported control flow {instr}"),
             }
             break;
         }

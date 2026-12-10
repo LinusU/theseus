@@ -111,6 +111,10 @@ impl<'a> CodeGen<'a> {
                     }
                 }
             }
+            Retf | Iret if self.module.is_windows() => {
+                self.todo(format!("{} in a Win32 guest", instr.iced));
+            }
+            Iretd => self.todo(format!("unsupported interrupt return {}", instr.iced)),
             Ret | Retf => {
                 let n = match instr.iced.op_count() {
                     0 => 0,
