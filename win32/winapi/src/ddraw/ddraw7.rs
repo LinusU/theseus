@@ -752,8 +752,13 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn IsLost(_ctx: &mut Context, _this: u32) -> DD {
-        todo!()
+    pub fn IsLost(_ctx: &mut Context, this: u32) -> DD {
+        // Surface storage remains resident across display mode and focus changes.
+        if state().surf.borrow().contains_key(&this) {
+            DD::OK
+        } else {
+            DD::ERR_INVALIDPARAMS
+        }
     }
 
     #[win32_derive::dllexport]
