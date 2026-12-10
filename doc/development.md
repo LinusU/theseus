@@ -20,6 +20,20 @@ The two halves of Theseus are:
 2. Building an exe relies on `runtime` for support for x86 operations and
    `win32` for Windows API or `dos` for DOS support.
 
+## Linking PE32 DLLs
+
+Pass `--dll <path>` once for each DLL you want to translate alongside the
+executable, including their transitive guest dependencies. For example:
+
+```sh
+cargo run -p tc -- --exe app.exe --dll helper.dll --out out/app
+```
+
+Theseus links the imported symbols from the supplied images and calls their
+process-attach entry points in dependency order. This covers statically loaded
+DLLs with ordinary PE exports. Forwarded exports and static TLS are outside this
+loader's current support.
+
 ## Profiling
 
 ```

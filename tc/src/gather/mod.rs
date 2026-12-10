@@ -158,6 +158,18 @@ impl<'a> Traverse<'a> {
         }
 
         self.queue.enqueue(self.module.entry_point());
+        if let Module::Windows(module) = self.module {
+            for dll in &module.dlls {
+                if let Some(addr) = dll.init {
+                    self.queue.enqueue(IP::Flat(addr));
+                }
+                for &addr in dll.exports.values() {
+                    if self.module.is_code(addr) {
+                        self.queue.enqueue(IP::Flat(addr));
+                    }
+                }
+            }
+        }
         for entry_point in self.gather.entry_points.iter() {
             match entry_point {
                 EntryPoint::Single(addr) => self.queue.enqueue(*addr),

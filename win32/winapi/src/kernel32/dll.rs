@@ -12,6 +12,9 @@ pub trait DLLs: Send {
     /// address for.
     fn register_export(&mut self, dll: &str, func: &str, addr: u32);
 
+    /// Register a translated image whose module handle is its guest base address.
+    fn register_image(&mut self, _dll: &str, _base: HMODULE) {}
+
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
@@ -30,7 +33,7 @@ pub struct Exports {
     /// (dll, function) -> address, with dll lowercased and without ".dll".
     functions: Vec<(String, String, u32)>,
     /// Module handles handed out by LoadLibrary, in registration order.
-    modules: Vec<String>,
+    modules: Vec<(String, HMODULE)>,
 }
 
 /// Module handles are synthetic; the value only has to be non-null and
@@ -50,10 +53,15 @@ impl DLLs for Exports {
     /// address for.
     fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
         let dll = normalize_module_name(dll);
-        if !self.modules.contains(&dll) {
-            self.modules.push(dll.clone());
+        if self.module_handle(&dll).is_none() {
+            let handle = MODULE_HANDLE_BASE + self.modules.len() as u32;
+            self.modules.push((dll.clone(), handle));
         }
         self.functions.push((dll, func.to_string(), addr));
+    }
+
+    fn register_image(&mut self, dll: &str, base: HMODULE) {
+        self.modules.push((normalize_module_name(dll), base));
     }
 
     fn load_library(&mut self, filename: &str) -> HMODULE {
@@ -65,15 +73,12 @@ impl DLLs for Exports {
 
     fn module_handle(&self, name: &str) -> Option<HMODULE> {
         let name = normalize_module_name(name);
-        let index = self.modules.iter().position(|module| *module == name)?;
-        Some(MODULE_HANDLE_BASE + index as u32)
+        let (_, handle) = self.modules.iter().find(|(module, _)| *module == name)?;
+        Some(*handle)
     }
 
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {
-        let Some(index) = hmodule.checked_sub(MODULE_HANDLE_BASE) else {
-            return 0;
-        };
-        let Some(module) = self.modules.get(index as usize) else {
+        let Some((module, _)) = self.modules.iter().find(|(_, handle)| *handle == hmodule) else {
             return 0;
         };
         let Some((_, _, addr)) = self
@@ -85,6 +90,15 @@ impl DLLs for Exports {
         };
 
         *addr
+    }
+}
+
+/// Register a translated image and its process-attach entry point.
+pub fn register_image(dll: &str, base: HMODULE, init: u32) {
+    let mut kernel32 = lock();
+    kernel32.dlls.register_image(dll, base);
+    if init != 0 {
+        kernel32.dll_initializers.push((base, init));
     }
 }
 

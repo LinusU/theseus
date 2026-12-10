@@ -72,6 +72,10 @@ struct Args {
     #[argh(option)]
     exe: String,
 
+    /// path to a PE32 DLL to link with the executable (repeat for dependencies)
+    #[argh(option)]
+    dll: Vec<String>,
+
     /// path to runtime-loaded DOS executable
     #[argh(option)]
     load: Option<String>,
@@ -114,10 +118,16 @@ fn run() -> anyhow::Result<()> {
         state.module = Module::DOS(tc::com::load_com(&mut state.mem, buf));
     } else if args.exe.to_ascii_lowercase().ends_with(".exe") {
         state.module = tc::exe::load_exe(&mut state.mem, buf, None);
-        state.init_imports();
     } else {
         anyhow::bail!("unexpected file extension");
     }
+    if !args.dll.is_empty() {
+        let Module::Windows(exe) = &mut state.module else {
+            anyhow::bail!("--dll requires a Windows executable");
+        };
+        tc::exe::link_dlls(&mut state.mem, exe, &args.dll)?;
+    }
+    state.init_imports();
     if let Some(load) = &args.load {
         let Some((seg, path)) = load.split_once(':') else {
             anyhow::bail!("--load: should be of the form 'seg:path'");

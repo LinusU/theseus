@@ -53,14 +53,16 @@ macro_rules! stub {
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
 
+/// Size of the flat Win32 guest address space.
+pub const GUEST_MEMORY_SIZE: u32 = 256 << 20;
+
 pub fn load(exe: &EXEData) -> Context {
     host::init();
     crate::trace::init(&host::trace_spec());
 
     // Room for the program's image, its heaps and the flat pool games of this
     // era carve out for themselves.
-    let memory_size = 256 << 20;
-    let mut memory = Memory::leak_new(memory_size);
+    let mut memory = Memory::leak_new(GUEST_MEMORY_SIZE as usize);
 
     kernel32::init_state(exe.image_base, exe.resources.clone());
 
@@ -88,6 +90,15 @@ pub fn load(exe: &EXEData) -> Context {
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
+    let initializers = std::mem::take(&mut kernel32::lock().dll_initializers);
+    for (base, init) in initializers {
+        const DLL_PROCESS_ATTACH: u32 = 1;
+        ctx.call32_x86(ctx.indirect32(init), vec![base, DLL_PROCESS_ATTACH, 1]);
+        assert_ne!(
+            ctx.cpu.regs.eax, 0,
+            "DLL at {base:#x} failed process attach"
+        );
+    }
     ctx.call32_x86(exe.entry_point, vec![]);
     // TODO: per Windows, we need to join any spawned threads here.
 }

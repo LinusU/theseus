@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::memory::Memory;
 
@@ -29,9 +29,17 @@ pub struct WindowsModule {
     pub code_memory: Vec<std::ops::Range<u32>>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
+    pub dlls: Vec<WindowsDll>,
     pub vtables: Vec<(String, u32)>,
     /// (dll, function) pairs the program may resolve through GetProcAddress.
     pub dynamic_exports: Vec<(String, String)>,
+}
+
+pub struct WindowsDll {
+    pub name: String,
+    pub image_base: u32,
+    pub init: Option<u32>,
+    pub exports: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone)]

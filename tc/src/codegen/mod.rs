@@ -360,6 +360,19 @@ out.copy_from_slice(bytes);",
                     }
                     self.line("}");
                 }
+                for dll in &module.dlls {
+                    let init = dll.init.unwrap_or(0);
+                    self.line(format!(
+                        "winapi::kernel32::register_image({:?}, {:#x}, {init:#x});",
+                        dll.name, dll.image_base,
+                    ));
+                    for (name, addr) in &dll.exports {
+                        self.line(format!(
+                            "winapi::kernel32::register_export({:?}, {name:?}, {addr:#x});",
+                            dll.name,
+                        ));
+                    }
+                }
                 for (dll, func) in &module.dynamic_exports {
                     let addr = module
                         .imports
