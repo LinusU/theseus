@@ -355,14 +355,29 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
-    let msg = lpMsg.read(&ctx.memory).unwrap();
-    // WNDPROC
-    ctx.call32_x86(
-        wndproc,
-        vec![msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-    );
-    0
+    let Some(msg) = lpMsg.read(&ctx.memory) else {
+        return 0;
+    };
+    dispatch_window_message(ctx, msg.hwnd, msg.message, msg.wParam, msg.lParam)
+}
+
+fn dispatch_window_message(
+    ctx: &mut Context,
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> u32 {
+    let wndproc = state()
+        .wndclass
+        .borrow()
+        .as_ref()
+        .map(|class| class.wndproc);
+    let Some(wndproc) = wndproc else {
+        return 0;
+    };
+    ctx.call32_x86(wndproc, vec![hwnd.to_raw(), message, wparam, lparam]);
+    ctx.cpu.regs.eax
 }
 
 #[win32_derive::dllexport]
@@ -518,12 +533,27 @@ pub fn PostMessageA(
 }
 
 #[win32_derive::dllexport]
-pub fn SendMessageW(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _Msg: u32,
-    _wParam: WPARAM,
-    _lParam: LPARAM,
+pub fn SendMessageA(
+    ctx: &mut Context,
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
 ) -> u32 {
-    todo!()
+    SendMessageW(ctx, hwnd, message, wparam, lparam)
+}
+
+#[win32_derive::dllexport]
+pub fn SendMessageW(
+    ctx: &mut Context,
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> u32 {
+    if !super::IsWindow(ctx, hwnd) {
+        crate::kernel32::SetLastError(ctx, 1400); // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    dispatch_window_message(ctx, hwnd, message, wparam, lparam)
 }

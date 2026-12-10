@@ -534,6 +534,15 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
 }
 
 #[win32_derive::dllexport]
+pub fn IsWindow(_ctx: &mut Context, hwnd: HWND) -> bool {
+    state()
+        .window
+        .borrow()
+        .as_ref()
+        .is_some_and(|window| window.borrow().hwnd == hwnd)
+}
+
+#[win32_derive::dllexport]
 pub fn GetWindowRect(ctx: &mut Context, hwnd: HWND, out: Ptr<RECT>) -> bool {
     let window = state().window.borrow();
     let Some(window) = window.as_ref() else {
