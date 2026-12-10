@@ -59,13 +59,12 @@ pub fn dllexport(_attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     call_args.next(); // skip return_addr
 
     let out: TokenStream = quote! {
-        static mut #trace_cache: Option<crate::trace::Trace> = None;
-        #[allow(static_mut_refs)]
+        static #trace_cache: std::sync::OnceLock<crate::trace::Trace> = std::sync::OnceLock::new();
         pub fn #wrapper_name(ctx: &mut crate::Context) -> runtime::Cont {
             use crate::{ABIReturn, FromABIParam};
             use runtime::*;
             #fetch_args
-            let trace = crate::trace::get(unsafe { &mut #trace_cache }, file!());
+            let trace = #trace_cache.get_or_init(|| crate::trace::get_uncached(file!()));
             if matches!(trace, crate::trace::Trace::Before) {
                 #trace
             }

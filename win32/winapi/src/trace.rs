@@ -58,12 +58,3 @@ pub fn get_uncached(path: &str) -> Trace {
     }
     if enabled { Trace::Before } else { Trace::None }
 }
-
-pub fn get(cache: &mut Option<Trace>, path: &str) -> Trace {
-    if let Some(trace) = *cache {
-        return trace;
-    }
-    let trace = get_uncached(path);
-    *cache = Some(trace);
-    trace
-}
