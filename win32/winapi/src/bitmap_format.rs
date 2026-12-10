@@ -41,7 +41,7 @@ impl BITMAPCOREHEADER {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, zerocopy::FromBytes)]
+#[derive(Debug, Clone, zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
 pub struct BITMAPINFOHEADER {
     pub biSize: u32,
     pub biWidth: u32,
@@ -86,6 +86,7 @@ pub struct Bitmap {
     pub is_bottom_up: bool,
     pub bit_count: u8,
     pub bgr32: bool,
+    pub dib_section: bool,
     pub palette: Box<[COLORREF]>,
     pub pixels: u32,
 }
@@ -114,6 +115,7 @@ impl Bitmap {
             is_bottom_up: false,
             bit_count: 32,
             bgr32: false,
+            dib_section: false,
             palette: Box::new([]),
             pixels,
         }
@@ -186,6 +188,7 @@ impl Bitmap {
                 is_bottom_up: header.is_bottom_up(),
                 bit_count: bits as u8,
                 bgr32: bits == 32,
+                dib_section: false,
                 palette,
                 pixels: 0,
             },
@@ -246,6 +249,7 @@ impl Bitmap {
             is_bottom_up: true, // MSDN: "BITMAPCOREHEADER bitmaps cannot be top-down bitmaps"
             bit_count: header.bcBitCount as u8,
             bgr32: false,
+            dib_section: false,
             palette,
             pixels: 0,
         };

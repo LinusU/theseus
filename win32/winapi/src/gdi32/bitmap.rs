@@ -204,6 +204,7 @@ pub fn CreateDIBSection(
         return HBITMAP::null();
     };
     bitmap.pixels = address;
+    bitmap.dib_section = true;
     bitmap.pixels_mut(&mut ctx.memory).fill(0);
     bits.write(&mut ctx.memory, address).unwrap();
     gdi32::lock().new_owned_bitmap_handle(bitmap)

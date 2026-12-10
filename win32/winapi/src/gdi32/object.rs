@@ -51,25 +51,75 @@ pub struct BITMAP {
     bmBits: u32,
 }
 
+#[repr(C)]
+#[derive(zerocopy::Immutable, zerocopy::IntoBytes)]
+struct DIBSECTION {
+    bitmap: BITMAP,
+    header: crate::bitmap_format::BITMAPINFOHEADER,
+    masks: [u32; 3],
+    section: u32,
+    offset: u32,
+}
+
 #[win32_derive::dllexport]
-pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, size: u32, lpOut: Ptr<BITMAP>) -> u32 {
+pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, size: i32, out: Ptr<u8>) -> u32 {
     let state = gdi32::lock();
-    let object = state.objects.get(handle).unwrap();
-    let Object::Bitmap(bitmap) = object else {
-        panic!();
+    let Some(Object::Bitmap(bitmap)) = state.objects.get(handle) else {
+        return 0;
     };
-    assert!(size == std::mem::size_of::<BITMAP>() as u32);
+    let bitmap_size = std::mem::size_of::<BITMAP>() as u32;
+    let section_size = std::mem::size_of::<DIBSECTION>() as u32;
+    if out.addr == 0 {
+        return if bitmap.dib_section {
+            section_size
+        } else {
+            bitmap_size
+        };
+    }
+    if size < bitmap_size as i32 || out.addr < 0x1000 || !out.addr.is_multiple_of(4) {
+        return 0;
+    }
+
     let fields = BITMAP {
         bmType: 0,
         bmWidth: bitmap.width,
         bmHeight: bitmap.height,
-        bmWidthBytes: 0,
-        bmPlanes: 0,
+        bmWidthBytes: bitmap.stride(),
+        bmPlanes: 1,
         bmBitsPixel: bitmap.bit_count as u16,
-        bmBits: 0,
+        bmBits: if bitmap.dib_section { bitmap.pixels } else { 0 },
     };
-    lpOut.write(&mut ctx.memory, fields).unwrap();
-    size
+    if bitmap.dib_section && size >= section_size as i32 {
+        let section = DIBSECTION {
+            bitmap: fields,
+            header: crate::bitmap_format::BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: bitmap.width,
+                biHeight: if bitmap.is_bottom_up {
+                    bitmap.height
+                } else {
+                    bitmap.height.wrapping_neg()
+                },
+                biPlanes: 1,
+                biBitCount: bitmap.bit_count as u16,
+                biCompression: 0,
+                biSizeImage: bitmap.pixels_len() as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: bitmap.palette.len() as u32,
+                biClrImportant: 0,
+            },
+            masks: [0; 3],
+            section: 0,
+            offset: 0,
+        };
+        return Ptr::new(out.addr)
+            .write(&mut ctx.memory, section)
+            .map_or(0, |()| section_size);
+    }
+    Ptr::new(out.addr)
+        .write(&mut ctx.memory, fields)
+        .map_or(0, |()| bitmap_size)
 }
 
 #[derive(Debug, win32_derive::ABIEnum)]

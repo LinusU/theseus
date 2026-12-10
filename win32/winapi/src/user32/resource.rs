@@ -30,11 +30,13 @@ pub fn LoadImageA(
     flags: u32,
 ) -> HANDLE {
     const LR_LOADFROMFILE: u32 = 0x0010;
+    const LR_CREATEDIBSECTION: u32 = 0x2000;
+    let dib_section = flags & LR_CREATEDIBSECTION != 0;
     if flags & LR_LOADFROMFILE != 0 {
         if typ != IMAGE::BITMAP || is_intresource(name.addr) {
             return HANDLE::null();
         }
-        return load_bitmap_file(ctx, name, cx, cy);
+        return load_bitmap_file(ctx, name, cx, cy, dib_section);
     }
     if typ == IMAGE::CURSOR {
         return HANDLE::from_raw(LoadCursorA(ctx, hInst, name));
@@ -53,13 +55,23 @@ pub fn LoadImageA(
         return HANDLE::null();
     }
 
+    if dib_section {
+        let pixels = pixels.to_vec();
+        return load_bitmap_pixels(ctx, bitmap, &pixels, true);
+    }
     let pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) };
     bitmap.pixels = pixels as u32;
 
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 
-fn load_bitmap_file(ctx: &mut Context, name: Ptr<u8>, cx: u32, cy: u32) -> HANDLE {
+fn load_bitmap_file(
+    ctx: &mut Context,
+    name: Ptr<u8>,
+    cx: u32,
+    cy: u32,
+    dib_section: bool,
+) -> HANDLE {
     use std::io::Read;
 
     let name = ctx.memory.read_str(name.addr);
@@ -72,13 +84,22 @@ fn load_bitmap_file(ctx: &mut Context, name: Ptr<u8>, cx: u32, cy: u32) -> HANDL
     if file.take(64 << 20).read_to_end(&mut bytes).is_err() {
         return HANDLE::null();
     }
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::from_file(&bytes) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::from_file(&bytes) else {
         kernel32::SetLastError(ctx, 13); // ERROR_INVALID_DATA
         return HANDLE::null();
     };
     if (cx != 0 && bitmap.width != cx) || (cy != 0 && bitmap.height != cy) {
         return HANDLE::null();
     }
+    load_bitmap_pixels(ctx, bitmap, pixels, dib_section)
+}
+
+fn load_bitmap_pixels(
+    ctx: &mut Context,
+    mut bitmap: gdi32::Bitmap,
+    pixels: &[u8],
+    dib_section: bool,
+) -> HANDLE {
     let pixels_addr = kernel32::lock()
         .process_heap
         .try_alloc(&mut ctx.memory, pixels.len() as u32);
@@ -87,6 +108,7 @@ fn load_bitmap_file(ctx: &mut Context, name: Ptr<u8>, cx: u32, cy: u32) -> HANDL
         return HANDLE::null();
     };
     bitmap.pixels = pixels_addr;
+    bitmap.dib_section = dib_section;
     bitmap.pixels_mut(&mut ctx.memory).copy_from_slice(pixels);
     gdi32::lock().new_owned_bitmap_handle(bitmap)
 }

@@ -59,6 +59,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
         is_bottom_up: false,
         bit_count: 1,
         bgr32: false,
+        dib_section: false,
         palette: Box::new([COLORREF::default()]),
         pixels: 0,
     };
