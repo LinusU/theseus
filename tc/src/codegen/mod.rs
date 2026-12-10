@@ -380,15 +380,20 @@ out.copy_from_slice(bytes);",
                         ));
                     }
                 }
-                for (dll, func) in &module.dynamic_exports {
-                    let addr = module
-                        .imports
-                        .iter()
-                        .find(|imp| imp.dll == *dll && imp.func == *func)
-                        .expect("dynamic export without a reserved address")
-                        .addr;
+                let mut registered = std::collections::BTreeSet::new();
+                for import in &module.imports {
+                    if import.func.contains("::")
+                        || self
+                            .blocks
+                            .get(&import.addr)
+                            .is_some_and(|block| matches!(block.ty, BlockType::DeferredImport(_)))
+                        || !registered.insert((&import.dll, &import.func))
+                    {
+                        continue;
+                    }
                     self.line(format!(
-                        "winapi::kernel32::register_export({dll:?}, {func:?}, {addr:#x});"
+                        "winapi::kernel32::register_export({:?}, {:?}, {:#x});",
+                        import.dll, import.func, import.addr,
                     ));
                 }
             }

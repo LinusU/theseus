@@ -31,8 +31,6 @@ pub struct WindowsModule {
     pub imports: Vec<Import>,
     pub dlls: Vec<WindowsDll>,
     pub vtables: Vec<(String, u32)>,
-    /// (dll, function) pairs the program may resolve through GetProcAddress.
-    pub dynamic_exports: Vec<(String, String)>,
 }
 
 pub struct WindowsDll {
@@ -254,9 +252,6 @@ impl State {
                 continue;
             }
             for func in funcs.iter() {
-                module
-                    .dynamic_exports
-                    .push((dll.to_string(), func.to_string()));
                 // A function already imported statically has an address
                 // already; only the rest need one reserved.
                 if module
