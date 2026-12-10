@@ -4,6 +4,24 @@ use super::HWND;
 use crate::{POINT, Ptr, RECT};
 
 #[win32_derive::dllexport]
+pub fn AdjustWindowRect(ctx: &mut Context, rect: Ptr<RECT>, style: u32, menu: bool) -> bool {
+    AdjustWindowRectEx(ctx, rect, style, menu, 0)
+}
+
+#[win32_derive::dllexport]
+pub fn AdjustWindowRectEx(
+    ctx: &mut Context,
+    rect: Ptr<RECT>,
+    _style: u32,
+    _menu: bool,
+    _extended_style: u32,
+) -> bool {
+    // The host window owns its decorations. Guest window and client areas
+    // therefore have the same size, regardless of the host frame.
+    rect.read(&ctx.memory).is_some()
+}
+
+#[win32_derive::dllexport]
 pub fn OffsetRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut rect) = lprc.read(&ctx.memory) else {
         return false;

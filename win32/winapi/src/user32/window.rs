@@ -19,6 +19,7 @@ pub struct Window {
     pub height: u32,
     style: u32,
     ex_style: u32,
+    menu: HMENU,
     pub pixels: Option<u32>,
     pub host: host::Window,
     pub surface: Option<host::Surface>,
@@ -78,6 +79,7 @@ struct CreateWindowArgs {
     height: Option<u32>,
     style: u32,
     ex_style: u32,
+    menu: HMENU,
 }
 
 const CW_USEDEFAULT: u32 = 0x8000_0000;
@@ -122,6 +124,7 @@ impl State {
             height,
             style: args.style,
             ex_style: args.ex_style,
+            menu: args.menu,
             host: host::host().create_window(&args.name, width, height),
             pixels: None,
             surface: None,
@@ -144,7 +147,7 @@ pub fn CreateWindowExA(
     nWidth: CW,
     nHeight: CW,
     _hWndParent: HWND,
-    _hMenu: HMENU,
+    hMenu: HMENU,
     _hInstance: HINSTANCE,
     _lpParam: Ptr<()>,
 ) -> HWND {
@@ -157,6 +160,7 @@ pub fn CreateWindowExA(
         height: nHeight.value(),
         style: dwStyle,
         ex_style: dwExStyle,
+        menu: hMenu,
     })
 }
 
@@ -172,7 +176,7 @@ pub fn CreateWindowExW(
     nWidth: CW,
     nHeight: CW,
     _hWndParent: HWND,
-    _hMenu: HMENU,
+    hMenu: HMENU,
     _hInstance: HINSTANCE,
     _lpParam: Ptr<()>,
 ) -> HWND {
@@ -185,6 +189,7 @@ pub fn CreateWindowExW(
         height: nHeight.value(),
         style: dwStyle,
         ex_style: dwExStyle,
+        menu: hMenu,
     })
 }
 
@@ -540,6 +545,14 @@ pub fn IsWindow(_ctx: &mut Context, hwnd: HWND) -> bool {
         .borrow()
         .as_ref()
         .is_some_and(|window| window.borrow().hwnd == hwnd)
+}
+
+#[win32_derive::dllexport]
+pub fn GetMenu(_ctx: &mut Context, hwnd: HWND) -> HMENU {
+    state().window.borrow().as_ref().map_or(0, |window| {
+        let window = window.borrow();
+        if window.hwnd == hwnd { window.menu } else { 0 }
+    })
 }
 
 #[win32_derive::dllexport]
