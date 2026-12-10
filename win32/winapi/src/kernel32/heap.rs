@@ -16,7 +16,7 @@ win32flags! {
     }
 }
 
-const HEAP_SEGMENT_SIZE: u32 = 20 << 20;
+const HEAP_SEGMENT_SIZE: u32 = 1 << 20;
 
 pub(super) struct PrivateHeap {
     segments: Vec<Heap>,
@@ -94,7 +94,9 @@ pub fn HeapCreate(ctx: &mut Context, _options: u32, initial: u32, maximum: u32) 
         return 0;
     }
     let size = if growable {
-        initial.max(HEAP_SEGMENT_SIZE)
+        // A DLL's CRT heap starts small. Reserve growth segments only when
+        // the heap actually runs out of space.
+        initial.max(0x1000)
     } else {
         maximum.max(4)
     };
