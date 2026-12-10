@@ -207,6 +207,20 @@ impl<'a> CodeGen<'a> {
             Fcos => {
                 self.line(self.fpu_set_reg(0, format!("{}.cos()", self.fpu_get_reg(0))));
             }
+
+            Fptan => {
+                self.line(self.fpu_set_reg(0, format!("{}.tan()", self.fpu_get_reg(0))));
+                self.line("ctx.cpu.fpu.push(1.0);");
+            }
+
+            Fsincos => {
+                self.line(format!(
+                    "let (sine, cosine) = {}.sin_cos();",
+                    self.fpu_get_reg(0)
+                ));
+                self.line(self.fpu_set_reg(0, "sine".into()));
+                self.line("ctx.cpu.fpu.push(cosine);");
+            }
             Fsqrt => {
                 self.line(self.fpu_set_reg(0, format!("{}.sqrt()", self.fpu_get_reg(0))));
             }
