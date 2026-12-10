@@ -45,6 +45,35 @@ fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
+#[win32_derive::dllexport]
+pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
+    1 << (b'C' - b'A')
+}
+
+fn drive_type(path: &str) -> u32 {
+    match path.as_bytes() {
+        [drive, b':', ..] if !drive.eq_ignore_ascii_case(&b'C') => 1, // DRIVE_NO_ROOT_DIR
+        [b'\\', b'\\', ..] | [b'/', b'/', ..] => 1,
+        _ => 3, // DRIVE_FIXED
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetDriveTypeA(ctx: &mut Context, root: Ptr<u8>) -> u32 {
+    if root.addr == 0 {
+        return drive_type("");
+    }
+    drive_type(&ctx.memory.read_str(root.addr))
+}
+
+#[win32_derive::dllexport]
+pub fn GetDriveTypeW(ctx: &mut Context, root: Ptr<u16>) -> u32 {
+    if root.addr == 0 {
+        return drive_type("");
+    }
+    drive_type(&ctx.memory.read_wstr(root.addr).to_string_lossy())
+}
+
 /// Resolve a Windows-style path against the host filesystem, ignoring case
 /// (game data files and the paths that reference them often disagree on it).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
