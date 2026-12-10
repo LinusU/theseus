@@ -4,7 +4,7 @@ use crate::{
     Ptr,
     dllexport::win32flags,
     heap::Heap,
-    kernel32::{self, HANDLE, lock},
+    kernel32::{self, GMEM, HANDLE, lock},
 };
 
 win32flags! {
@@ -199,57 +199,6 @@ pub fn HeapReAlloc(
         .unwrap()
         .free(&mut ctx.memory, address.addr);
     out
-}
-
-win32flags! {
-    pub struct GMEM {
-        const MOVEABLE    = 0x0002;
-        // const NOCOMPACT   = 0x0010;
-        // const NODISCARD   = 0x0020;
-        const ZEROINIT    = 0x0040;
-        // const MODIFY      = 0x0080;
-        // const DISCARDABLE = 0x0100;
-        // const NOT_BANKED  = 0x1000;
-        // const SHARE       = 0x2000;
-        // const DDESHARE    = 0x2000;
-        // const NOTIFY      = 0x4000;
-        // Lots of obsolete flags, ignore them
-        const _ = !0;
-    }
-}
-
-#[win32_derive::dllexport]
-pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
-    assert!(!uFlags.contains(GMEM::MOVEABLE));
-    let ptr = lock().process_heap.alloc(&mut ctx.memory, dwBytes);
-    if uFlags.contains(GMEM::ZEROINIT) {
-        ctx.memory[ptr..][..dwBytes as usize].fill(0);
-    }
-    ptr
-}
-
-#[win32_derive::dllexport]
-pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
-    lock().process_heap.free(&mut ctx.memory, hMem.addr);
-    0 // success
-}
-
-// GlobalAlloc only hands out fixed (non-moveable) memory, so handles and
-// pointers are the same value.
-
-#[win32_derive::dllexport]
-pub fn GlobalLock(_ctx: &mut Context, hMem: u32) -> u32 {
-    hMem
-}
-
-#[win32_derive::dllexport]
-pub fn GlobalUnlock(_ctx: &mut Context, _hMem: u32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn GlobalHandle(_ctx: &mut Context, pMem: u32) -> u32 {
-    pMem
 }
 
 #[win32_derive::dllexport]
