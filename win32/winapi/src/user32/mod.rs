@@ -10,6 +10,7 @@ mod window;
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
@@ -39,6 +40,7 @@ pub struct State {
     pub input: RefCell<Input>,
     pub cursors: RefCell<Cursors>,
     display_mode: Cell<display::DisplayMode>,
+    accelerators: RefCell<HashMap<HACCEL, u32>>,
 }
 
 // TODO: reuse locking pattern from kernel32
@@ -56,5 +58,6 @@ pub fn state() -> &'static State {
         input: Default::default(),
         cursors: Default::default(),
         display_mode: Default::default(),
+        accelerators: Default::default(),
     })
 }

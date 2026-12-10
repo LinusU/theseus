@@ -66,13 +66,27 @@ pub fn LoadImageA(
 pub type HICON = u32;
 pub type HMENU = u32;
 
+const RT_ACCELERATOR: u32 = 9;
+
+fn load_accelerator_table(ctx: &mut Context, module: HINSTANCE, resource: u32) -> HACCEL {
+    if resource == 0 {
+        return 0;
+    }
+    let size = kernel32::SizeofResource(ctx, module, resource);
+    state().accelerators.borrow_mut().insert(resource, size);
+    resource
+}
+
 #[win32_derive::dllexport]
-pub fn LoadAcceleratorsW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpTableName: Ptr<u16>, /* WSTR */
-) -> HACCEL {
-    stub!(0)
+pub fn LoadAcceleratorsA(ctx: &mut Context, module: HINSTANCE, name: Ptr<u8>) -> HACCEL {
+    let resource = kernel32::FindResourceA(ctx, module, name, Ptr::new(RT_ACCELERATOR));
+    load_accelerator_table(ctx, module, resource)
+}
+
+#[win32_derive::dllexport]
+pub fn LoadAcceleratorsW(ctx: &mut Context, module: HINSTANCE, name: Ptr<u16>) -> HACCEL {
+    let resource = kernel32::FindResourceW(ctx, module, name, Ptr::new(RT_ACCELERATOR));
+    load_accelerator_table(ctx, module, resource)
 }
 
 #[win32_derive::dllexport]

@@ -10,7 +10,7 @@ use runtime::Context;
 use crate::{
     POINT, Ptr,
     dllexport::win32flags,
-    stub, trace,
+    trace,
     user32::{HACCEL, HWND, Window, char_for_key, message_vkey, state},
 };
 
@@ -66,6 +66,8 @@ pub enum WM {
     CHAR = 0x102,
     SYSKEYDOWN = 0x104,
     SYSKEYUP = 0x105,
+    SYSCHAR = 0x106,
+    COMMAND = 0x111,
     MOUSEMOVE = 0x200,
     LBUTTONDOWN = 0x201,
     LBUTTONUP = 0x202,
@@ -486,13 +488,66 @@ pub fn GetMessageW(
 }
 
 #[win32_derive::dllexport]
-pub fn TranslateAcceleratorW(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _hAccTable: HACCEL,
-    _lpMsg: Ptr<MSG>,
-) -> i32 {
-    stub!(0) // no translation
+pub fn TranslateAcceleratorA(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: Ptr<MSG>) -> i32 {
+    TranslateAcceleratorW(ctx, hwnd, table, msg)
+}
+
+#[win32_derive::dllexport]
+pub fn TranslateAcceleratorW(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: Ptr<MSG>) -> i32 {
+    let Some(msg) = msg.read(&ctx.memory) else {
+        return 0;
+    };
+    let virtual_key = match WM::try_from(msg.message) {
+        Ok(WM::KEYDOWN | WM::SYSKEYDOWN) => true,
+        Ok(WM::CHAR | WM::SYSCHAR) => false,
+        _ => return 0,
+    };
+    let Some(size) = state().accelerators.borrow().get(&table).copied() else {
+        return 0;
+    };
+    if !super::IsWindow(ctx, hwnd) {
+        return 0;
+    }
+    const FVIRTKEY: u16 = 0x01;
+    const FSHIFT: u16 = 0x04;
+    const FCONTROL: u16 = 0x08;
+    const FALT: u16 = 0x10;
+    const FLAST: u16 = 0x80;
+    let modifiers = {
+        let input = state().input.borrow();
+        u16::from(input.key_down(0x10)) * FSHIFT
+            | u16::from(input.key_down(0x11)) * FCONTROL
+            | u16::from(input.key_down(0x12) || msg.lParam & (1 << 29) != 0) * FALT
+    };
+    let mut command = None;
+    for entry in ctx.memory[table..table + size].chunks_exact(8) {
+        let flags = u16::from_le_bytes([entry[0], entry[1]]);
+        let key = u16::from_le_bytes([entry[2], entry[3]]);
+        let modifier_mask = if virtual_key {
+            FSHIFT | FCONTROL | FALT
+        } else {
+            FALT
+        };
+        if (flags & FVIRTKEY != 0) == virtual_key
+            && u32::from(key) == msg.wParam
+            && flags & modifier_mask == modifiers & modifier_mask
+        {
+            command = Some(u16::from_le_bytes([entry[4], entry[5]]));
+            break;
+        }
+        if flags & FLAST != 0 {
+            break;
+        }
+    }
+    let Some(command) = command else { return 0 };
+    SendMessageW(
+        ctx,
+        hwnd,
+        WM::COMMAND as u32,
+        0x10000 | u32::from(command),
+        0,
+    );
+    1
 }
 
 #[win32_derive::dllexport]
