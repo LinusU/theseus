@@ -7,6 +7,146 @@ pub fn GetACP(_ctx: &mut Context) -> u32 {
     1252 // windows-1252
 }
 
+const DEFAULT_LCID: u32 = 0x0409; // English (United States)
+
+#[win32_derive::dllexport]
+pub fn GetUserDefaultLCID(_ctx: &mut Context) -> u32 {
+    DEFAULT_LCID
+}
+
+#[win32_derive::dllexport]
+pub fn GetThreadLocale(_ctx: &mut Context) -> u32 {
+    DEFAULT_LCID
+}
+
+fn locale_text(kind: u32) -> Option<&'static str> {
+    Some(match kind {
+        0x0001 => "0409",                         // LOCALE_ILANGUAGE
+        0x0002 => "English (United States)",      // LOCALE_SLANGUAGE
+        0x0003 => "ENU",                          // LOCALE_SABBREVLANGNAME
+        0x0004 => "English",                      // LOCALE_SNATIVELANGNAME
+        0x0005 => "1",                            // LOCALE_ICOUNTRY
+        0x0006 | 0x0008 => "United States",       // LOCALE_SCOUNTRY, LOCALE_SNATIVECTRYNAME
+        0x0007 => "USA",                          // LOCALE_SABBREVCTRYNAME
+        0x0009 => "0409",                         // LOCALE_IDEFAULTLANGUAGE
+        0x000a => "1",                            // LOCALE_IDEFAULTCOUNTRY
+        0x000b => "437",                          // LOCALE_IDEFAULTCODEPAGE
+        0x000c => ",",                            // LOCALE_SLIST
+        0x000d => "1",                            // LOCALE_IMEASURE
+        0x000e => ".",                            // LOCALE_SDECIMAL
+        0x000f => ",",                            // LOCALE_STHOUSAND
+        0x0010 => "3;0",                          // LOCALE_SGROUPING
+        0x0011 => "2",                            // LOCALE_IDIGITS
+        0x0012 => "1",                            // LOCALE_ILZERO
+        0x0014 => "$",                            // LOCALE_SCURRENCY
+        0x0015 => "USD",                          // LOCALE_SINTLSYMBOL
+        0x0016 => ".",                            // LOCALE_SMONDECIMALSEP
+        0x0017 => ",",                            // LOCALE_SMONTHOUSANDSEP
+        0x0018 => "3;0",                          // LOCALE_SMONGROUPING
+        0x0019 | 0x001a => "2",                   // LOCALE_ICURRDIGITS, LOCALE_IINTLCURRDIGITS
+        0x001b | 0x001c => "0",                   // LOCALE_ICURRENCY, LOCALE_INEGCURR
+        0x001d => "/",                            // LOCALE_SDATE
+        0x001e => ":",                            // LOCALE_STIME
+        0x001f => "M/d/yy",                       // LOCALE_SSHORTDATE
+        0x0020 => "dddd, MMMM d, yyyy",           // LOCALE_SLONGDATE
+        0x0021 | 0x0022 | 0x0023 | 0x0025 => "0", // Date order and time formatting
+        0x0028 => "AM",                           // LOCALE_S1159
+        0x0029 => "PM",                           // LOCALE_S2359
+        0x1003 => "h:mm:ss tt",                   // LOCALE_STIMEFORMAT
+        0x1004 => "1252",                         // LOCALE_IDEFAULTANSICODEPAGE
+        0x1010 => "1",                            // LOCALE_INEGNUMBER
+        _ => return None,
+    })
+}
+
+fn get_locale_info(
+    ctx: &mut Context,
+    locale: u32,
+    kind: u32,
+    addr: u32,
+    capacity: i32,
+    wide: bool,
+) -> i32 {
+    const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
+    const LOCALE_USE_CP_ACP: u32 = 0x4000_0000;
+    const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000;
+    let field = kind & !(LOCALE_RETURN_NUMBER | LOCALE_USE_CP_ACP | LOCALE_NOUSEROVERRIDE);
+    let text = if matches!(locale, 0 | 0x400 | 0x800 | DEFAULT_LCID) {
+        locale_text(field)
+    } else {
+        None
+    };
+    let Some(text) = text else {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    let unit_size = if wide { 2 } else { 1 };
+    let numeric = kind & LOCALE_RETURN_NUMBER != 0;
+    let number = if numeric {
+        let radix = if matches!(field, 0x0001 | 0x0009) {
+            16
+        } else {
+            10
+        };
+        let Ok(value) = u32::from_str_radix(text, radix) else {
+            super::SetLastError(ctx, 1004); // ERROR_INVALID_FLAGS
+            return 0;
+        };
+        value
+    } else {
+        0
+    };
+    let needed = if numeric {
+        4 / unit_size
+    } else {
+        text.len() as i32 + 1
+    };
+    if capacity == 0 {
+        return needed;
+    }
+    if capacity < 0 || addr < 0x1000 {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if capacity < needed {
+        super::SetLastError(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    if numeric {
+        ctx.memory.write(addr, number);
+    } else if wide {
+        for (index, ch) in text.encode_utf16().chain([0]).enumerate() {
+            ctx.memory.write(addr + 2 * index as u32, ch);
+        }
+    } else {
+        ctx.memory[addr..][..text.len()].copy_from_slice(text.as_bytes());
+        ctx.memory.write::<u8>(addr + text.len() as u32, 0);
+    }
+    needed
+}
+
+#[win32_derive::dllexport]
+pub fn GetLocaleInfoA(
+    ctx: &mut Context,
+    locale: u32,
+    kind: u32,
+    out: Ptr<u8>,
+    capacity: i32,
+) -> i32 {
+    get_locale_info(ctx, locale, kind, out.addr, capacity, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetLocaleInfoW(
+    ctx: &mut Context,
+    locale: u32,
+    kind: u32,
+    out: Ptr<u16>,
+    capacity: i32,
+) -> i32 {
+    get_locale_info(ctx, locale, kind, out.addr, capacity, true)
+}
+
 #[repr(C)]
 #[derive(Debug, Default, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct CPINFO {
