@@ -60,6 +60,7 @@ pub enum WM {
     QUIT = 0x12,
     SHOWWINDOW = 0x18,
     ACTIVATEAPP = 0x1c,
+    DISPLAYCHANGE = 0x7e,
     KEYDOWN = 0x100,
     KEYUP = 0x101,
     CHAR = 0x102,

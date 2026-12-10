@@ -145,13 +145,7 @@ pub mod IDirectDraw7 {
         let callback = ctx.indirect32(callback);
         let size = std::mem::size_of::<DDSURFACEDESC2>() as u32;
         let buffer = kernel32::lock().process_heap.alloc(&mut ctx.memory, size);
-        'enumerate: for (width, height) in [
-            (640, 480),
-            (800, 600),
-            (1024, 768),
-            (1280, 960),
-            (1920, 1080),
-        ] {
+        'enumerate: for (width, height) in crate::user32::DISPLAY_RESOLUTIONS {
             for bpp in [8, 16, 32] {
                 if filter.as_ref().is_some_and(|filter| {
                     let flags = filter.dwFlags;

@@ -1,5 +1,6 @@
 mod cursor;
 mod dialog;
+mod display;
 mod input;
 mod message;
 mod misc;
@@ -8,12 +9,13 @@ mod resource;
 mod window;
 
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::Rc,
 };
 
 pub use cursor::*;
 pub use dialog::*;
+pub use display::*;
 pub use input::*;
 pub use message::*;
 pub use misc::*;
@@ -36,6 +38,7 @@ pub struct State {
     message_queue: RefCell<MessageQueue>,
     pub input: RefCell<Input>,
     pub cursors: RefCell<Cursors>,
+    display_mode: Cell<display::DisplayMode>,
 }
 
 // TODO: reuse locking pattern from kernel32
@@ -52,5 +55,6 @@ pub fn state() -> &'static State {
         message_queue: Default::default(),
         input: Default::default(),
         cursors: Default::default(),
+        display_mode: Default::default(),
     })
 }
