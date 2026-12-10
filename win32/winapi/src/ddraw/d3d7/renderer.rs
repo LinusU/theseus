@@ -19,6 +19,7 @@ struct Renderer {
 }
 
 static RENDERER: OnceLock<Option<Mutex<Renderer>>> = OnceLock::new();
+const COLOR_KEY_VARIANT: u64 = 1 << 32;
 
 impl Renderer {
     fn sync(&mut self, mem: &mut Memory, surface: &mut Surface) -> bool {
@@ -94,6 +95,23 @@ pub(in crate::ddraw) fn sync_surface(mem: &mut Memory, surface: &mut Surface) ->
         return false;
     };
     renderer.lock().unwrap().sync(mem, surface)
+}
+
+pub(in crate::ddraw) fn forget_surface(address: u32) {
+    let Some(Some(renderer)) = RENDERER.get() else {
+        return;
+    };
+    let mut renderer = renderer.lock().unwrap();
+    let key = u64::from(address);
+    renderer.gpu.forget_texture(key);
+    renderer.gpu.forget_texture(key | COLOR_KEY_VARIANT);
+    if renderer
+        .target
+        .as_ref()
+        .is_some_and(|target| target.surface == address)
+    {
+        renderer.target = None;
+    }
 }
 
 fn with_target(
@@ -297,14 +315,14 @@ pub(super) fn draw(
                     let key_range = texture.src_color_key.filter(|_| rs(41, 0) != 0);
                     let mut key = u64::from(address);
                     if key_range.is_some() {
-                        key |= 1 << 32;
+                        key |= COLOR_KEY_VARIANT;
                         for vertex in &mut vertices {
                             vertex.flags |= gpu::flags::COLOR_KEY;
                         }
                     }
-                    gpu.texture(
+                    let uploaded = gpu.texture(
                         key,
-                        texture.generation,
+                        texture.texture_generation(),
                         texture.width,
                         texture.height,
                         || {
@@ -330,6 +348,9 @@ pub(super) fn draw(
                             Some(pixels)
                         },
                     );
+                    if !uploaded {
+                        return Err(DD::ERR_UNSUPPORTED);
+                    }
                     texture_key = Some(key);
                 }
             }

@@ -803,8 +803,8 @@ pub mod IDirectDrawSurface7 {
     }
 
     #[win32_derive::dllexport]
-    pub fn SetPalette(_ctx: &mut Context, _this: u32, _lpDDPalette: u32) -> DD {
-        todo!()
+    pub fn SetPalette(ctx: &mut Context, this: u32, lpDDPalette: u32) -> DD {
+        super::super::IDirectDrawSurface::SetPalette(ctx, this, lpDDPalette)
     }
 
     #[win32_derive::dllexport]

@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use runtime::*;
 
@@ -131,7 +135,7 @@ impl DirectDraw {
             format: params.format.clone(),
             caps: params.caps.clone(),
             z_buffer: None,
-            generation: 0,
+            generation: next_texture_generation(),
             present_texture: None,
             target,
             primary: Default::default(),
@@ -222,12 +226,22 @@ impl Surface {
     }
 
     pub fn unlock(&mut self, mem: &mut Memory) {
-        self.generation = self.generation.wrapping_add(1);
+        self.mark_changed();
         match self.target {
             // Writes to the primary surface go straight to the screen.
             Target::Window(_) => self.present(mem),
             Target::Texture(_) => self.update_texture(mem, &None),
         }
+    }
+
+    pub(super) fn mark_changed(&mut self) {
+        self.generation = next_texture_generation();
+    }
+
+    pub(super) fn texture_generation(&self) -> u64 {
+        self.palette.as_ref().map_or(self.generation, |palette| {
+            self.generation.max(palette.borrow().generation)
+        })
     }
 
     /// Convert this surface's pixels to the RGBA the host wants, using
@@ -333,6 +347,12 @@ impl Surface {
 
 pub struct Palette {
     pub entries: Vec<PALETTEENTRY>,
+    pub generation: u64,
+}
+
+pub(super) fn next_texture_generation() -> u64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(super) fn format_for_bpp(bytes_per_pixel: u32) -> DDPIXELFORMAT {
@@ -787,6 +807,7 @@ pub fn set_color_key(ctx: &mut Context, this: u32, dwFlags: u32, lpDDColorKey: u
         surface.dst_color_key = key;
     } else {
         surface.src_color_key = key;
+        surface.mark_changed();
     }
     DD::OK
 }

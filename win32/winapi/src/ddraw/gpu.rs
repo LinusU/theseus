@@ -425,13 +425,13 @@ impl Gpu {
         width: u32,
         height: u32,
         pixels: impl FnOnce() -> Option<Vec<u8>>,
-    ) {
+    ) -> bool {
         if let Some(texture) = self.textures.get(&key) {
             if texture.generation == generation {
-                return;
+                return true;
             }
         }
-        let Some(pixels) = pixels() else { return };
+        let Some(pixels) = pixels() else { return false };
         if self
             .pending_batches
             .iter()
@@ -472,6 +472,18 @@ impl Gpu {
                 bind_groups: HashMap::new(),
             },
         );
+        true
+    }
+
+    pub fn forget_texture(&mut self, key: u64) {
+        if self
+            .pending_batches
+            .iter()
+            .any(|batch| batch.texture == Some(key))
+        {
+            self.flush();
+        }
+        self.textures.remove(&key);
     }
 
     fn pipeline(&mut self, key: PipelineKey) -> &wgpu::RenderPipeline {
@@ -848,8 +860,10 @@ impl Gpu {
         _width: u32,
         _height: u32,
         _pixels: impl FnOnce() -> Option<Vec<u8>>,
-    ) {
+    ) -> bool {
+        false
     }
+    pub fn forget_texture(&mut self, _key: u64) {}
     pub fn draw(&mut self, _vertices: &[Vertex], _batches: &[Batch]) {}
     pub fn clear(
         &mut self,

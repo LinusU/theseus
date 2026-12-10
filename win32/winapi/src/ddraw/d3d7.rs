@@ -3,7 +3,7 @@
 //! Draws are translated to the native wgpu fixed-function renderer.
 
 mod renderer;
-pub(super) use renderer::sync_surface;
+pub(super) use renderer::{forget_surface, sync_surface};
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;

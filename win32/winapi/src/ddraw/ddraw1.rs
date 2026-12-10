@@ -91,6 +91,7 @@ pub mod IDirectDraw {
             ptr,
             Rc::new(RefCell::new(Palette {
                 entries: entries.into_iter().cloned().collect(),
+                generation: super::super::ddraw::next_texture_generation(),
             })),
         );
         ctx.memory.write::<u32>(lplpPal, ptr);
@@ -366,6 +367,7 @@ pub mod IDirectDrawSurface {
         let Some(surface) = state().surf.borrow_mut().remove(&this) else {
             return 0;
         };
+        super::super::d3d7::forget_surface(this);
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
         if let Some(pixels) = surface.borrow_mut().pixels.take() {
@@ -624,11 +626,21 @@ pub mod IDirectDrawSurface {
     #[win32_derive::dllexport]
     pub fn SetPalette(_ctx: &mut Context, this: u32, lpPalette: u32) -> DD {
         let state = state();
-        let surfaces = state.surf.borrow_mut();
-        let mut surface = surfaces.get(&this).unwrap().borrow_mut();
-        let palettes = state.palette.borrow_mut();
-        let palette = palettes.get(&lpPalette).unwrap();
-        surface.palette = Some(palette.clone());
+        let surfaces = state.surf.borrow();
+        let Some(surface) = surfaces.get(&this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let palette = if lpPalette == 0 {
+            None
+        } else {
+            let Some(palette) = state.palette.borrow().get(&lpPalette).cloned() else {
+                return DD::ERR_INVALIDPARAMS;
+            };
+            Some(palette)
+        };
+        let mut surface = surface.borrow_mut();
+        surface.palette = palette;
+        surface.mark_changed();
         DD::OK
     }
 
@@ -766,6 +778,7 @@ pub mod IDirectDrawPalette {
                 palette.entries[index] = entry;
             }
         }
+        palette.generation = super::super::ddraw::next_texture_generation();
         DD::OK
     }
 
