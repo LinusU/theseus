@@ -313,6 +313,8 @@ pub fn DefWindowProcW(
 ) -> u32 {
     let msg = match msg {
         Ok(msg) => msg,
+        // Window classes and applications define messages at WM_USER and above.
+        Err(0x0400..=0xffff) => return 0,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;
