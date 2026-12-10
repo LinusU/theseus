@@ -579,9 +579,19 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, size: u32, out: Ptr<u16>) -> u32 
 }
 
 #[win32_derive::dllexport]
+pub fn GetFileAttributesA(ctx: &mut Context, name: Ptr<u8>) -> u32 {
+    let name = ctx.memory.read_str(name.addr);
+    file_attributes(ctx, &name)
+}
+
+#[win32_derive::dllexport]
 pub fn GetFileAttributesW(ctx: &mut Context, name: Ptr<u16>) -> u32 {
     let name = ctx.memory.read_wstr(name.addr).to_string_lossy();
-    let path = resolve_path(&name);
+    file_attributes(ctx, &name)
+}
+
+fn file_attributes(ctx: &mut Context, name: &str) -> u32 {
+    let path = resolve_path(name);
     if host::fs::is_dir(&path) {
         FILE_ATTRIBUTE_DIRECTORY
     } else if host::fs::exists(&path) {
