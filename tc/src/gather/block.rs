@@ -13,8 +13,8 @@ use super::{IP, Traverse};
 /// If the instruction looks like
 ///   foo [x]
 /// where x is a constant, return the value of x.
-fn is_abs_memory_ref(instr: &iced_x86::Instruction) -> Option<u32> {
-    let iced_x86::OpKind::Memory = instr.op0_kind() else {
+fn abs_memory_ref(instr: &iced_x86::Instruction, operand: u32) -> Option<u32> {
+    let iced_x86::OpKind::Memory = instr.op_kind(operand) else {
         return None;
     };
     let iced_x86::Register::None = instr.memory_base() else {
@@ -135,26 +135,24 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         Ok(())
     }
 
-    /// Scan the immediate parameters to an instruction for values that look like code pointers.
-    /// E.g.
-    ///   mov eax, somevalue
-    /// where somevalue is an address within the code segment.
-    /// Very low confidence.
+    /// Scan immediate values and absolute LEA addresses for possible code pointers.
     fn scan_immediates(&mut self, ip: IP, instr: &iced_x86::Instruction) {
         if self.traverse.module.segment_addressed() {
             log::error!("--scan-immediates not supported for segmented (DOS) modules");
             return;
         }
 
-        for i in 0..instr.op_count() {
-            if instr.op_kind(i) == iced_x86::OpKind::Immediate32 {
-                let imm = instr.immediate32();
-                if self.traverse.module.is_code(imm) {
-                    log::info!("{ip} {instr}  ; {imm:x} looks like a code pointer");
-                    assert!(!self.traverse.module.segment_addressed());
-                    self.traverse.queue.add_candidate(imm);
-                }
-            }
+        use iced_x86::{Mnemonic, OpKind};
+        let address = if instr.mnemonic() == Mnemonic::Lea && instr.op0_register().size() == 4 {
+            abs_memory_ref(instr, 1)
+        } else if instr.op_kinds().any(|kind| kind == OpKind::Immediate32) {
+            Some(instr.immediate32())
+        } else {
+            None
+        };
+        if let Some(addr) = address.filter(|&addr| self.traverse.module.is_code(addr)) {
+            log::info!("{ip} {instr}  ; {addr:x} looks like a code pointer");
+            self.traverse.queue.add_candidate(addr);
         }
     }
 
@@ -281,7 +279,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             return Ok(());
         }
 
-        if let Some(addr) = is_abs_memory_ref(&instr) {
+        if let Some(addr) = abs_memory_ref(instr, 0) {
             // `jmp [addr]` for some constant addr
             if let Some(imp) = self.traverse.iat_refs.get(&addr) {
                 // `call [foo@IAT]` means `call foo`, the IAT is the pointer to the real function.
