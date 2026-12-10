@@ -1,6 +1,10 @@
 //! EXE loading.
 
-use std::{cell::RefCell, collections::BTreeMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, bail};
 use exe::pe::{IMAGE_DIRECTORY_ENTRY, IMAGE_SCN};
@@ -116,10 +120,14 @@ fn load_pe(mem: &mut Memory, buf: &[u8], pe: &exe::PE, base: u32) -> anyhow::Res
         );
     }
 
-    if base != opt.ImageBase {
-        let dir = pe
-            .get_data_directory(IMAGE_DIRECTORY_ENTRY::BASERELOC)
-            .context("PE image has no relocation directory")?;
+    let mut pointers = BTreeSet::new();
+    let reloc_directory = pe.get_data_directory(IMAGE_DIRECTORY_ENTRY::BASERELOC);
+    if base != opt.ImageBase && reloc_directory.is_none() {
+        bail!("PE image has no relocation directory");
+    }
+    if let Some(dir) = reloc_directory.filter(|_| {
+        base != opt.ImageBase || pe.header.Characteristics.contains(exe::pe::IMAGE_FILE::DLL)
+    }) {
         let image = mem.slice_mut(base, opt.SizeOfImage);
         let relocs = dir
             .as_slice(image)
@@ -132,7 +140,15 @@ fn load_pe(mem: &mut Memory, buf: &[u8], pe: &exe::PE, base: u32) -> anyhow::Res
             &relocs,
             |rva| u32::from_le_bytes(image.borrow()[rva as usize..][..4].try_into().unwrap()),
             |rva, value| {
-                image.borrow_mut()[rva as usize..][..4].copy_from_slice(&value.to_le_bytes())
+                image.borrow_mut()[rva as usize..][..4].copy_from_slice(&value.to_le_bytes());
+                // Data fixups include callback pointers and CRT initializers. Code
+                // fixups also cover instruction operands, which are scanned separately.
+                let slot = base + rva;
+                if !code_memory.iter().any(|range| range.contains(&slot))
+                    && code_memory.iter().any(|range| range.contains(&value))
+                {
+                    pointers.insert(value);
+                }
             },
         );
     }
@@ -148,6 +164,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], pe: &exe::PE, base: u32) -> anyhow::Res
         image_base: base,
         entry_point: base + opt.AddressOfEntryPoint,
         code_memory,
+        relocated_code_pointers: pointers.into_iter().collect(),
         resources,
         ..Default::default()
     })
@@ -170,7 +187,9 @@ pub fn link_dlls(
             bail!("DLL supplied more than once: {name}");
         }
         let (dll, image) = load_dll(mem, name, path).with_context(|| format!("loading {path}"))?;
-        exe.code_memory.extend(image.code_memory.iter().cloned());
+        exe.code_memory.extend(image.code_memory);
+        exe.relocated_code_pointers
+            .extend(image.relocated_code_pointers);
         loaded.push((dll, image.imports));
     }
 

@@ -166,6 +166,9 @@ impl<'a> Traverse<'a> {
 
         self.queue.enqueue(self.module.entry_point());
         if let Module::Windows(module) = self.module {
+            for &addr in &module.relocated_code_pointers {
+                self.queue.add_candidate(addr);
+            }
             for dll in &module.dlls {
                 if let Some(addr) = dll.init {
                     self.queue.enqueue(IP::Flat(addr));

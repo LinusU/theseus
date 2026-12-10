@@ -27,6 +27,7 @@ pub struct WindowsModule {
     pub image_base: u32,
     pub entry_point: u32,
     pub code_memory: Vec<std::ops::Range<u32>>,
+    pub relocated_code_pointers: Vec<u32>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
     pub dlls: Vec<WindowsDll>,
