@@ -88,16 +88,19 @@ impl std::fmt::Debug for GUID {
 
 #[derive(Default)]
 pub struct State {
-    pub ddraw: RefCell<Option<DirectDraw>>,
+    pub ddraw: RefCell<Vec<DirectDraw>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
 }
 
 impl State {
     pub fn get_ddraw(&self, ptr: u32) -> RefMut<'_, DirectDraw> {
-        let ddraw = RefMut::map(self.ddraw.borrow_mut(), |ddraw| ddraw.as_mut().unwrap());
-        assert!(ddraw.has_interface(ptr));
-        ddraw
+        RefMut::map(self.ddraw.borrow_mut(), |objects| {
+            objects
+                .iter_mut()
+                .find(|ddraw| ddraw.has_interface(ptr))
+                .unwrap()
+        })
     }
 }
 

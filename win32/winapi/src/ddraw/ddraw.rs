@@ -37,8 +37,8 @@ pub(super) fn query_interface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out:
     if out.write(&mut ctx.memory, 0).is_none() {
         return DD::ERR_INVALIDPARAMS;
     }
-    let mut slot = state().ddraw.borrow_mut();
-    let Some(ddraw) = slot.as_mut().filter(|ddraw| ddraw.has_interface(this)) else {
+    let mut objects = state().ddraw.borrow_mut();
+    let Some(ddraw) = objects.iter_mut().find(|ddraw| ddraw.has_interface(this)) else {
         return DD::ERR_INVALIDPARAMS;
     };
     let interface = match iid {
@@ -62,8 +62,8 @@ pub(super) fn query_interface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out:
 }
 
 pub(super) fn add_ref(this: u32) -> u32 {
-    let mut slot = state().ddraw.borrow_mut();
-    let Some(ddraw) = slot.as_mut().filter(|ddraw| ddraw.has_interface(this)) else {
+    let mut objects = state().ddraw.borrow_mut();
+    let Some(ddraw) = objects.iter_mut().find(|ddraw| ddraw.has_interface(this)) else {
         return 0;
     };
     ddraw.refs += 1;
@@ -71,15 +71,16 @@ pub(super) fn add_ref(this: u32) -> u32 {
 }
 
 pub(super) fn release(ctx: &mut Context, this: u32) -> u32 {
-    let mut slot = state().ddraw.borrow_mut();
-    let Some(ddraw) = slot.as_mut().filter(|ddraw| ddraw.has_interface(this)) else {
+    let mut objects = state().ddraw.borrow_mut();
+    let Some(index) = objects.iter().position(|ddraw| ddraw.has_interface(this)) else {
         return 0;
     };
+    let ddraw = &mut objects[index];
     ddraw.refs -= 1;
     if ddraw.refs > 0 {
         return ddraw.refs;
     }
-    let ddraw = slot.take().unwrap();
+    let ddraw = objects.swap_remove(index);
     let heap = kernel32::lock();
     for address in [ddraw.legacy, ddraw.modern].into_iter().flatten() {
         heap.process_heap.free(&mut ctx.memory, address);
@@ -600,9 +601,7 @@ pub fn DirectDrawCreateEx(
         _ => panic!(),
     };
 
-    let mut ddraw = state().ddraw.borrow_mut();
-    assert!(ddraw.is_none());
-    *ddraw = Some(DirectDraw {
+    state().ddraw.borrow_mut().push(DirectDraw {
         addr,
         legacy: iid.is_none().then_some(addr),
         modern: iid.is_some().then_some(addr),
@@ -621,15 +620,14 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
         return DD::ERR_INVALIDPARAMS;
     }
 
-    const DESCRIPTION: &[u8] = b"Primary Display Driver\0";
-    const DRIVER_NAME: &[u8] = b"display\0";
     let addr = kernel32::lock().process_heap.alloc(
         &mut ctx.memory,
-        (DESCRIPTION.len() + DRIVER_NAME.len()) as u32,
+        (DISPLAY_DESCRIPTION.len() + DISPLAY_DRIVER.len()) as u32,
     );
-    let driver_addr = addr + DESCRIPTION.len() as u32;
-    ctx.memory[addr..driver_addr].copy_from_slice(DESCRIPTION);
-    ctx.memory[driver_addr..driver_addr + DRIVER_NAME.len() as u32].copy_from_slice(DRIVER_NAME);
+    let driver_addr = addr + DISPLAY_DESCRIPTION.len() as u32;
+    ctx.memory[addr..driver_addr].copy_from_slice(DISPLAY_DESCRIPTION);
+    ctx.memory[driver_addr..driver_addr + DISPLAY_DRIVER.len() as u32]
+        .copy_from_slice(DISPLAY_DRIVER);
 
     // A null GUID identifies the primary display adapter.
     let callback = ctx.indirect32(lpCallback);
@@ -637,6 +635,9 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
     kernel32::lock().process_heap.free(&mut ctx.memory, addr);
     DD::OK
 }
+
+pub(super) const DISPLAY_DESCRIPTION: &[u8] = b"Primary Display Driver\0";
+pub(super) const DISPLAY_DRIVER: &[u8] = b"display\0";
 
 pub fn read_rect(ctx: &Context, addr: u32) -> Option<RECT> {
     if addr == 0 {

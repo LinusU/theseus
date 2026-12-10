@@ -18,6 +18,20 @@ pub const IID_IDirectDraw7: GUID = GUID::new(
     [0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b],
 );
 
+#[repr(C)]
+#[derive(zerocopy::IntoBytes, zerocopy::Immutable)]
+pub struct DDDEVICEIDENTIFIER2 {
+    driver: [u8; 512],
+    description: [u8; 512],
+    driver_version: [u32; 2],
+    vendor_id: u32,
+    device_id: u32,
+    subsystem_id: u32,
+    revision: u32,
+    identifier: GUID,
+    whql_level: u32,
+}
+
 pub mod IDirectDraw7 {
     use super::*;
 
@@ -323,12 +337,40 @@ pub mod IDirectDraw7 {
 
     #[win32_derive::dllexport]
     pub fn GetDeviceIdentifier(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _lpDDDeviceIdentifier: u32,
-        _flags: u32,
+        out: Ptr<DDDEVICEIDENTIFIER2>,
+        flags: u32,
     ) -> DD {
-        todo!()
+        if flags & !1 != 0 {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        let mut driver = [0; 512];
+        let mut description = [0; 512];
+        driver[..super::super::DISPLAY_DRIVER.len()].copy_from_slice(super::super::DISPLAY_DRIVER);
+        description[..super::super::DISPLAY_DESCRIPTION.len()]
+            .copy_from_slice(super::super::DISPLAY_DESCRIPTION);
+        let adapter = DDDEVICEIDENTIFIER2 {
+            driver,
+            description,
+            driver_version: [0; 2],
+            vendor_id: 0,
+            device_id: 0,
+            subsystem_id: 0,
+            revision: 0,
+            identifier: GUID::new(
+                0x6301bfed,
+                0x4ab4,
+                0x44a5,
+                [0x93, 0x6e, 0xc3, 0xa2, 0x77, 0x34, 0x23, 0x52],
+            ),
+            whql_level: 0,
+        };
+        if out.write(&mut ctx.memory, adapter).is_some() {
+            DD::OK
+        } else {
+            DD::ERR_INVALIDPARAMS
+        }
     }
 
     #[win32_derive::dllexport]
