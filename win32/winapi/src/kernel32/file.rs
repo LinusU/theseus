@@ -116,7 +116,31 @@ pub fn CreateFileA(
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
     let name = ctx.memory.read_str(lpFileName.addr);
-    let path = resolve_path(&name);
+    create_file(ctx, &name, dwDesiredAccess, dwCreationDisposition)
+}
+
+#[win32_derive::dllexport]
+pub fn CreateFileW(
+    ctx: &mut Context,
+    name: Ptr<u16>,
+    access: u32,
+    _share: u32,
+    _security: Ptr<()>,
+    creation: CreationDisposition,
+    _flags: u32,
+    _template: u32,
+) -> crate::HANDLE {
+    let name = ctx.memory.read_wstr(name.addr).to_string_lossy();
+    create_file(ctx, &name, access, creation)
+}
+
+fn create_file(
+    ctx: &mut Context,
+    name: &str,
+    dwDesiredAccess: u32,
+    dwCreationDisposition: CreationDisposition,
+) -> crate::HANDLE {
+    let path = resolve_path(name);
     let write = dwDesiredAccess & GENERIC_WRITE != 0;
     let read = dwDesiredAccess & GENERIC_READ != 0;
     let mut opts = host::fs::OpenOptions::new();
@@ -142,7 +166,14 @@ pub fn CreateFileA(
     match opts.open(&path) {
         Ok(file) => lock().objects.add(Object::File(file)),
         Err(err) => {
-            log::warn!("CreateFileA({name:?} => {path:?}): {err}");
+            let error = match err.kind() {
+                std::io::ErrorKind::NotFound => 2,
+                std::io::ErrorKind::PermissionDenied => 5,
+                std::io::ErrorKind::AlreadyExists => 80,
+                _ => 87,
+            };
+            super::SetLastError(ctx, error);
+            log::debug!("CreateFile({name:?} => {path:?}): {err}");
             crate::HANDLE::invalid()
         }
     }
@@ -384,19 +415,23 @@ pub fn SetHandleCount(_ctx: &mut Context, uNumber: u32) -> u32 {
     uNumber
 }
 
-#[win32_derive::dllexport]
-pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u8>) -> u32 {
+fn current_directory() -> String {
     let cur = host::fs::current_dir().unwrap_or_default();
     let rel = cur
         .strip_prefix(initial_cwd())
         .unwrap_or(std::path::Path::new(""))
         .to_string_lossy()
         .replace('/', "\\");
-    let path = if rel.is_empty() {
+    if rel.is_empty() {
         "C:\\".to_string()
     } else {
         format!("C:\\{rel}")
-    };
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u8>) -> u32 {
+    let path = current_directory();
     let bytes = path.as_bytes();
     if (nBufferLength as usize) < bytes.len() + 1 {
         return bytes.len() as u32 + 1;
@@ -405,6 +440,32 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     ctx.memory
         .write::<u8>(lpBuffer.addr + bytes.len() as u32, 0);
     bytes.len() as u32
+}
+
+#[win32_derive::dllexport]
+pub fn GetCurrentDirectoryW(ctx: &mut Context, size: u32, out: Ptr<u16>) -> u32 {
+    let chars: Vec<_> = current_directory().encode_utf16().chain([0]).collect();
+    if size < chars.len() as u32 {
+        return chars.len() as u32;
+    }
+    for (i, ch) in chars.iter().enumerate() {
+        ctx.memory.write(out.addr + i as u32 * 2, *ch);
+    }
+    chars.len() as u32 - 1
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileAttributesW(ctx: &mut Context, name: Ptr<u16>) -> u32 {
+    let name = ctx.memory.read_wstr(name.addr).to_string_lossy();
+    let path = resolve_path(&name);
+    if host::fs::is_dir(&path) {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else if host::fs::exists(&path) {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        super::SetLastError(ctx, 2);
+        u32::MAX
+    }
 }
 
 #[win32_derive::dllexport]
@@ -510,13 +571,7 @@ fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
-#[win32_derive::dllexport]
-pub fn FindFirstFileA(
-    ctx: &mut Context,
-    lpFileName: Ptr<u8>,
-    lpFindFileData: Ptr<WIN32_FIND_DATAA>,
-) -> crate::HANDLE {
-    let pattern = ctx.memory.read_str(lpFileName.addr);
+fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
@@ -537,12 +592,21 @@ pub fn FindFirstFileA(
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+#[win32_derive::dllexport]
+pub fn FindFirstFileA(
+    ctx: &mut Context,
+    name: Ptr<u8>,
+    out: Ptr<WIN32_FIND_DATAA>,
+) -> crate::HANDLE {
+    let entries = find_entries(&ctx.memory.read_str(name.addr));
     if entries.is_empty() {
+        super::SetLastError(ctx, 2);
         return crate::HANDLE::invalid();
     }
-    lpFindFileData
-        .write(&mut ctx.memory, find_data(&entries[0]))
-        .unwrap();
+    out.write(&mut ctx.memory, find_data(&entries[0])).unwrap();
     lock()
         .objects
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
@@ -567,6 +631,67 @@ pub fn FindNextFileA(
     drop(kernel32);
     lpFindFileData.write(&mut ctx.memory, data).unwrap();
     true
+}
+
+#[repr(C)]
+#[derive(zerocopy::IntoBytes, zerocopy::Immutable)]
+pub struct WIN32_FIND_DATAW {
+    header: [u32; 11],
+    name: [u16; 260],
+    alternate_name: [u16; 14],
+}
+
+fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
+    let mut name = [0; 260];
+    for (slot, unit) in name[..259].iter_mut().zip(entry.name.encode_utf16()) {
+        *slot = unit;
+    }
+    let mut header = [0; 11];
+    header[0] = if entry.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    header[7] = (entry.size >> 32) as u32;
+    header[8] = entry.size as u32;
+    WIN32_FIND_DATAW {
+        header,
+        name,
+        alternate_name: [0; 14],
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn FindFirstFileW(
+    ctx: &mut Context,
+    name: Ptr<u16>,
+    out: Ptr<WIN32_FIND_DATAW>,
+) -> crate::HANDLE {
+    let entries = find_entries(&ctx.memory.read_wstr(name.addr).to_string_lossy());
+    if entries.is_empty() {
+        super::SetLastError(ctx, 2);
+        return crate::HANDLE::invalid();
+    }
+    let _ = out.write(&mut ctx.memory, find_data_w(&entries[0]));
+    lock()
+        .objects
+        .add(Object::FindHandle(FindHandle { entries, index: 1 }))
+}
+
+#[win32_derive::dllexport]
+pub fn FindNextFileW(ctx: &mut Context, find: crate::HANDLE, out: Ptr<WIN32_FIND_DATAW>) -> bool {
+    let mut state = lock();
+    let Some(Object::FindHandle(find)) = state.objects.get_mut(find) else {
+        super::SetLastError(ctx, 6);
+        return false;
+    };
+    let Some(entry) = find.entries.get(find.index) else {
+        super::SetLastError(ctx, 18);
+        return false;
+    };
+    let data = find_data_w(entry);
+    find.index += 1;
+    out.write(&mut ctx.memory, data).is_some()
 }
 
 #[win32_derive::dllexport]

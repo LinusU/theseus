@@ -151,6 +151,10 @@ mod imp {
         path.exists()
     }
 
+    pub fn is_dir(path: &Path) -> bool {
+        path.is_dir()
+    }
+
     pub fn current_dir() -> Result<PathBuf> {
         std::env::current_dir()
     }
@@ -408,6 +412,19 @@ mod imp {
         files.contains_key(&path) || files.keys().any(|key| key.starts_with(&prefix))
     }
 
+    pub fn is_dir(path: &Path) -> bool {
+        let path = normalize(path);
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        let state = fs();
+        path == "/"
+            || state
+                .as_ref()
+                .unwrap()
+                .files
+                .keys()
+                .any(|name| name.starts_with(&prefix))
+    }
+
     pub fn current_dir() -> Result<PathBuf> {
         Ok(PathBuf::from(&fs().as_ref().unwrap().cwd))
     }
@@ -424,4 +441,4 @@ mod imp {
 
 #[cfg(target_family = "wasm")]
 pub use imp::mount;
-pub use imp::{File, current_dir, exists, open, read_dir, remove_file, set_current_dir};
+pub use imp::{File, current_dir, exists, is_dir, open, read_dir, remove_file, set_current_dir};
