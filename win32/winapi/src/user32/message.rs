@@ -149,11 +149,11 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
         wParam: wParam.bits(),
         lParam: (message.y as u16 as u32) << 16 | message.x as u16 as u32,
         time: 0, // todo
-        // TODO: screen coordinates
         pt: POINT {
             x: message.x as i32,
             y: message.y as i32,
-        },
+        }
+        .add(super::window::screen_origin()),
     }
 }
 

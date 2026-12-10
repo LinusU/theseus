@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Mutex};
 
 use runtime::Context;
 
@@ -13,8 +13,6 @@ pub struct Window {
     /// There is a single unique HWND for each window, it's not a refcounted handle.
     pub hwnd: HWND,
     pub dirty: bool, // triggers WM_PAINT
-    pub x: i32,
-    pub y: i32,
     pub width: u32,
     pub height: u32,
     style: u32,
@@ -23,6 +21,25 @@ pub struct Window {
     pub pixels: Option<u32>,
     pub host: host::Window,
     pub surface: Option<host::Surface>,
+}
+
+// Coordinate queries can come from guest workers. The host window and its
+// rendering state stay on the main thread.
+static WINDOW_ORIGIN: Mutex<Option<(HWND, POINT)>> = Mutex::new(None);
+
+pub(super) fn window_origin(hwnd: HWND) -> Option<POINT> {
+    WINDOW_ORIGIN
+        .lock()
+        .unwrap()
+        .filter(|(handle, _)| *handle == hwnd)
+        .map(|(_, origin)| origin)
+}
+
+pub(super) fn screen_origin() -> POINT {
+    WINDOW_ORIGIN
+        .lock()
+        .unwrap()
+        .map_or_else(POINT::default, |(_, origin)| origin)
 }
 
 impl Window {
@@ -115,11 +132,13 @@ impl State {
         let height = args.height.unwrap_or(480);
 
         let hwnd = HWND::from_raw(1);
+        let origin = POINT {
+            x: CW(args.x as u32).value().unwrap_or_default() as i32,
+            y: CW(args.y as u32).value().unwrap_or_default() as i32,
+        };
         let window = Rc::new(RefCell::new(Window {
             hwnd,
             dirty: true,
-            x: CW(args.x as u32).value().unwrap_or_default() as i32,
-            y: CW(args.y as u32).value().unwrap_or_default() as i32,
             width,
             height,
             style: args.style,
@@ -131,6 +150,7 @@ impl State {
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
+        *WINDOW_ORIGIN.lock().unwrap() = Some((hwnd, origin));
         stub!(hwnd)
     }
 }
@@ -227,8 +247,7 @@ pub fn MoveWindow(
     let state = state();
     let window = state.window.borrow();
     let mut window = window.as_ref().unwrap().borrow_mut();
-    window.x = X;
-    window.y = Y;
+    *WINDOW_ORIGIN.lock().unwrap() = Some((window.hwnd, POINT { x: X, y: Y }));
     window.resize(ctx, nWidth as u32, nHeight as u32);
     if bRepaint {
         // ...
@@ -567,10 +586,7 @@ pub fn GetWindowRect(ctx: &mut Context, hwnd: HWND, out: Ptr<RECT>) -> bool {
         kernel32::SetLastError(ctx, 1400);
         return false;
     }
-    let rect = window.rect().add(POINT {
-        x: window.x,
-        y: window.y,
-    });
+    let rect = window.rect().add(window_origin(hwnd).unwrap_or_default());
     out.write(&mut ctx.memory, rect).is_some()
 }
 
@@ -660,22 +676,23 @@ pub fn EnableWindow(_ctx: &mut Context, _hWnd: HWND, _bEnable: bool) -> bool {
 pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // We can't warp the host's cursor, but tracking where the app put it keeps
     // GetCursorPos and DirectInput's relative motion consistent with each other.
-    user32::lock_input().mouse.warp(X, Y);
+    let point = POINT { x: X, y: Y }.sub(screen_origin());
+    user32::lock_input().mouse.warp(point.x, point.y);
     true
 }
 
 #[win32_derive::dllexport]
 pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     crate::user32::pump_host_input(ctx);
-    let mouse = &user32::lock_input().mouse;
+    let point = {
+        let input = user32::lock_input();
+        POINT {
+            x: input.mouse.x,
+            y: input.mouse.y,
+        }
+    };
     lpPoint
-        .write(
-            &mut ctx.memory,
-            POINT {
-                x: mouse.x,
-                y: mouse.y,
-            },
-        )
+        .write(&mut ctx.memory, point.add(screen_origin()))
         .is_some()
 }
 
@@ -687,25 +704,17 @@ pub fn MapWindowPoints(
     lpPoints: Ptr<POINT>,
     cPoints: u32,
 ) -> i32 {
-    let state = state();
-    let window = state.window.borrow();
-    let window_origin = |hwnd: HWND| -> POINT {
+    let origin = |hwnd: HWND| -> Option<POINT> {
         if hwnd.is_null() {
-            return POINT::default();
+            return Some(POINT::default());
         }
-
-        let _window = window.as_ref().unwrap().borrow();
-        POINT {
-            x: 0,
-            y: 0,
-            // TODO: screen coordinates, need MSG.point to translate as well
-            // x: window.x,
-            // y: window.y,
-        }
+        window_origin(hwnd)
     };
 
-    let from = window_origin(hWndFrom);
-    let to = window_origin(hWndTo);
+    let (Some(from), Some(to)) = (origin(hWndFrom), origin(hWndTo)) else {
+        kernel32::SetLastError(ctx, 1400);
+        return 0;
+    };
     let delta = from.sub(to);
 
     let mut points = lpPoints;

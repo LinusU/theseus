@@ -1,6 +1,6 @@
 use runtime::Context;
 
-use super::HWND;
+use super::{HWND, window::window_origin};
 use crate::{POINT, Ptr, RECT};
 
 #[win32_derive::dllexport]
@@ -34,9 +34,29 @@ pub fn OffsetRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool 
 }
 
 #[win32_derive::dllexport]
-pub fn ClientToScreen(_ctx: &mut Context, _hWnd: HWND, _lpPoint: Ptr<POINT>) -> bool {
-    // The window's client area sits at the screen origin.
-    true
+pub fn ClientToScreen(ctx: &mut Context, hwnd: HWND, point: Ptr<POINT>) -> bool {
+    map_point(ctx, hwnd, point, POINT::add)
+}
+
+#[win32_derive::dllexport]
+pub fn ScreenToClient(ctx: &mut Context, hwnd: HWND, point: Ptr<POINT>) -> bool {
+    map_point(ctx, hwnd, point, POINT::sub)
+}
+
+fn map_point(
+    ctx: &mut Context,
+    hwnd: HWND,
+    out: Ptr<POINT>,
+    map: fn(&POINT, POINT) -> POINT,
+) -> bool {
+    let Some(origin) = window_origin(hwnd) else {
+        crate::kernel32::SetLastError(ctx, 1400);
+        return false;
+    };
+    let Some(point) = out.read(&ctx.memory) else {
+        return false;
+    };
+    out.write(&mut ctx.memory, map(&point, origin)).is_some()
 }
 
 #[win32_derive::dllexport]
