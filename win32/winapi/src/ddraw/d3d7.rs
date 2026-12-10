@@ -307,15 +307,28 @@ fn zbuffer_formats() -> Vec<DDPIXELFORMAT> {
     vec![z(16, 0x0000_FFFF), z(32, 0xFFFF_FFFF)]
 }
 
-/// Byte stride of a flexible-vertex-format vertex.
-fn vertex_size(fvf: u32) -> u32 {
-    let mut size = match fvf & 0x400E {
+fn position_size(fvf: u32) -> u32 {
+    match fvf & 0x400E {
         0x002 => 12,                                       // D3DFVF_XYZ
         0x004 => 16,                                       // D3DFVF_XYZRHW
         0x4002 => 16,                                      // D3DFVF_XYZW
         n @ (0x006..=0x00e) => 16 + ((n - 0x006) / 2) * 4, // D3DFVF_XYZB1..5
         _ => 12,
-    };
+    }
+}
+
+fn texcoord_count(fvf: u32) -> u32 {
+    ((fvf & 0x0F00) >> 8).min(8)
+}
+
+fn texcoord_size(fvf: u32, index: u32) -> u32 {
+    // Two-bit fields start at bit 16 and encode 2, 3, 4, or 1 floats.
+    4 * [2, 3, 4, 1][((fvf >> (16 + index * 2)) & 3) as usize]
+}
+
+/// Byte stride of a flexible-vertex-format vertex.
+fn vertex_size(fvf: u32) -> u32 {
+    let mut size = position_size(fvf);
     if fvf & 0x010 != 0 {
         size += 4 * 3; // D3DFVF_NORMAL
     }
@@ -328,11 +341,8 @@ fn vertex_size(fvf: u32) -> u32 {
     if fvf & 0x080 != 0 {
         size += 4; // D3DFVF_SPECULAR
     }
-    for i in 0..((fvf & 0x0F00) >> 8).min(8) {
-        // D3DFVF_TEXCOORDSIZE fields are two bits each starting at bit 16;
-        // the encoded value maps to {2, 3, 4, 1} floats.
-        let floats = [2, 3, 4, 1][((fvf >> (16 + i * 2)) & 3) as usize];
-        size += floats * 4;
+    for i in 0..texcoord_count(fvf) {
+        size += texcoord_size(fvf, i);
     }
     size
 }
@@ -1041,7 +1051,15 @@ pub mod IDirect3DDevice7 {
         count: u32,
         _flags: u32,
     ) -> DD {
-        renderer::draw(ctx, this, primitive, fvf, vertices, count, None)
+        renderer::draw(
+            ctx,
+            this,
+            primitive,
+            fvf,
+            renderer::Vertices::Interleaved(vertices),
+            count,
+            None,
+        )
     }
 
     #[win32_derive::dllexport]
@@ -1061,7 +1079,7 @@ pub mod IDirect3DDevice7 {
             this,
             primitive,
             fvf,
-            vertices,
+            renderer::Vertices::Interleaved(vertices),
             count,
             Some((indices, index_count)),
         )
@@ -1097,30 +1115,46 @@ pub mod IDirect3DDevice7 {
 
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveStrided(
-        _ctx: &mut Context,
-        _this: u32,
-        _dptPrimitiveType: u32,
-        _dwVertexTypeDesc: u32,
-        _lpVertexArray: u32,
-        _dwVertexCount: u32,
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        fvf: u32,
+        vertices: u32,
+        count: u32,
         _dwFlags: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        renderer::draw(
+            ctx,
+            this,
+            primitive,
+            fvf,
+            renderer::Vertices::Strided(vertices),
+            count,
+            None,
+        )
     }
 
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveStrided(
-        _ctx: &mut Context,
-        _this: u32,
-        _dptPrimitiveType: u32,
-        _dwVertexTypeDesc: u32,
-        _lpVertexArray: u32,
-        _dwVertexCount: u32,
-        _lpwIndices: u32,
-        _dwIndexCount: u32,
+        ctx: &mut Context,
+        this: u32,
+        primitive: u32,
+        fvf: u32,
+        vertices: u32,
+        count: u32,
+        indices: u32,
+        index_count: u32,
         _dwFlags: u32,
     ) -> DD {
-        DD::ERR_UNSUPPORTED
+        renderer::draw(
+            ctx,
+            this,
+            primitive,
+            fvf,
+            renderer::Vertices::Strided(vertices),
+            count,
+            Some((indices, index_count)),
+        )
     }
 
     #[win32_derive::dllexport]
@@ -1180,7 +1214,15 @@ pub mod IDirect3DDevice7 {
         }
         let fvf = buffer.desc.dwFVF;
         let address = buffer.data + start * vertex_size(fvf);
-        renderer::draw(ctx, this, primitive, fvf, address, count, indices)
+        renderer::draw(
+            ctx,
+            this,
+            primitive,
+            fvf,
+            renderer::Vertices::Interleaved(address),
+            count,
+            indices,
+        )
     }
 
     #[win32_derive::dllexport]

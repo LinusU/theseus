@@ -1,10 +1,13 @@
 //! Bridge Direct3D 7 state to the fixed-function wgpu renderer.
 
-use std::sync::{Mutex, OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{Mutex, OnceLock},
+};
 
 use runtime::{Context, Memory};
 
-use super::{DD, Device, d3d_state, vertex_size};
+use super::{DD, Device, d3d_state, position_size, texcoord_count, texcoord_size, vertex_size};
 use crate::ddraw::{Surface, Target, gpu, pack_color, state};
 
 struct BoundTarget {
@@ -192,12 +195,66 @@ pub(super) fn clear(
     })
 }
 
+pub(super) enum Vertices {
+    Interleaved(u32),
+    Strided(u32),
+}
+
+impl Vertices {
+    fn read<'a>(self, memory: &'a Memory, count: u32, fvf: u32) -> Option<Cow<'a, [u8]>> {
+        match self {
+            Self::Interleaved(address) => {
+                guest_bytes(memory, address, count, vertex_size(fvf)).map(Cow::Borrowed)
+            }
+            Self::Strided(_) if count == 0 => Some(Cow::Borrowed(&[])),
+            Self::Strided(address) => unpack_strided(memory, address, count, fvf).map(Cow::Owned),
+        }
+    }
+}
+
+fn unpack_strided(memory: &Memory, address: u32, count: u32, fvf: u32) -> Option<Vec<u8>> {
+    // D3DDRAWPRIMITIVESTRIDEDDATA has four fixed streams and eight texture
+    // coordinate streams. Each entry contains a 32-bit pointer and stride.
+    let streams = guest_bytes(memory, address, 12, 8)?;
+    let mut sizes = [0; 12];
+    sizes[0] = position_size(fvf);
+    sizes[1] = if fvf & 0x010 != 0 { 12 } else { 0 };
+    sizes[2] = if fvf & 0x040 != 0 { 4 } else { 0 };
+    sizes[3] = if fvf & 0x080 != 0 { 4 } else { 0 };
+    for i in 0..texcoord_count(fvf) {
+        sizes[4 + i as usize] = texcoord_size(fvf, i);
+    }
+    let stride = vertex_size(fvf);
+    let size = count.checked_mul(stride)? as usize;
+    if size > memory.bytes.len() {
+        return None;
+    }
+    let mut vertices = vec![0; size];
+    let mut offset = 0;
+    for (element, size) in streams.chunks_exact(8).zip(sizes) {
+        if size == 0 {
+            continue;
+        }
+        let address = int(element, 0);
+        let source_stride = int(element, 4);
+        let bytes = (count - 1).checked_mul(source_stride)?.checked_add(size)?;
+        let source = guest_bytes(memory, address, bytes, 1)?;
+        let size = size as usize;
+        for (index, vertex) in vertices.chunks_exact_mut(stride as usize).enumerate() {
+            let start = index * source_stride as usize;
+            vertex[offset..offset + size].copy_from_slice(&source[start..start + size]);
+        }
+        offset += size;
+    }
+    Some(vertices)
+}
+
 pub(super) fn draw(
     ctx: &mut Context,
     this: u32,
     primitive: u32,
     fvf: u32,
-    vertices: u32,
+    vertices: Vertices,
     count: u32,
     indices: Option<(u32, u32)>,
 ) -> DD {
@@ -212,8 +269,12 @@ pub(super) fn draw(
         let surface = surface.borrow();
         (surface.width, surface.height)
     };
+    if matches!(vertices, Vertices::Strided(_)) && fvf & 0x020 != 0 {
+        // The D3D7 strided descriptor has no stream for a point-size field.
+        return DD::ERR_UNSUPPORTED;
+    }
     let stride = vertex_size(fvf);
-    let Some(vertices) = guest_bytes(&ctx.memory, vertices, count, stride) else {
+    let Some(vertex_bytes) = vertices.read(&ctx.memory, count, fvf) else {
         return DD::ERR_INVALIDPARAMS;
     };
     let indices = if let Some((addr, count)) = indices {
@@ -278,7 +339,7 @@ pub(super) fn draw(
         fog_color: argb(rs(34, 0))[..3].try_into().unwrap(),
         ..Default::default()
     };
-    let Ok(decoded) = vertices
+    let Ok(decoded) = vertex_bytes
         .chunks_exact(stride as usize)
         .map(|bytes| {
             decode_vertex(bytes, fvf, device, width, height, template).ok_or(DD::ERR_UNSUPPORTED)
@@ -287,6 +348,7 @@ pub(super) fn draw(
     else {
         return DD::ERR_UNSUPPORTED;
     };
+    drop(vertex_bytes);
     let mut vertices = triangles
         .into_iter()
         .map(|index| decoded[index as usize])
