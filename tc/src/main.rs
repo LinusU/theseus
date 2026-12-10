@@ -76,6 +76,10 @@ struct Args {
     #[argh(option)]
     dll: Vec<String>,
 
+    /// path to a list of DLL!symbol imports to trap at runtime
+    #[argh(option)]
+    deferred_imports_file: Option<String>,
+
     /// path to runtime-loaded DOS executable
     #[argh(option)]
     load: Option<String>,
@@ -126,6 +130,14 @@ fn run() -> anyhow::Result<()> {
             anyhow::bail!("--dll requires a Windows executable");
         };
         tc::exe::link_dlls(&mut state.mem, exe, &args.dll)?;
+    }
+    if let Some(path) = &args.deferred_imports_file {
+        state.deferred_imports = std::fs::read_to_string(path)?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
     }
     state.init_imports();
     if let Some(load) = &args.load {

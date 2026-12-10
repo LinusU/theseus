@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::memory::Memory;
 
@@ -121,6 +121,7 @@ pub struct State {
     pub module: Module,
     pub mem: Memory,
     pub addr_info: HashMap<u32, AddrInfo>,
+    pub deferred_imports: HashSet<String>,
     pub blocks: HashMap<u32, Block>,
     pub report: gather::Report,
 }
@@ -131,6 +132,7 @@ impl Default for State {
             module: Module::DOS(DOSModule::default()),
             mem: Default::default(),
             addr_info: Default::default(),
+            deferred_imports: Default::default(),
             blocks: Default::default(),
             report: Default::default(),
         }
@@ -157,6 +159,7 @@ pub struct Block {
 pub enum BlockType {
     Instrs(Vec<Instr>),
     Stdcall(String),
+    DeferredImport(String),
     Extern(u32), // TODO: use ip instead
 }
 
@@ -171,6 +174,7 @@ impl Block {
                 IP::Seg(addr) => format!("x{:04x}_{:04x}", addr.seg, addr.ofs),
             },
             BlockType::Stdcall(func) => format!("{}_stdcall", func),
+            BlockType::DeferredImport(_) => unreachable!("deferred imports have a block name"),
             BlockType::Extern(ip) => format!("x{:x}", ip),
         }
     }

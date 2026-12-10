@@ -295,6 +295,13 @@ impl<'a> CodeGen<'a> {
 
                 self.line("}\n");
             }
+            BlockType::DeferredImport(name) => {
+                let message = format!("unimplemented Win32 import {name}");
+                self.line(format!(
+                    "pub fn {}(_ctx: &mut Context) -> Cont {{ panic!({message:?}) }}",
+                    block.name()
+                ));
+            }
             BlockType::Stdcall(_) | BlockType::Extern(_) => {
                 // no emit
             }

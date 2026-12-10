@@ -283,7 +283,11 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             // `jmp [addr]` for some constant addr
             if let Some(imp) = self.traverse.iat_refs.get(&addr) {
                 // `call [foo@IAT]` means `call foo`, the IAT is the pointer to the real function.
-                new_instr.hint = Some(format!("{}::{}_stdcall", imp.dll, imp.func));
+                new_instr.hint = self
+                    .traverse
+                    .blocks
+                    .get(&imp.addr)
+                    .map(|block| block.name());
             } else {
                 if addr as usize + 4 > self.traverse.mem.bytes.len() {
                     anyhow::bail!("jmp to invalid address");

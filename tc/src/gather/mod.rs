@@ -101,6 +101,7 @@ struct Traverse<'a> {
     module: &'a Module,
     mem: &'a Memory,
     addr_info: &'a HashMap<u32, AddrInfo>,
+    deferred_imports: &'a HashSet<String>,
 
     /// Address of IAT entry => function it refers to.
     iat_refs: HashMap<u32, &'a Import>,
@@ -119,6 +120,7 @@ impl<'a> Traverse<'a> {
             module: &state.module,
             mem: &state.mem,
             addr_info: &state.addr_info,
+            deferred_imports: &state.deferred_imports,
 
             iat_refs: Default::default(),
             queue: IPQueue::default(),
@@ -132,14 +134,19 @@ impl<'a> Traverse<'a> {
         if let Module::Windows(module) = self.module {
             for import in &module.imports {
                 if !import.data {
-                    let func = format!("{}::{}", import.dll, import.func);
-                    self.blocks.insert(
-                        import.addr,
+                    let name = format!("{}!{}", import.dll, import.func);
+                    let block = if self.deferred_imports.contains(&name) {
                         Block {
-                            name: None, // block.name() will use the stdcall name
-                            ty: BlockType::Stdcall(func),
-                        },
-                    );
+                            name: Some(format!("deferred_import_{:x}", import.addr)),
+                            ty: BlockType::DeferredImport(name),
+                        }
+                    } else {
+                        Block {
+                            name: None,
+                            ty: BlockType::Stdcall(format!("{}::{}", import.dll, import.func)),
+                        }
+                    };
+                    self.blocks.insert(import.addr, block);
                 }
                 self.iat_refs.insert(import.iat_addr, &import);
             }
