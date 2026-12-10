@@ -803,22 +803,32 @@ impl Gpu {
             let data = slice.get_mapped_range().ok()?;
             let row = target.padded_row as usize;
             let s = scale as usize;
-            let div = (s * s) as u32;
-            for y in 0..h as usize {
-                for x in 0..w as usize {
-                    let mut sum = [0u32; 4];
-                    for dy in 0..s {
-                        let base = (y * s + dy) * row + x * s * 4;
-                        for dx in 0..s {
-                            let p = &data[base + dx * 4..][..4];
-                            for c in 0..4 {
-                                sum[c] += p[c] as u32;
+            if s == 1 {
+                let bytes_per_row = w as usize * 4;
+                for (dest, source) in out
+                    .chunks_exact_mut(bytes_per_row)
+                    .zip(data.chunks_exact(row))
+                {
+                    dest.copy_from_slice(&source[..bytes_per_row]);
+                }
+            } else {
+                let div = (s * s) as u32;
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let mut sum = [0u32; 4];
+                        for dy in 0..s {
+                            let base = (y * s + dy) * row + x * s * 4;
+                            for dx in 0..s {
+                                let p = &data[base + dx * 4..][..4];
+                                for c in 0..4 {
+                                    sum[c] += p[c] as u32;
+                                }
                             }
                         }
-                    }
-                    let o = (y * w as usize + x) * 4;
-                    for c in 0..4 {
-                        out[o + c] = ((sum[c] + div / 2) / div) as u8;
+                        let o = (y * w as usize + x) * 4;
+                        for c in 0..4 {
+                            out[o + c] = ((sum[c] + div / 2) / div) as u8;
+                        }
                     }
                 }
             }
