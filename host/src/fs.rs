@@ -58,6 +58,11 @@ pub struct FileInfo {
     pub created: Option<std::time::SystemTime>,
     pub accessed: Option<std::time::SystemTime>,
     pub modified: Option<std::time::SystemTime>,
+    pub is_directory: bool,
+    pub read_only: bool,
+    pub volume: u32,
+    pub links: u32,
+    pub file_index: u64,
 }
 
 /// One entry of a directory listing.
@@ -85,11 +90,27 @@ mod imp {
     impl File {
         pub fn info(&self) -> Result<FileInfo> {
             let metadata = self.0.metadata()?;
+            #[cfg(unix)]
+            let (volume, links, file_index) = {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    metadata.dev() as u32,
+                    metadata.nlink() as u32,
+                    metadata.ino(),
+                )
+            };
+            #[cfg(not(unix))]
+            let (volume, links, file_index) = (0, 1, 0);
             Ok(FileInfo {
                 length: metadata.len(),
                 created: metadata.created().ok(),
                 accessed: metadata.accessed().ok(),
                 modified: metadata.modified().ok(),
+                is_directory: metadata.is_dir(),
+                read_only: metadata.permissions().readonly(),
+                volume,
+                links,
+                file_index,
             })
         }
 
@@ -239,6 +260,11 @@ mod imp {
                 created: None,
                 accessed: None,
                 modified: None,
+                is_directory: false,
+                read_only: false,
+                volume: 0,
+                links: 1,
+                file_index: 0,
             })
         }
 

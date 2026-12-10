@@ -36,6 +36,7 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_READONLY: u32 = 1;
 
 /// The host directory that maps to the root of the C: drive: the process's
 /// initial current directory. Captured on first use, before any chdir.
@@ -355,6 +356,50 @@ pub fn GetFileTime(
         }
     }
     true
+}
+
+#[win32_derive::dllexport]
+pub fn GetFileInformationByHandle(
+    ctx: &mut Context,
+    file: crate::HANDLE,
+    output: Ptr<[u32; 13]>,
+) -> bool {
+    if output.addr == 0 {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let Some(info) = file_info(ctx, file) else {
+        return false;
+    };
+    let mut attributes = 0;
+    if info.is_directory {
+        attributes |= FILE_ATTRIBUTE_DIRECTORY;
+    }
+    if info.read_only {
+        attributes |= FILE_ATTRIBUTE_READONLY;
+    }
+    let [created, accessed, modified] = [info.created, info.accessed, info.modified]
+        .map(|time| time.map_or(0, super::time::filetime_from_host));
+    let fields = [
+        if attributes == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            attributes
+        },
+        created as u32,
+        (created >> 32) as u32,
+        accessed as u32,
+        (accessed >> 32) as u32,
+        modified as u32,
+        (modified >> 32) as u32,
+        info.volume,
+        (info.length >> 32) as u32,
+        info.length as u32,
+        info.links,
+        (info.file_index >> 32) as u32,
+        info.file_index as u32,
+    ];
+    output.write(&mut ctx.memory, fields).is_some()
 }
 
 #[win32_derive::dllexport]
