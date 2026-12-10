@@ -200,111 +200,256 @@ pub fn LCMapStringW(
     len as i32
 }
 
+const CP1252: [u16; 128] = [
+    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x008d, 0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178, 0x00a0, 0x00a1, 0x00a2, 0x00a3,
+    0x00a4, 0x00a5, 0x00a6, 0x00a7, 0x00a8, 0x00a9, 0x00aa, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x00af,
+    0x00b0, 0x00b1, 0x00b2, 0x00b3, 0x00b4, 0x00b5, 0x00b6, 0x00b7, 0x00b8, 0x00b9, 0x00ba, 0x00bb,
+    0x00bc, 0x00bd, 0x00be, 0x00bf, 0x00c0, 0x00c1, 0x00c2, 0x00c3, 0x00c4, 0x00c5, 0x00c6, 0x00c7,
+    0x00c8, 0x00c9, 0x00ca, 0x00cb, 0x00cc, 0x00cd, 0x00ce, 0x00cf, 0x00d0, 0x00d1, 0x00d2, 0x00d3,
+    0x00d4, 0x00d5, 0x00d6, 0x00d7, 0x00d8, 0x00d9, 0x00da, 0x00db, 0x00dc, 0x00dd, 0x00de, 0x00df,
+    0x00e0, 0x00e1, 0x00e2, 0x00e3, 0x00e4, 0x00e5, 0x00e6, 0x00e7, 0x00e8, 0x00e9, 0x00ea, 0x00eb,
+    0x00ec, 0x00ed, 0x00ee, 0x00ef, 0x00f0, 0x00f1, 0x00f2, 0x00f3, 0x00f4, 0x00f5, 0x00f6, 0x00f7,
+    0x00f8, 0x00f9, 0x00fa, 0x00fb, 0x00fc, 0x00fd, 0x00fe, 0x00ff,
+];
+
+const CP437: [u16; 128] = [
+    0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7, 0x00ea, 0x00eb, 0x00e8, 0x00ef,
+    0x00ee, 0x00ec, 0x00c4, 0x00c5, 0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9,
+    0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192, 0x00e1, 0x00ed, 0x00f3, 0x00fa,
+    0x00f1, 0x00d1, 0x00aa, 0x00ba, 0x00bf, 0x2310, 0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557,
+    0x255d, 0x255c, 0x255b, 0x2510, 0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f,
+    0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567, 0x2568, 0x2564, 0x2565, 0x2559,
+    0x2558, 0x2552, 0x2553, 0x256b, 0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580,
+    0x03b1, 0x00df, 0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4, 0x03a6, 0x0398, 0x03a9, 0x03b4,
+    0x221e, 0x03c6, 0x03b5, 0x2229, 0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248,
+    0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0,
+];
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+const CP_UTF8: u32 = 65001;
+
+fn single_byte_table(code_page: u32) -> Option<&'static [u16; 128]> {
+    match code_page {
+        0 | 3 | 1252 => Some(&CP1252), // ACP and THREAD_ACP
+        1 | 437 => Some(&CP437),       // OEMCP
+        _ => None,
+    }
+}
+
+fn conversion_error(ctx: &mut Context, error: u32) -> i32 {
+    super::SetLastError(ctx, error);
+    0
+}
+
 #[win32_derive::dllexport]
 pub fn MultiByteToWideChar(
-    _ctx: &mut Context,
-    _CodePage: u32,
-    _dwFlags: u32, /* MULTI_BYTE_TO_WIDE_CHAR_FLAGS */
-    _lpMultiByteStr: Ptr<u8>,
-    _cbMultiByte: i32,
-    _lpWideCharStr: Ptr<u16>,
-    _cchWideChar: i32,
+    ctx: &mut Context,
+    code_page: u32,
+    flags: u32,
+    source: Ptr<u8>,
+    source_len: i32,
+    dest: Ptr<u16>,
+    dest_len: i32,
 ) -> i32 {
-    0
-    /*
-    match CodePage {
-        Err(value) => unimplemented!("MultiByteToWideChar code page {value}"),
-        _ => {} // treat all others as ansi for now
+    if source.addr < 0x1000 || source_len == 0 || source_len < -1 || dest_len < 0 {
+        return conversion_error(ctx, ERROR_INVALID_PARAMETER);
     }
-    // TODO: obey dwFlags
-    dwFlags.unwrap();
-
-    let src_addr = lpMultiByteStr;
-    let src_len = match cbMultiByte {
-        0 => return 0,                                     // TODO: invalid param
-        -1 => sys.mem().slicez(src_addr).len() as u32 + 1, // include nul
-        len => len as u32,
+    let source_len = if source_len == -1 {
+        ctx.memory.read_cstr(source.addr).len() + 1
+    } else {
+        source_len as usize
     };
-
-    let dst = &mut lpWideCharStr;
-    if let Some(buf) = dst {
-        if buf.len() == 0 {
-            *dst = None;
+    let Some(source) = ctx
+        .memory
+        .bytes
+        .get(source.addr as usize..)
+        .and_then(|b| b.get(..source_len))
+    else {
+        return conversion_error(ctx, ERROR_INVALID_PARAMETER);
+    };
+    let words: Vec<u16> = if code_page == CP_UTF8 {
+        if flags & 8 != 0 && std::str::from_utf8(source).is_err() {
+            return conversion_error(ctx, ERROR_NO_UNICODE_TRANSLATION);
         }
-    }
-
-    // TODO: reuse the conversion in winapi/string.rs.
-    match dst {
-        None => src_len,
-        Some(dst) => {
-            let src = sys.mem().sub32(src_addr, src_len);
-            let mut len = 0;
-            for &c in src {
-                if c > 0x7f {
-                    unimplemented!("unicode");
+        String::from_utf8_lossy(source).encode_utf16().collect()
+    } else if let Some(table) = single_byte_table(code_page) {
+        source
+            .iter()
+            .map(|&byte| {
+                if byte < 128 {
+                    u16::from(byte)
+                } else {
+                    table[(byte - 128) as usize]
                 }
-                dst.put_pod(len, c as u16);
-                len += 1;
-            }
-            len
-        }
+            })
+            .collect()
+    } else {
+        return conversion_error(ctx, ERROR_INVALID_PARAMETER);
+    };
+    if dest_len == 0 {
+        return words.len() as i32;
     }
-    */
+    if (dest_len as usize) < words.len() {
+        return conversion_error(ctx, ERROR_INSUFFICIENT_BUFFER);
+    }
+    if dest.addr < 0x1000 || dest.addr as usize + words.len() * 2 > ctx.memory.bytes.len() {
+        return conversion_error(ctx, ERROR_INVALID_PARAMETER);
+    }
+    for (i, &word) in words.iter().enumerate() {
+        ctx.memory.write(dest.addr + i as u32 * 2, word);
+    }
+    words.len() as i32
 }
 
 #[win32_derive::dllexport]
 pub fn WideCharToMultiByte(
-    _ctx: &mut Context,
-    _CodePage: u32,
-    _dwFlags: u32,
-    _lpWideCharStr: Ptr<u16>,
-    _cchWideChar: i32,
-    _lpMultiByteStr: Ptr<u8>,
-    _cbMultiByte: i32,
-    _lpDefaultChar: Ptr<u8>,
-    _lpUsedDefaultChar: Ptr<bool>,
+    ctx: &mut Context,
+    code_page: u32,
+    flags: u32,
+    source: Ptr<u16>,
+    source_len: i32,
+    dest: Ptr<u8>,
+    dest_len: i32,
+    default_char: Ptr<u8>,
+    used_default: Ptr<u32>,
 ) -> i32 {
-    0
-    /*
-    match CodePage {
-        Err(value) => unimplemented!("WideCharToMultiByte code page {value}"),
-        _ => {} // treat all others as ansi for now
+    if source.addr < 0x1000 || source_len == 0 || source_len < -1 || dest_len < 0 {
+        return conversion_error(ctx, ERROR_INVALID_PARAMETER);
     }
-    dwFlags.unwrap();
-
-    let src = {
-        let len = match cchWideChar {
-            0 => todo!(),
-            -1 => strlen16(sys.mem().slice(lpWideCharStr..)) + 1, // include nul
-            len => len as usize,
-        };
-        sys.mem().sub32(lpWideCharStr, len as u32 * 2)
-    };
-
-    let dst = if cbMultiByte > 0 {
-        sys.mem().sub32_mut(lpMultiByteStr, cbMultiByte as u32)
+    let words = if source_len == -1 {
+        let mut words = ctx.memory.read_wstr(source.addr).into_vec();
+        words.push(0);
+        words
     } else {
-        &mut []
+        let Some(source) = ctx
+            .memory
+            .bytes
+            .get(source.addr as usize..)
+            .and_then(|b| b.get(..source_len as usize * 2))
+        else {
+            return conversion_error(ctx, ERROR_INVALID_PARAMETER);
+        };
+        source
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
     };
-
-    for (i, c) in src.into_iter_pod::<u16>().enumerate() {
-        if c > 0x7f {
-            unimplemented!("unicode");
+    let mut substituted = false;
+    let bytes = if code_page == CP_UTF8 {
+        if default_char.addr != 0 || used_default.addr != 0 {
+            return conversion_error(ctx, ERROR_INVALID_PARAMETER);
         }
-        if i < dst.len() {
-            dst[i] = c as u8;
+        match String::from_utf16(&words) {
+            Ok(text) => text.into_bytes(),
+            Err(_) if flags & 0x80 != 0 => {
+                return conversion_error(ctx, ERROR_NO_UNICODE_TRANSLATION);
+            }
+            Err(_) => String::from_utf16_lossy(&words).into_bytes(),
         }
+    } else if let Some(table) = single_byte_table(code_page) {
+        let default = if default_char.addr == 0 {
+            b'?'
+        } else {
+            ctx.memory.read(default_char.addr)
+        };
+        char::decode_utf16(words)
+            .map(|value| {
+                let byte = value.ok().and_then(|c| {
+                    if c.is_ascii() {
+                        Some(c as u8)
+                    } else {
+                        table
+                            .iter()
+                            .position(|&word| u32::from(word) == u32::from(c))
+                            .map(|index| index as u8 + 128)
+                    }
+                });
+                byte.unwrap_or_else(|| {
+                    substituted = true;
+                    default
+                })
+            })
+            .collect()
+    } else {
+        return conversion_error(ctx, ERROR_INVALID_PARAMETER);
+    };
+    if dest_len != 0 {
+        if (dest_len as usize) < bytes.len() {
+            return conversion_error(ctx, ERROR_INSUFFICIENT_BUFFER);
+        }
+        if dest.addr < 0x1000 || dest.addr as usize + bytes.len() > ctx.memory.bytes.len() {
+            return conversion_error(ctx, ERROR_INVALID_PARAMETER);
+        }
+        ctx.memory[dest.addr..][..bytes.len()].copy_from_slice(&bytes);
     }
-
-    if let Some(used) = lpUsedDefaultChar {
-        *used = 0;
+    if used_default.addr != 0 {
+        used_default.write(&mut ctx.memory, u32::from(substituted));
     }
-
-    src.len() as u32 / 2
-    */
+    bytes.len() as i32
 }
 
 #[win32_derive::dllexport]
 pub fn GetOEMCP(_ctx: &mut Context) -> u32 {
-    todo!()
+    437
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_windows_1252_with_the_terminator() {
+        let mut ctx = Context {
+            cpu: Default::default(),
+            thread_handle: 0,
+            thread_id: 1,
+            memory: runtime::Memory::leak_new(0x4000),
+            blocks: &[],
+            cache: Default::default(),
+            recent: [Context::return_from_x86; 4],
+        };
+        ctx.memory[0x1000..][..3].copy_from_slice(&[b'a', 0x80, 0]);
+        assert_eq!(
+            MultiByteToWideChar(&mut ctx, 1252, 0, Ptr::new(0x1000), -1, Ptr::new(0x2000), 3),
+            3
+        );
+        assert_eq!(
+            ctx.memory.read::<[u16; 3]>(0x2000),
+            [b'a' as u16, 0x20ac, 0]
+        );
+        assert_eq!(
+            WideCharToMultiByte(
+                &mut ctx,
+                0,
+                0,
+                Ptr::new(0x2000),
+                -1,
+                Ptr::new(0),
+                0,
+                Ptr::new(0),
+                Ptr::new(0)
+            ),
+            3
+        );
+        assert_eq!(
+            WideCharToMultiByte(
+                &mut ctx,
+                0,
+                0,
+                Ptr::new(0x2000),
+                -1,
+                Ptr::new(0x3000),
+                3,
+                Ptr::new(0),
+                Ptr::new(0)
+            ),
+            3
+        );
+        assert_eq!(ctx.memory.read::<[u8; 3]>(0x3000), [b'a', 0x80, 0]);
+    }
 }
