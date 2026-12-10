@@ -17,11 +17,6 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
 }
 
 #[win32_derive::dllexport]
-pub fn ShowCursor(_ctx: &mut Context, bShow: bool) -> i32 {
-    if bShow { stub!(1) } else { stub!(0) }
-}
-
-#[win32_derive::dllexport]
 pub fn ReleaseCapture(_ctx: &mut Context) -> bool {
     stub!(true)
 }

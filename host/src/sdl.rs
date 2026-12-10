@@ -39,6 +39,17 @@ impl Host {
             main_thread: SingleThreader::new(MainThread::new(headless)),
         }
     }
+
+    pub fn set_cursor_visible(&self, visible: bool) {
+        unsafe extern "C" fn show(_: *mut std::ffi::c_void) {
+            unsafe { sdl::mouse::SDL_ShowCursor() };
+        }
+        unsafe extern "C" fn hide(_: *mut std::ffi::c_void) {
+            unsafe { sdl::mouse::SDL_HideCursor() };
+        }
+        let callback = if visible { show } else { hide };
+        unsafe { sdl::init::SDL_RunOnMainThread(Some(callback), std::ptr::null_mut(), false) };
+    }
 }
 
 fn mouse_buttons_from_sdl(state: sdl::mouse::SDL_MouseButtonFlags) -> host::MouseButton {

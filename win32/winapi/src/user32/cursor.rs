@@ -4,7 +4,7 @@
 use runtime::Context;
 
 use super::{HCURSOR, HINSTANCE, state};
-use crate::{Ptr, handle::Handles, kernel32};
+use crate::{HANDLE, Ptr, handle::Handles, kernel32};
 
 /// The IDC_* ids that LoadCursor(NULL, ...) accepts.
 const SYSTEM_CURSORS: &[u32] = &[
@@ -61,9 +61,23 @@ pub enum Cursor {
 #[derive(Default)]
 pub struct Cursors {
     handles: Handles<Cursor>,
+    current: Option<HCURSOR>,
+    show_count: i32,
 }
 
 impl Cursors {
+    fn visible(&self) -> bool {
+        self.show_count >= 0 && self.current != Some(0)
+    }
+
+    fn update_visibility(&self, was_visible: bool) {
+        let visible = self.visible();
+        if visible != was_visible {
+            #[cfg(not(target_family = "wasm"))]
+            host::host().set_cursor_visible(visible);
+        }
+    }
+
     /// LoadCursor hands out one shared handle per cursor, however often it's
     /// asked for it.
     fn shared(&mut self, cursor: Cursor) -> HCURSOR {
@@ -141,4 +155,30 @@ pub fn CreateCursor(
         .handles
         .add(Cursor::Created)
         .to_raw()
+}
+
+#[win32_derive::dllexport]
+pub fn SetCursor(_ctx: &mut Context, cursor: HCURSOR) -> HCURSOR {
+    let mut cursors = state().cursors.borrow_mut();
+    if cursor != 0 && cursors.handles.get(HANDLE::from_raw(cursor)).is_none() {
+        return 0;
+    }
+    let visible = cursors.visible();
+    let previous = cursors.current.replace(cursor).unwrap_or_default();
+    cursors.update_visibility(visible);
+    previous
+}
+
+#[win32_derive::dllexport]
+pub fn GetCursor(_ctx: &mut Context) -> HCURSOR {
+    state().cursors.borrow().current.unwrap_or_default()
+}
+
+#[win32_derive::dllexport]
+pub fn ShowCursor(_ctx: &mut Context, show: bool) -> i32 {
+    let mut cursors = state().cursors.borrow_mut();
+    let visible = cursors.visible();
+    cursors.show_count = cursors.show_count.saturating_add(if show { 1 } else { -1 });
+    cursors.update_visibility(visible);
+    cursors.show_count
 }
