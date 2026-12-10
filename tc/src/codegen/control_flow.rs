@@ -34,6 +34,7 @@ impl<'a> CodeGen<'a> {
                 // If it's like `jmp [someaddr]` where someaddr is in the IAT, resolve it directly.
                 // (Note that `call [someaddr@IAT]` is generated as a direct function call.)
                 if let Some(func) = &instr.hint {
+                    self.add_reference(func);
                     return (None, None, format!("Cont({func})"));
                 }
 
@@ -88,6 +89,7 @@ impl<'a> CodeGen<'a> {
             }
             Call => {
                 if let Some(func) = &instr.hint {
+                    self.add_reference(func);
                     self.line(format!(
                         "ctx.call_builtin({:#x}, {func});",
                         instr.next_ip().local()
