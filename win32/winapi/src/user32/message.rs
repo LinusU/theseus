@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::LazyLock};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    rc::Rc,
+    sync::{LazyLock, Mutex},
+};
 
 use runtime::Context;
 
@@ -15,6 +20,37 @@ static LOG_MESSAGES: LazyLock<bool> =
 
 pub type WPARAM = u32;
 pub type LPARAM = u32;
+
+static REGISTERED_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn register_window_message(ctx: &mut Context, name: String) -> u32 {
+    if name.is_empty() || name.encode_utf16().count() > 255 {
+        crate::kernel32::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let mut messages = REGISTERED_MESSAGES.lock().unwrap();
+    if let Some(index) = messages.iter().position(|registered| registered == &name) {
+        return 0xc000 + index as u32;
+    }
+    if messages.len() == 0x4000 {
+        crate::kernel32::SetLastError(ctx, 8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
+    messages.push(name);
+    0xbfff + messages.len() as u32
+}
+
+#[win32_derive::dllexport]
+pub fn RegisterWindowMessageA(ctx: &mut Context, name: Ptr<u8>) -> u32 {
+    let name = (name.addr != 0).then(|| ctx.memory.read_str(name.addr));
+    register_window_message(ctx, name.unwrap_or_default())
+}
+
+#[win32_derive::dllexport]
+pub fn RegisterWindowMessageW(ctx: &mut Context, name: Ptr<u16>) -> u32 {
+    let name = (name.addr != 0).then(|| ctx.memory.read_wstr(name.addr).to_string_lossy());
+    register_window_message(ctx, name.unwrap_or_default())
+}
 
 #[derive(win32_derive::ABIEnum, Debug)]
 pub enum WM {
