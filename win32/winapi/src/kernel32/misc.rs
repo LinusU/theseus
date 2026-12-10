@@ -129,6 +129,16 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
 }
 
 #[win32_derive::dllexport]
+pub fn SetErrorMode(_ctx: &mut Context, mode: u32) -> u32 {
+    std::mem::replace(&mut lock().error_mode, mode)
+}
+
+#[win32_derive::dllexport]
+pub fn SetUnhandledExceptionFilter(_ctx: &mut Context, filter: Ptr<()>) -> u32 {
+    std::mem::replace(&mut lock().exception_filter, filter.addr)
+}
+
+#[win32_derive::dllexport]
 pub fn UnhandledExceptionFilter(_ctx: &mut Context, _ExceptionInfo: Ptr<()>) -> i32 {
     // "The process is being debugged, so the exception should be passed (as second chance) to the application's debugger."
     0 // EXCEPTION_CONTINUE_SEARCH

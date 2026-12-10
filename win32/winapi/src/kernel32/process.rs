@@ -73,44 +73,117 @@ pub fn GetCommandLineA(_ctx: &mut Context) -> u32 {
     lock().command_line.command_line_8
 }
 
-fn align_to_4(x: usize) -> usize {
-    (x + 4 - 1) & !(4 - 1)
+#[win32_derive::dllexport]
+pub fn GetCommandLineW(_ctx: &mut Context) -> u32 {
+    lock().command_line.command_line_16
+}
+
+fn command_line_argument(line: &mut String, argument: &str) {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        line.push_str(argument);
+        return;
+    }
+    line.push('"');
+    let mut backslashes = 0;
+    for ch in argument.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if ch == '"' {
+            backslashes = backslashes * 2 + 1;
+        }
+        line.extend(std::iter::repeat_n('\\', backslashes));
+        line.push(ch);
+        backslashes = 0;
+    }
+    line.extend(std::iter::repeat_n('\\', backslashes * 2));
+    line.push('"');
+}
+
+fn launch_parameters() -> (String, String) {
+    #[cfg(not(target_family = "wasm"))]
+    let (path, args) = {
+        let path = std::env::var("THESEUS_GUEST_EXE").unwrap_or_else(|_| {
+            let name = std::env::current_exe()
+                .ok()
+                .and_then(|path| {
+                    path.file_stem()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "guest".into());
+            format!("C:\\{name}.exe")
+        });
+        (path, std::env::args_os().skip(1))
+    };
+    #[cfg(target_family = "wasm")]
+    let (path, args) = (
+        String::from("C:\\guest.exe"),
+        std::iter::empty::<std::ffi::OsString>(),
+    );
+
+    let mut command_line = String::new();
+    command_line_argument(&mut command_line, &path);
+    for argument in args {
+        command_line.push(' ');
+        command_line_argument(&mut command_line, &argument.to_string_lossy());
+    }
+    (path, command_line)
+}
+
+fn write_unicode_string(
+    ctx: &mut Context,
+    mappings: &mut runtime::Mappings,
+    value: &str,
+) -> UNICODE_STRING {
+    // UNICODE_STRING lengths are byte counts stored in 16 bits.
+    let value: Vec<_> = value.encode_utf16().take(32_766).chain([0]).collect();
+    let size = (value.len() * 2) as u16;
+    let buffer = mappings.alloc("process Unicode string".into(), u32::from(size));
+    for (i, code_unit) in value.into_iter().enumerate() {
+        ctx.memory.write(buffer + i as u32 * 2, code_unit);
+    }
+    UNICODE_STRING {
+        Length: size - 2,
+        MaximumLength: size,
+        Buffer: buffer,
+    }
 }
 
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
-        let process_data_addr = self.mappings.alloc("process data".into(), 0x1000);
-
-        let origin = ctx.memory.as_ptr() as usize;
-        let buf = &mut ctx.memory[process_data_addr..][..0x1000];
-
-        let command_line = "TODO\0";
-
-        let len = align_to_4(command_line.len());
-        let (command_line_16, buf) = buf.split_at_mut(len * 2);
-        let (command_line_8, buf) = buf.split_at_mut(len);
-        let command_line_16: &mut [u16] = <[u16]>::mut_from_bytes(command_line_16).unwrap();
-        for (i, c) in command_line.bytes().enumerate() {
-            command_line_8[i] = c;
-            command_line_16[i] = c as u16;
-        }
+        let (image_path, command_line) = launch_parameters();
+        let image_path_name = write_unicode_string(ctx, &mut self.mappings, &image_path);
+        let command_line_w = write_unicode_string(ctx, &mut self.mappings, &command_line);
+        let command_line_a = self
+            .mappings
+            .alloc("process command line".into(), command_line.len() as u32 + 1);
+        ctx.memory[command_line_a..][..command_line.len()].copy_from_slice(command_line.as_bytes());
+        ctx.memory
+            .write(command_line_a + command_line.len() as u32, 0u8);
         self.command_line = CommandLine {
-            command_line_8: (command_line_8.as_ptr() as usize - origin) as u32,
-            command_line_16: (command_line_16.as_ptr() as usize - origin) as u32,
+            command_line_8: command_line_a,
+            command_line_16: command_line_w.Buffer,
         };
+        self.image_path = image_path;
 
-        let env = "\0\0";
-        let len = align_to_4(env.len() * 2);
-        let (env, buf) = buf.split_at_mut(len);
-        env.fill(0);
-        self.environ.set((env.as_ptr() as usize - origin) as u32);
+        let process_data_addr = self.mappings.alloc("process data".into(), 0x1000);
+        self.environ.set(process_data_addr);
+        ctx.memory[process_data_addr..][..4].fill(0);
 
-        let (params, buf) = RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap();
+        let params_addr = process_data_addr + 4;
+        let params_len = std::mem::size_of::<RTL_USER_PROCESS_PARAMETERS>() as u32;
+        let (params, _) =
+            RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(&mut ctx.memory[params_addr..]).unwrap();
         params.hStdOutput = 0xF11E_0002;
         params.hStdError = 0xF11E_0003;
+        params.ImagePathName = image_path_name;
+        params.CommandLine = command_line_w;
 
-        let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
-        peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
+        let peb_addr = params_addr + params_len;
+        let (peb, _) = PEB::mut_from_prefix(&mut ctx.memory[peb_addr..]).unwrap();
+        peb.ImageBaseAddress = self.image_base;
+        peb.ProcessParameters = params_addr;
 
         // Games of this era load whole asset archives into the process heap,
         // so give it room; the address space is ours to spend.
@@ -120,7 +193,6 @@ impl kernel32::State {
         peb.ProcessHeap = process_heap.addr;
         self.process_heap = process_heap;
 
-        let peb_addr = (peb as *const _ as usize - origin) as u32;
         self.init_thread(ctx, peb_addr);
     }
 }
@@ -165,4 +237,25 @@ pub fn SetPriorityClass(
     _dwPriorityClass: u32, /* PROCESS_CREATION_FLAGS */
 ) -> bool {
     stub!(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_line_argument;
+
+    #[test]
+    fn command_line_preserves_quoted_arguments() {
+        let mut line = String::new();
+        command_line_argument(&mut line, r"C:\Program Files\guest.exe");
+        line.push(' ');
+        command_line_argument(&mut line, "");
+        line.push(' ');
+        command_line_argument(&mut line, r#"say "hello""#);
+        line.push(' ');
+        command_line_argument(&mut line, r"folder name\");
+        assert_eq!(
+            line,
+            r#""C:\Program Files\guest.exe" "" "say \"hello\"" "folder name\\""#
+        );
+    }
 }

@@ -1,6 +1,9 @@
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{
+    Ptr,
+    kernel32::{SetLastError, lock},
+};
 
 pub type HMODULE = u32;
 
@@ -17,6 +20,10 @@ pub trait DLLs: Send {
 
     fn load_library(&mut self, filename: &str) -> HMODULE;
     fn module_handle(&self, dll: &str) -> Option<HMODULE>;
+
+    fn module_name(&self, _handle: HMODULE) -> Option<&str> {
+        None
+    }
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
 }
 
@@ -77,6 +84,13 @@ impl DLLs for Exports {
         Some(*handle)
     }
 
+    fn module_name(&self, handle: HMODULE) -> Option<&str> {
+        self.modules
+            .iter()
+            .find(|(_, candidate)| *candidate == handle)
+            .map(|(name, _)| name.as_str())
+    }
+
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {
         let Some((module, _)) = self.modules.iter().find(|(_, handle)| *handle == hmodule) else {
             return 0;
@@ -108,17 +122,80 @@ pub fn register_export(dll: &str, func: &str, addr: u32) {
     lock().dlls.register_export(dll, func, addr);
 }
 
+fn module_path(module: HMODULE) -> Option<String> {
+    let state = lock();
+    if module == 0 || module == state.image_base {
+        return Some(state.image_path.clone());
+    }
+    state
+        .dlls
+        .module_name(module)
+        .map(|name| format!("C:\\{name}.dll"))
+}
+
+fn write_module_path<T: zerocopy::IntoBytes + zerocopy::Immutable + Default + Copy>(
+    ctx: &mut Context,
+    filename: Ptr<T>,
+    capacity: u32,
+    path: &[T],
+) -> u32 {
+    if capacity == 0 {
+        SetLastError(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    let length = path.len().min(capacity as usize - 1);
+    let stride = std::mem::size_of::<T>();
+    let addr = filename.addr as usize;
+    if addr < 0x1000
+        || addr
+            .checked_add((length + 1) * stride)
+            .is_none_or(|end| end > ctx.memory.bytes.len())
+    {
+        SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    for (index, value) in path[..length]
+        .iter()
+        .copied()
+        .chain([T::default()])
+        .enumerate()
+    {
+        ctx.memory.write((addr + index * stride) as u32, value);
+    }
+    if length != path.len() {
+        SetLastError(ctx, 122);
+        return capacity;
+    }
+    length as u32
+}
+
 #[win32_derive::dllexport]
 pub fn GetModuleFileNameA(
-    _ctx: &mut Context,
-    _hModule: HMODULE,
-    _lpFilename: Ptr<u8>,
-    _nSize: u32,
+    ctx: &mut Context,
+    module: HMODULE,
+    filename: Ptr<u8>,
+    capacity: u32,
 ) -> u32 {
-    /*
-    get_module_file_name(sys, hModule, &mut EncoderAnsi::new(&mut filename))
-    */
-    stub!(0)
+    let Some(path) = module_path(module) else {
+        SetLastError(ctx, 126); // ERROR_MOD_NOT_FOUND
+        return 0;
+    };
+    write_module_path(ctx, filename, capacity, path.as_bytes())
+}
+
+#[win32_derive::dllexport]
+pub fn GetModuleFileNameW(
+    ctx: &mut Context,
+    module: HMODULE,
+    filename: Ptr<u16>,
+    capacity: u32,
+) -> u32 {
+    let Some(path) = module_path(module) else {
+        SetLastError(ctx, 126); // ERROR_MOD_NOT_FOUND
+        return 0;
+    };
+    let path: Vec<_> = path.encode_utf16().collect();
+    write_module_path(ctx, filename, capacity, &path)
 }
 
 #[win32_derive::dllexport]
