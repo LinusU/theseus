@@ -127,6 +127,20 @@ pub fn HeapDestroy(_ctx: &mut Context, handle: HANDLE) -> bool {
 }
 
 #[win32_derive::dllexport]
+pub fn HeapValidate(ctx: &mut Context, handle: HANDLE, _flags: u32, address: Ptr<()>) -> bool {
+    let state = lock();
+    if address.addr != 0 || (handle != 0 && handle == state.process_heap.addr) {
+        return find_heap(&state, handle, address.addr)
+            .is_some_and(|heap| heap.validate(&ctx.memory, address.addr));
+    }
+    state.heaps.get(&handle).is_some_and(|heap| {
+        heap.segments
+            .iter()
+            .all(|segment| segment.validate(&ctx.memory, 0))
+    })
+}
+
+#[win32_derive::dllexport]
 pub fn HeapSize(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: Ptr<()>) -> u32 {
     if dwFlags != 0 {
         log::warn!("HeapSize flags {dwFlags:x}");

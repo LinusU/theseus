@@ -97,6 +97,44 @@ impl Heap {
         (address.checked_add(size)? <= self.range().end).then_some(size)
     }
 
+    pub fn validate(&self, mem: &Memory, address: u32) -> bool {
+        if address != 0 && !self.contains(address) {
+            return false;
+        }
+        let range = self.range();
+        let free = self.freelist.borrow();
+        let mut holes = free.nodes.iter().peekable();
+        let mut header = range.start;
+        while header < range.end {
+            if holes.peek().is_some_and(|hole| hole.addr == header) {
+                header += holes.next().unwrap().size;
+                continue;
+            }
+            let limit = holes.peek().map_or(range.end, |hole| hole.addr);
+            let Some(end) = header.checked_add(4).filter(|&end| end <= limit) else {
+                return false;
+            };
+            let Some(bytes) = mem.bytes.get(header as usize..end as usize) else {
+                return false;
+            };
+            let size = u32::from_le_bytes(bytes.try_into().unwrap());
+            let Some(next) = header
+                .checked_add(size)
+                .filter(|&next| next >= end && next <= limit)
+            else {
+                return false;
+            };
+            if address == end {
+                return true;
+            }
+            if address != 0 && address < next {
+                return false;
+            }
+            header = next;
+        }
+        address == 0 && header == range.end && holes.next().is_none()
+    }
+
     pub fn free(&self, mem: &mut Memory, addr: u32) {
         if !self.contains(addr) {
             log::error!("free of addr not on heap");
@@ -337,11 +375,16 @@ mod tests {
         let first = heap.alloc(&mut mem, 8);
         let blocker = heap.alloc(&mut mem, 8);
         mem[first..][..8].copy_from_slice(b"original");
+        assert!(heap.validate(&mem, 0));
+        assert!(heap.validate(&mem, first));
+        assert!(!heap.validate(&mem, first + 1));
         assert_eq!(heap.try_realloc(&mut mem, first, 12, true, false), None);
         assert_eq!(&mem[first..][..8], b"original");
 
         let moved = heap.try_realloc(&mut mem, first, 12, false, true).unwrap();
         assert_ne!(moved, first);
+        assert!(!heap.validate(&mem, first));
+        assert!(heap.validate(&mem, moved));
         assert_eq!(&mem[moved..][..8], b"original");
         assert_eq!(&mem[moved + 8..][..4], &[0; 4]);
 
