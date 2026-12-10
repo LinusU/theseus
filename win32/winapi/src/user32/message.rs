@@ -11,7 +11,7 @@ use crate::{
     POINT, Ptr,
     dllexport::win32flags,
     trace,
-    user32::{HACCEL, HWND, Window, char_for_key, message_vkey, state},
+    user32::{HACCEL, HWND, Window, char_for_key, lock_input, message_vkey, state},
 };
 
 /// If THESEUS_TRACE includes "wm", log all Windows messages.
@@ -166,7 +166,7 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
     }
     // Bit 29 is set while alt is held, bit 30 holds the previous key state,
     // bit 31 marks the release.
-    let alt = state().input.borrow().key_down(0x12); // VK_MENU
+    let alt = lock_input().key_down(0x12); // VK_MENU
     if alt {
         lParam |= 1 << 29;
     }
@@ -315,7 +315,7 @@ impl MessageQueue {
         // the app reads it through the message queue: DirectInput reads the
         // same state, and this is the only place host events are consumed.
         {
-            let mut input = state().input.borrow_mut();
+            let mut input = lock_input();
             match &msg {
                 host::Message::KeyDown(key) => input.on_key(key, true),
                 host::Message::KeyUp(key) => input.on_key(key, false),
@@ -530,7 +530,7 @@ pub fn TranslateAcceleratorW(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: 
     const FALT: u16 = 0x10;
     const FLAST: u16 = 0x80;
     let modifiers = {
-        let input = state().input.borrow();
+        let input = lock_input();
         u16::from(input.key_down(0x10)) * FSHIFT
             | u16::from(input.key_down(0x11)) * FCONTROL
             | u16::from(input.key_down(0x12) || msg.lParam & (1 << 29) != 0) * FALT

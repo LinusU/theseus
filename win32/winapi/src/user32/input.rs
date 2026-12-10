@@ -5,11 +5,20 @@
 //! (GetKeyState/GetAsyncKeyState), and DirectInput. They all read the state
 //! maintained here, so they can never disagree about which keys are down.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{LazyLock, Mutex, MutexGuard},
+};
 
 use runtime::Context;
 
 use crate::user32::state;
+
+static INPUT: LazyLock<Mutex<Input>> = LazyLock::new(|| Mutex::new(Input::default()));
+
+pub(crate) fn lock_input() -> MutexGuard<'static, Input> {
+    INPUT.lock().unwrap()
+}
 
 /// "Key is down" bit, both in GetKeyState's result and in a DirectInput device
 /// state array.
@@ -379,8 +388,12 @@ impl Input {
 /// Window message dispatch does this as a side effect of pumping messages, but
 /// DirectInput reads state without touching the message queue, so it calls
 /// this first to avoid reporting a stale keyboard.
-pub fn pump_host_input() {
-    state().message_queue.borrow_mut().poll_host_all();
+pub fn pump_host_input(ctx: &Context) {
+    // Worker threads read the shared state without touching the host event
+    // queue, which belongs to the thread running the window message pump.
+    if ctx.thread_id == 1 {
+        state().message_queue.borrow_mut().poll_host_all();
+    }
 }
 
 fn vkey_to_char(vkey: u8, shift: bool, caps: bool) -> Option<u8> {
@@ -430,7 +443,7 @@ fn shifted(shift: bool, plain: u8, shifted: u8) -> u8 {
 /// The character a WM_KEYDOWN translates to, or None for keys that produce no
 /// text. Used by TranslateMessage.
 pub fn char_for_key(vkey: u8) -> Option<u8> {
-    let input = state().input.borrow();
+    let input = lock_input();
     let shift = input.key_down(0x10);
     let caps = input.key_state(0x14) & KEY_TOGGLED != 0;
     vkey_to_char(vkey, shift, caps)
@@ -438,23 +451,24 @@ pub fn char_for_key(vkey: u8) -> Option<u8> {
 
 #[win32_derive::dllexport]
 pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
-    let state = state().input.borrow().key_state(nVirtKey as u8);
+    let state = lock_input().key_state(nVirtKey as u8);
     ((state as i16) << 8) | (state & KEY_TOGGLED) as i16
 }
 
 #[win32_derive::dllexport]
-pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
-    pump_host_input();
+pub fn GetAsyncKeyState(ctx: &mut Context, vKey: u32) -> i16 {
+    pump_host_input(ctx);
     // The low bit means "pressed since the last call for this key", which is
     // how games poll for a fresh press, so it has to be consumed here.
-    let pressed_since = state().input.borrow_mut().take_async_press(vKey as u8);
-    let state = state().input.borrow().key_state(vKey as u8);
+    let mut input = lock_input();
+    let pressed_since = input.take_async_press(vKey as u8);
+    let state = input.key_state(vKey as u8);
     ((state as i16) << 8) | (pressed_since as i16)
 }
 
 #[win32_derive::dllexport]
 pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
-    let input = state().input.borrow();
+    let input = lock_input();
     for vkey in 0..256u32 {
         ctx.memory[lpKeyState + vkey] = input.key_state(vkey as u8);
     }

@@ -660,14 +660,14 @@ pub fn EnableWindow(_ctx: &mut Context, _hWnd: HWND, _bEnable: bool) -> bool {
 pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // We can't warp the host's cursor, but tracking where the app put it keeps
     // GetCursorPos and DirectInput's relative motion consistent with each other.
-    state().input.borrow_mut().mouse.warp(X, Y);
+    user32::lock_input().mouse.warp(X, Y);
     true
 }
 
 #[win32_derive::dllexport]
 pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
-    crate::user32::pump_host_input();
-    let mouse = &state().input.borrow().mouse;
+    crate::user32::pump_host_input(ctx);
+    let mouse = &user32::lock_input().mouse;
     lpPoint
         .write(
             &mut ctx.memory,

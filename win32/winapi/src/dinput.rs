@@ -300,10 +300,7 @@ pub mod IDirectInputDevice {
             return DIERR_INVALIDPARAM;
         }
         let (kind, _) = device(this);
-        let size = user32::state()
-            .input
-            .borrow()
-            .buffer_size(kind == DeviceKind::Keyboard);
+        let size = user32::lock_input().buffer_size(kind == DeviceKind::Keyboard);
         ctx.memory
             .write::<u32>(pdiph + DIPROPDWORD_DWDATA, size as u32);
         DI_OK
@@ -319,10 +316,7 @@ pub mod IDirectInputDevice {
         }
         let (kind, _) = device(this);
         let size = ctx.memory.read::<u32>(pdiph + DIPROPDWORD_DWDATA);
-        user32::state()
-            .input
-            .borrow_mut()
-            .set_buffer_size(kind == DeviceKind::Keyboard, size as usize);
+        user32::lock_input().set_buffer_size(kind == DeviceKind::Keyboard, size as usize);
         DI_OK
     }
 
@@ -349,7 +343,7 @@ pub mod IDirectInputDevice {
         if !acquired {
             return DIERR_NOTACQUIRED;
         }
-        user32::pump_host_input();
+        user32::pump_host_input(ctx);
 
         // cbData comes straight from the app; a garbage value would otherwise
         // ask for a multi-gigabyte allocation.
@@ -363,7 +357,7 @@ pub mod IDirectInputDevice {
             return DIERR_INVALIDPARAM;
         }
         let mut buf = vec![0u8; len];
-        let mut input = user32::state().input.borrow_mut();
+        let mut input = user32::lock_input();
         match kind {
             DeviceKind::Keyboard => {
                 let keys = len.min(256);
@@ -406,7 +400,7 @@ pub mod IDirectInputDevice {
         if !acquired {
             return DIERR_NOTACQUIRED;
         }
-        user32::pump_host_input();
+        user32::pump_host_input(ctx);
 
         // A null array means the caller wants the pending events discarded,
         // or, with DIGDD_PEEK, just counted.
@@ -416,11 +410,8 @@ pub mod IDirectInputDevice {
             ctx.memory.read::<u32>(pdwInOut) as usize
         };
         let peek = dwFlags & DIGDD_PEEK != 0;
-        let (events, overflowed) = user32::state().input.borrow_mut().take_events(
-            kind == DeviceKind::Keyboard,
-            capacity,
-            peek,
-        );
+        let (events, overflowed) =
+            user32::lock_input().take_events(kind == DeviceKind::Keyboard, capacity, peek);
 
         if rgdod != 0 {
             for (i, event) in events.iter().enumerate() {
