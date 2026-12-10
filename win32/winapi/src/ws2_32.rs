@@ -12,6 +12,74 @@ const WSAENOTSOCK: u32 = 10038;
 const WSAHOST_NOT_FOUND: u32 = 11001;
 const SOCKET_ERROR: u32 = u32::MAX;
 
+pub(crate) const DYNAMIC_EXPORTS: &[&str] = &[
+    "accept",
+    "bind",
+    "closesocket",
+    "connect",
+    "getpeername",
+    "getsockname",
+    "getsockopt",
+    "htonl",
+    "htons",
+    "ioctlsocket",
+    "inet_addr",
+    "inet_ntoa",
+    "listen",
+    "ntohl",
+    "ntohs",
+    "recv",
+    "recvfrom",
+    "select",
+    "send",
+    "sendto",
+    "setsockopt",
+    "shutdown",
+    "socket",
+    "gethostbyaddr",
+    "gethostbyname",
+    "gethostname",
+    "WSAGetLastError",
+    "WSASetLastError",
+    "WSAIsBlocking",
+    "WSAStartup",
+    "WSACleanup",
+    "__WSAFDIsSet",
+    "WSAEventSelect",
+    "ordinal1",
+    "ordinal2",
+    "ordinal3",
+    "ordinal4",
+    "ordinal5",
+    "ordinal6",
+    "ordinal7",
+    "ordinal8",
+    "ordinal9",
+    "ordinal10",
+    "ordinal11",
+    "ordinal12",
+    "ordinal13",
+    "ordinal14",
+    "ordinal15",
+    "ordinal16",
+    "ordinal17",
+    "ordinal18",
+    "ordinal19",
+    "ordinal20",
+    "ordinal21",
+    "ordinal22",
+    "ordinal23",
+    "ordinal51",
+    "ordinal52",
+    "ordinal57",
+    "ordinal111",
+    "ordinal112",
+    "ordinal113",
+    "ordinal115",
+    "ordinal116",
+    "ordinal151",
+];
+
 fn buffer(ctx: &mut Context, address: u32, length: usize) -> Option<&mut [u8]> {
     if address < 0x1000 {
         return None;
@@ -145,6 +213,16 @@ pub fn gethostbyname(ctx: &mut Context, _name: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
+pub fn gethostbyaddr(ctx: &mut Context, _address: u32, _length: i32, _family: i32) -> u32 {
+    fail(ctx, WSAHOST_NOT_FOUND, 0)
+}
+
+#[win32_derive::dllexport]
+pub fn WSAEventSelect(ctx: &mut Context, _socket: u32, _event: u32, _events: i32) -> u32 {
+    fail(ctx, WSAENOTSOCK, SOCKET_ERROR)
+}
+
+#[win32_derive::dllexport]
 pub fn socket(ctx: &mut Context, _family: u32, _type: u32, _protocol: u32) -> u32 {
     fail(ctx, WSAENETDOWN, SOCKET_ERROR)
 }
@@ -191,6 +269,7 @@ pub use accept_stdcall as ordinal1_stdcall;
 pub use bind_stdcall as ordinal2_stdcall;
 pub use closesocket_stdcall as ordinal3_stdcall;
 pub use connect_stdcall as ordinal4_stdcall;
+pub use gethostbyaddr_stdcall as ordinal51_stdcall;
 pub use gethostbyname_stdcall as ordinal52_stdcall;
 pub use gethostname_stdcall as ordinal57_stdcall;
 pub use getpeername_stdcall as ordinal5_stdcall;
@@ -198,8 +277,10 @@ pub use getsockname_stdcall as ordinal6_stdcall;
 pub use getsockopt_stdcall as ordinal7_stdcall;
 pub use htonl_stdcall as ordinal8_stdcall;
 pub use htonl_stdcall as ordinal14_stdcall;
+pub use htonl_stdcall as ntohl_stdcall;
 pub use htons_stdcall as ordinal9_stdcall;
 pub use htons_stdcall as ordinal15_stdcall;
+pub use htons_stdcall as ntohs_stdcall;
 pub use inet_addr_stdcall as ordinal11_stdcall;
 pub use inet_ntoa_stdcall as ordinal12_stdcall;
 pub use ioctlsocket_stdcall as ordinal10_stdcall;

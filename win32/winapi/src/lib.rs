@@ -39,6 +39,7 @@ pub mod wsock32 {
 /// program is seen looking it up by hand.
 pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dsound", &["DirectSoundCreate"]),
+    ("ws2_32", ws2_32::DYNAMIC_EXPORTS),
     (
         "kernel32",
         &[
