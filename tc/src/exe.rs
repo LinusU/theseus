@@ -270,6 +270,7 @@ fn load_dll(
         name,
         image_base: base,
         init: (opt.AddressOfEntryPoint != 0).then_some(image.entry_point),
+        resources: image.resources.clone(),
         exports: read_exports(&pe, mem.slice(base, opt.SizeOfImage), base)?,
     };
     Ok((dll, image))

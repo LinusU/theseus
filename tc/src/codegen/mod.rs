@@ -373,6 +373,12 @@ out.copy_from_slice(bytes);",
                         "winapi::kernel32::register_image({:?}, {:#x}, {init:#x});",
                         dll.name, dll.image_base,
                     ));
+                    if let Some(range) = &dll.resources {
+                        self.line(format!(
+                            "winapi::kernel32::register_resource_directory({:#x}, {:#x}..{:#x});",
+                            dll.image_base, range.start, range.end,
+                        ));
+                    }
                     for (name, addr) in &dll.exports {
                         self.line(format!(
                             "winapi::kernel32::register_export({:?}, {name:?}, {addr:#x});",

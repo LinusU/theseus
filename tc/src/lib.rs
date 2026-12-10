@@ -37,6 +37,7 @@ pub struct WindowsDll {
     pub name: String,
     pub image_base: u32,
     pub init: Option<u32>,
+    pub resources: Option<std::ops::Range<u32>>,
     pub exports: BTreeMap<String, u32>,
 }
 
