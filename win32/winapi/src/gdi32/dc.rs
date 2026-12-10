@@ -5,7 +5,6 @@ use runtime::Context;
 use crate::{
     HANDLE, POINT, Ptr,
     gdi32::{self, Bitmap, COLORREF, HBITMAP, HPEN, Pen, State},
-    stub,
 };
 
 pub type HDC = HANDLE;
@@ -17,14 +16,19 @@ impl State {
         self.dcs.add(dc)
     }
 
-    pub fn release_dc(&mut self, hdc: HDC) {
-        self.dcs.remove(hdc);
+    pub fn release_dc(&mut self, hdc: HDC) -> bool {
+        let Some(dc) = self.dcs.remove(hdc) else {
+            return false;
+        };
+        self.objects.remove(dc.initial_bitmap);
+        true
     }
 }
 
 pub struct DC {
     /// Store the HBITMAP as well as the Bitmap itself so that when it is switched via SelectObject we can return it.
     pub bitmap: (HBITMAP, Arc<Bitmap>),
+    initial_bitmap: HBITMAP,
     pub pen: (HPEN, Pen),
     rop2: R2,
     pos: POINT,
@@ -34,6 +38,7 @@ impl DC {
     pub fn new(hbitmap: HBITMAP, bitmap: Arc<Bitmap>) -> Self {
         DC {
             bitmap: (hbitmap, bitmap),
+            initial_bitmap: hbitmap,
             pen: (HPEN::null(), Pen(COLORREF::default())),
             rop2: R2::COPYPEN,
             pos: POINT::default(),
@@ -68,8 +73,9 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 }
 
 #[win32_derive::dllexport]
-pub fn DeleteDC(_ctx: &mut Context, _hdc: HDC) -> bool {
-    stub!(true)
+pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+    let mut state = gdi32::lock();
+    state.desktop_dc != Some(hdc) && state.release_dc(hdc)
 }
 
 #[win32_derive::dllexport]
