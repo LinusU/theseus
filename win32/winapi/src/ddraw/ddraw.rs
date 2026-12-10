@@ -17,6 +17,7 @@ use crate::{
 pub struct DirectDraw {
     pub addr: u32,
     pub(super) legacy: Option<u32>,
+    pub(super) version2: Option<u32>,
     pub(super) modern: Option<u32>,
     refs: u32,
     pub bytes_per_pixel: u32,
@@ -46,6 +47,9 @@ pub(super) fn query_interface(ctx: &mut Context, this: u32, iid: Ptr<GUID>, out:
         super::d3d7::IID_IUNKNOWN => ddraw.addr,
         IID_IDIRECTDRAW => *ddraw.legacy.get_or_insert_with(|| {
             ddraw1::IDirectDraw::new(ctx, &mut kernel32::lock().process_heap)
+        }),
+        super::ddraw2::IID_IDIRECTDRAW2 => *ddraw.version2.get_or_insert_with(|| {
+            super::IDirectDraw2::new(ctx, &mut kernel32::lock().process_heap)
         }),
         ddraw7::IID_IDirectDraw7 => *ddraw.modern.get_or_insert_with(|| {
             ddraw7::IDirectDraw7::new(ctx, &mut kernel32::lock().process_heap)
@@ -83,7 +87,10 @@ pub(super) fn release(ctx: &mut Context, this: u32) -> u32 {
     }
     let ddraw = objects.swap_remove(index);
     let heap = kernel32::lock();
-    for address in [ddraw.legacy, ddraw.modern].into_iter().flatten() {
+    for address in [ddraw.legacy, ddraw.version2, ddraw.modern]
+        .into_iter()
+        .flatten()
+    {
         heap.process_heap.free(&mut ctx.memory, address);
     }
     0
@@ -91,7 +98,7 @@ pub(super) fn release(ctx: &mut Context, this: u32) -> u32 {
 
 impl DirectDraw {
     pub(super) fn has_interface(&self, address: u32) -> bool {
-        self.legacy == Some(address) || self.modern == Some(address)
+        [self.legacy, self.version2, self.modern].contains(&Some(address))
     }
 
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, _flags: u32) {
@@ -607,6 +614,7 @@ pub fn DirectDrawCreateEx(
     state().ddraw.borrow_mut().push(DirectDraw {
         addr,
         legacy: iid.is_none().then_some(addr),
+        version2: None,
         modern: iid.is_some().then_some(addr),
         refs: 1,
         bytes_per_pixel: 4,

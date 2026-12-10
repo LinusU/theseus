@@ -8,6 +8,7 @@ mod clipper;
 mod d3d7;
 mod ddraw;
 mod ddraw1;
+mod ddraw2;
 mod ddraw7;
 mod gpu;
 pub mod types;
@@ -16,11 +17,13 @@ pub use clipper::{DirectDrawCreateClipper, DirectDrawCreateClipper_stdcall, IDir
 pub use d3d7::{IDirect3D7, IDirect3DDevice7, IDirect3DVertexBuffer7};
 pub use ddraw::*;
 pub use ddraw1::*;
+pub use ddraw2::IDirectDraw2;
 pub use ddraw7::*;
 pub use types::DD;
 
-pub const VTABLES: [(&'static str, &[&str]); 9] = [
+pub const VTABLES: [(&'static str, &[&str]); 10] = [
     ("IDirectDraw", IDirectDraw::VTABLE_ENTRIES.as_slice()),
+    ("IDirectDraw2", IDirectDraw2::VTABLE_ENTRIES.as_slice()),
     (
         "IDirectDrawClipper",
         IDirectDrawClipper::VTABLE_ENTRIES.as_slice(),
