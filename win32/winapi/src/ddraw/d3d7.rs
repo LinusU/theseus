@@ -274,7 +274,7 @@ fn device_desc7(guid: GUID) -> D3DDEVICEDESC7 {
 fn texture_formats() -> Vec<DDPIXELFORMAT> {
     let rgb = |count: u32, r: u32, g: u32, b: u32, a: u32, extra: u32| DDPIXELFORMAT {
         dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
-        dwFlags: 0x40 | extra, // DDPF_RGB
+        dwFlags: 0x40 | extra | u32::from(a != 0), // DDPF_RGB | DDPF_ALPHAPIXELS
         dwFourCC: 0,
         dwRGBBitCount: count,
         dwRBitMask: r,
@@ -294,23 +294,17 @@ fn texture_formats() -> Vec<DDPIXELFORMAT> {
 }
 
 fn zbuffer_formats() -> Vec<DDPIXELFORMAT> {
-    // For depth formats the unions read as dwZBufferBitDepth, then
-    // dwStencilBitDepth, dwZBitMask, dwStencilBitMask.
-    let z = |depth: u32, stencil: u32, zmask: u32, smask: u32| DDPIXELFORMAT {
+    let z = |depth: u32, zmask: u32| DDPIXELFORMAT {
         dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
         dwFlags: 0x400, // DDPF_ZBUFFER
         dwFourCC: 0,
         dwRGBBitCount: depth,
-        dwRBitMask: stencil,
-        dwGBitMask: zmask,
-        dwBBitMask: smask,
+        dwRBitMask: 0,
+        dwGBitMask: zmask, // dwZBitMask in the depth format union.
+        dwBBitMask: 0,
         dwRGBAlphaBitMask: 0,
     };
-    vec![
-        z(16, 0, 0x0000_FFFF, 0),
-        z(32, 0, 0xFFFF_FFFF, 0),
-        z(32, 8, 0xFFFF_FF00, 0x0000_00FF), // D24S8
-    ]
+    vec![z(16, 0x0000_FFFF), z(32, 0xFFFF_FFFF)]
 }
 
 /// Byte stride of a flexible-vertex-format vertex.
