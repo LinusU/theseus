@@ -321,17 +321,61 @@ pub enum COLOR {
     BTNTEXT = 18,
     INACTIVECAPTIONTEXT = 19,
     BTNHIGHLIGHT = 20,
+    DARKSHADOW3D = 21,
+    LIGHT3D = 22,
+    INFOTEXT = 23,
+    INFOBK = 24,
+    HOTLIGHT = 26,
+    GRADIENTACTIVECAPTION = 27,
+    GRADIENTINACTIVECAPTION = 28,
+    MENUHILIGHT = 29,
+    MENUBAR = 30,
 }
 
 impl COLOR {
     fn to_colorref(&self) -> COLORREF {
         use COLOR::*;
         match self {
-            WINDOW | WINDOWFRAME | MENU | BTNFACE => COLORREF::from_rgb(0xc0, 0xc0, 0xc0),
-            APPWORKSPACE => COLORREF::from_rgb(0x80, 0x80, 0x80),
-            _ => todo!("{:?}", self),
+            SCROLLBAR | MENU | BTNFACE | ACTIVEBORDER | INACTIVEBORDER | INACTIVECAPTIONTEXT
+            | MENUBAR => COLORREF::from_rgb(0xc0, 0xc0, 0xc0),
+            BACKGROUND => COLORREF::from_rgb(0x00, 0x80, 0x80),
+            ACTIVECAPTION | HIGHLIGHT | GRADIENTACTIVECAPTION | MENUHILIGHT => {
+                COLORREF::from_rgb(0x00, 0x00, 0x80)
+            }
+            INACTIVECAPTION | APPWORKSPACE | BTNSHADOW | GRAYTEXT | GRADIENTINACTIVECAPTION => {
+                COLORREF::from_rgb(0x80, 0x80, 0x80)
+            }
+            WINDOW | CAPTIONTEXT | HIGHLIGHTTEXT | BTNHIGHLIGHT => {
+                COLORREF::from_rgb(0xff, 0xff, 0xff)
+            }
+            WINDOWFRAME | MENUTEXT | WINDOWTEXT | BTNTEXT | INFOTEXT => COLORREF::default(),
+            DARKSHADOW3D => COLORREF::from_rgb(0x40, 0x40, 0x40),
+            LIGHT3D => COLORREF::from_rgb(0xdf, 0xdf, 0xdf),
+            INFOBK => COLORREF::from_rgb(0xff, 0xff, 0xe1),
+            HOTLIGHT => COLORREF::from_rgb(0x00, 0x00, 0xff),
         }
     }
+}
+
+#[win32_derive::dllexport]
+pub fn GetSysColor(_ctx: &mut Context, index: u32) -> u32 {
+    COLOR::try_from(index).map_or(0, |color| color.to_colorref().as_win32())
+}
+
+#[win32_derive::dllexport]
+pub fn GetSysColorBrush(_ctx: &mut Context, index: u32) -> HBRUSH {
+    let Ok(color) = COLOR::try_from(index) else {
+        return HBRUSH::null();
+    };
+    let mut gdi = gdi32::lock();
+    if let Some(brush) = gdi.system_color_brushes[index as usize] {
+        return brush;
+    }
+    let brush = gdi
+        .objects
+        .add(gdi32::Object::Brush(Brush(color.to_colorref())));
+    gdi.system_color_brushes[index as usize] = Some(brush);
+    brush
 }
 
 #[win32_derive::dllexport]
@@ -423,8 +467,18 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     if hWnd.is_null() {
-        // desktop window
-        return stub!(HDC::null());
+        let mut gdi = gdi32::lock();
+        if let Some(dc) = gdi.desktop_dc {
+            return dc;
+        }
+        let width = user32::GetSystemMetrics(ctx, 0) as u32;
+        let height = user32::GetSystemMetrics(ctx, 1) as u32;
+        let pixels = kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, width * height * 4);
+        let dc = gdi.new_memory_dc(gdi32::Bitmap::new_simple(width, height, pixels));
+        gdi.desktop_dc = Some(dc);
+        return dc;
     }
 
     let state = state();
@@ -443,7 +497,10 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
 
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
-    if !hWnd.is_null() {
+    if hWnd.is_null() {
+        return i32::from(gdi32::lock().desktop_dc == Some(hDC));
+    }
+    {
         let window = user32::state().window.borrow();
         let mut window = window.as_ref().unwrap().borrow_mut();
         window.flush(ctx);

@@ -18,6 +18,8 @@ pub type HPEN = HGDIOBJ;
 pub struct State {
     pub dcs: Handles<DC>,
     pub objects: Handles<Object>,
+    pub desktop_dc: Option<HDC>,
+    pub system_color_brushes: [Option<HBRUSH>; 31],
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -28,6 +30,8 @@ pub fn lock() -> Lock {
         // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
         objects: Handles::new(0x1000),
         dcs: Default::default(),
+        desktop_dc: None,
+        system_color_brushes: Default::default(),
     })
 }
 
