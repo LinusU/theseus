@@ -252,6 +252,36 @@ pub fn GlobalHandle(_ctx: &mut Context, pMem: u32) -> u32 {
     pMem
 }
 
+#[win32_derive::dllexport]
+pub fn LocalAlloc(ctx: &mut Context, flags: GMEM, size: u32) -> u32 {
+    let Some(address) = lock().process_heap.try_alloc(&mut ctx.memory, size) else {
+        super::SetLastError(ctx, 8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    };
+    if flags.contains(GMEM::ZEROINIT) {
+        ctx.memory[address..][..size as usize].fill(0);
+    }
+    address
+}
+
+#[win32_derive::dllexport]
+pub fn LocalFree(ctx: &mut Context, address: Ptr<()>) -> u32 {
+    if address.addr == 0 {
+        return 0;
+    }
+    let state = lock();
+    if state
+        .process_heap
+        .allocation_size(&ctx.memory, address.addr)
+        .is_none()
+    {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return address.addr;
+    }
+    state.process_heap.free(&mut ctx.memory, address.addr);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
