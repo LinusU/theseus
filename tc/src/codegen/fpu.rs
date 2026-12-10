@@ -71,6 +71,22 @@ impl<'a> CodeGen<'a> {
 
     pub fn codegen_fpu(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
+        if instr.memory_size() == iced_x86::MemorySize::Float80 {
+            let address = self.gen_addr(instr);
+            match instr.mnemonic() {
+                Fld => self.line(format!(
+                    "ctx.cpu.fpu.push_extended(ctx.memory.read::<[u8; 10]>({address}));"
+                )),
+                Fstp => {
+                    self.line(format!(
+                        "ctx.memory.write({address}, ctx.cpu.fpu.extended_top());"
+                    ));
+                    self.line("ctx.cpu.fpu.pop();");
+                }
+                _ => return false,
+            }
+            return true;
+        }
         match instr.mnemonic() {
             Fld => {
                 let expr = self.fpu_get_op(instr, 0);
