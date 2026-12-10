@@ -206,6 +206,11 @@ pub fn registry() -> MutexGuard<'static, Option<Registry>> {
     let mut lock = REGISTRY.lock().unwrap();
     if lock.is_none() {
         let mut registry = Registry::default();
+        registry.set(
+            "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\DirectX",
+            "Version",
+            Value::Sz("4.07.00.0700".into()),
+        );
         #[cfg(not(target_family = "wasm"))]
         if let Ok(path) = std::env::var("THESEUS_REGISTRY") {
             match std::fs::read_to_string(&path) {
