@@ -168,10 +168,7 @@ impl kernel32::State {
         self.image_path = image_path;
 
         let process_data_addr = self.mappings.alloc("process data".into(), 0x1000);
-        self.environ.set(process_data_addr);
-        ctx.memory[process_data_addr..][..4].fill(0);
-
-        let params_addr = process_data_addr + 4;
+        let params_addr = process_data_addr;
         let params_len = std::mem::size_of::<RTL_USER_PROCESS_PARAMETERS>() as u32;
         let (params, _) =
             RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(&mut ctx.memory[params_addr..]).unwrap();

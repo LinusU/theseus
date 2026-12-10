@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, sync::Mutex};
 
 use runtime::Mappings;
 
@@ -19,7 +19,7 @@ pub struct State {
     pub dll_resources: HashMap<u32, std::ops::Range<u32>>,
     pub resource_sizes: HashMap<(u32, u32), u32>,
     pub command_line: CommandLine,
-    pub environ: Cell<u32>,
+    pub env: Vec<(String, String)>,
     pub next_thread_id: u32,
     pub next_tls_index: u32,
     pub exception_filter: u32,
@@ -44,7 +44,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         mappings: Default::default(),
         process_heap: Default::default(),
         command_line: Default::default(),
-        environ: Default::default(),
+        env: Vec::new(),
         next_thread_id: 2,
         next_tls_index: 0,
         exception_filter: 0,
