@@ -40,6 +40,65 @@ pub fn lstrcatA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u3
     lpString1.addr
 }
 
+#[win32_derive::dllexport]
+pub fn lstrcpynA(ctx: &mut Context, dest: Ptr<u8>, src: Ptr<u8>, capacity: i32) -> u32 {
+    if capacity <= 0 {
+        return dest.addr;
+    }
+    if dest.addr < 0x1000 || src.addr < 0x1000 {
+        return 0;
+    }
+    let start = src.addr as usize;
+    let Some(source) = ctx.memory.bytes.get(start..) else {
+        return 0;
+    };
+    let len = source
+        .iter()
+        .take(capacity as usize - 1)
+        .take_while(|&&byte| byte != 0)
+        .count();
+    if dest.addr as usize + len >= ctx.memory.bytes.len() {
+        return 0;
+    }
+    ctx.memory
+        .bytes
+        .copy_within(start..start + len, dest.addr as usize);
+    ctx.memory.write(dest.addr + len as u32, 0u8);
+    dest.addr
+}
+
+fn string_order(order: std::cmp::Ordering) -> i32 {
+    match order {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn lstrcmpA(ctx: &mut Context, left: Ptr<u8>, right: Ptr<u8>) -> i32 {
+    string_order(
+        ctx.memory
+            .read_cstr(left.addr)
+            .cmp(ctx.memory.read_cstr(right.addr)),
+    )
+}
+
+#[win32_derive::dllexport]
+pub fn lstrcmpiA(ctx: &mut Context, left: Ptr<u8>, right: Ptr<u8>) -> i32 {
+    let left = ctx
+        .memory
+        .read_cstr(left.addr)
+        .iter()
+        .map(u8::to_ascii_lowercase);
+    let right = ctx
+        .memory
+        .read_cstr(right.addr)
+        .iter()
+        .map(u8::to_ascii_lowercase);
+    string_order(left.cmp(right))
+}
+
 fn read_counted_a(ctx: &Context, addr: u32, count: i32) -> Vec<u8> {
     if count < 0 {
         ctx.memory.read_cstr(addr).to_vec()
