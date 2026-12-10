@@ -101,6 +101,11 @@ impl<'a> CodeGen<'a> {
             }
             Fldz => self.line("ctx.cpu.fpu.push(0.0);"),
             Fld1 => self.line("ctx.cpu.fpu.push(1.0);"),
+            Fldpi => self.line("ctx.cpu.fpu.push(std::f64::consts::PI);"),
+            Fldl2e => self.line("ctx.cpu.fpu.push(std::f64::consts::LOG2_E);"),
+            Fldl2t => self.line("ctx.cpu.fpu.push(std::f64::consts::LOG2_10);"),
+            Fldlg2 => self.line("ctx.cpu.fpu.push(std::f64::consts::LOG10_2);"),
+            Fldln2 => self.line("ctx.cpu.fpu.push(std::f64::consts::LN_2);"),
 
             Fst | Fstp => {
                 self.line(self.fpu_set_op(instr, 0, self.fpu_get_reg(0)));
@@ -204,6 +209,19 @@ impl<'a> CodeGen<'a> {
             }
             Fsqrt => {
                 self.line(self.fpu_set_reg(0, format!("{}.sqrt()", self.fpu_get_reg(0))));
+            }
+
+            Fyl2x | Fyl2xp1 => {
+                let argument = self.fpu_get_reg(0);
+                let logarithm = if instr.mnemonic() == Fyl2x {
+                    format!("{argument}.log2()")
+                } else {
+                    format!("{argument}.ln_1p() * std::f64::consts::LOG2_E")
+                };
+                let multiplier = self.fpu_get_reg(1);
+                self.line(format!("let result = {multiplier} * ({logarithm});"));
+                self.line("ctx.cpu.fpu.pop();");
+                self.line(self.fpu_set_reg(0, "result".into()));
             }
 
             Fxch => {
