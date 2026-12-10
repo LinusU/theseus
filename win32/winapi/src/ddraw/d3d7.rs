@@ -212,8 +212,21 @@ pub struct D3DCLIPSTATUS {
     pub maxz: f32,
 }
 
-/// sizeof(D3DLIGHT7); the contents are opaque to the no-rasterizer model.
-const D3DLIGHT7_SIZE: usize = 104;
+#[repr(C)]
+#[derive(Clone, Copy, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
+struct D3DLIGHT7 {
+    kind: u32,
+    diffuse: [f32; 4],
+    specular: [f32; 4],
+    ambient: [f32; 4],
+    position: [f32; 3],
+    direction: [f32; 3],
+    range: f32,
+    falloff: f32,
+    attenuation: [f32; 3],
+    theta: f32,
+    phi: f32,
+}
 
 /// A high-end-for-2000 device description, matching the generous capability
 /// reporting the DirectDraw `GetCaps` path already uses.
@@ -354,7 +367,7 @@ pub struct Device {
     transforms: HashMap<u32, [f32; 16]>,
     viewport: Option<D3DVIEWPORT7>,
     material: Option<D3DMATERIAL7>,
-    lights: HashMap<u32, [u8; D3DLIGHT7_SIZE]>,
+    lights: HashMap<u32, D3DLIGHT7>,
     lights_enabled: HashMap<u32, bool>,
     render_states: HashMap<u32, u32>,
     texture_stage_states: HashMap<(u32, u32), u32>,
@@ -963,11 +976,9 @@ pub mod IDirect3DDevice7 {
 
     #[win32_derive::dllexport]
     pub fn SetLight(ctx: &mut Context, this: u32, dwLightIndex: u32, lpLight: u32) -> DD {
-        if lpLight == 0 {
+        let Some(light) = crate::Ptr::<D3DLIGHT7>::new(lpLight).read(&ctx.memory) else {
             return DD::ERR_INVALIDPARAMS;
-        }
-        let mut light = [0u8; D3DLIGHT7_SIZE];
-        light.copy_from_slice(&ctx.memory[lpLight..][..D3DLIGHT7_SIZE]);
+        };
         let mut devices = d3d_state().devices.borrow_mut();
         let Some(device) = devices.get_mut(&this) else {
             return DD::ERR_INVALIDPARAMS;
@@ -988,7 +999,12 @@ pub mod IDirect3DDevice7 {
         let Some(light) = device.lights.get(&dwLightIndex) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        ctx.memory[lpLight..][..D3DLIGHT7_SIZE].copy_from_slice(light);
+        if crate::Ptr::new(lpLight)
+            .write(&mut ctx.memory, *light)
+            .is_none()
+        {
+            return DD::ERR_INVALIDPARAMS;
+        }
         DD::OK
     }
 

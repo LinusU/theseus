@@ -1,5 +1,7 @@
 //! Bridge Direct3D 7 state to the fixed-function wgpu renderer.
 
+mod lighting;
+
 use std::{
     borrow::Cow,
     sync::{Mutex, OnceLock},
@@ -344,11 +346,21 @@ pub(super) fn draw(
         ..Default::default()
     };
     let texcoord = ts(11, 0) & 0xffff; // D3DTSS_TEXCOORDINDEX
+    let lighting = lighting::Lighting::for_draw(device, fvf);
     let Ok(decoded) = vertex_bytes
         .chunks_exact(stride as usize)
         .map(|bytes| {
-            decode_vertex(bytes, fvf, device, width, height, template, texcoord)
-                .ok_or(DD::ERR_UNSUPPORTED)
+            decode_vertex(
+                bytes,
+                fvf,
+                device,
+                width,
+                height,
+                template,
+                texcoord,
+                lighting.as_ref(),
+            )
+            .ok_or(DD::ERR_UNSUPPORTED)
         })
         .collect::<Result<Vec<_>, _>>()
     else {
@@ -491,6 +503,7 @@ fn decode_vertex(
     height: u32,
     mut vertex: gpu::Vertex,
     texcoord: u32,
+    lighting: Option<&lighting::Lighting>,
 ) -> Option<gpu::Vertex> {
     let (x, y, z) = (float(bytes, 0), float(bytes, 4), float(bytes, 8));
     let w = width as f32;
@@ -534,9 +547,15 @@ fn decode_vertex(
         }
         _ => return None,
     };
-    if fvf & 0x10 != 0 {
+    let normal = (fvf & 0x10 != 0).then(|| {
+        let normal = [
+            float(bytes, offset),
+            float(bytes, offset + 4),
+            float(bytes, offset + 8),
+        ];
         offset += 12;
-    } // normal
+        normal
+    });
     if fvf & 0x20 != 0 {
         offset += 4;
     } // point size
@@ -551,6 +570,9 @@ fn decode_vertex(
     if fvf & 0x80 != 0 {
         vertex.specular = argb(int(bytes, offset));
         offset += 4;
+    }
+    if let (Some(lighting), Some(normal)) = (lighting, normal) {
+        lighting.shade([x, y, z], normal, fvf, &mut vertex);
     }
     if texcoord < texcoord_count(fvf) {
         offset += (0..texcoord)
