@@ -495,16 +495,21 @@ pub(super) fn is_rgb565(format: &DDPIXELFORMAT) -> bool {
 }
 
 pub(super) fn unpack_rgb565(pixel: u16) -> [u8; 4] {
-    let r = ((pixel >> 11) * 255 + 15) / 31;
-    let g = (((pixel >> 5) & 63) * 255 + 31) / 63;
-    let b = ((pixel & 31) * 255 + 15) / 31;
-    [r as u8, g as u8, b as u8, 255]
+    // These multiply-shifts round to the same values as scaling by 255/31
+    // or 255/63, with intermediates that stay in 16-bit SIMD lanes.
+    let expand5 = |value| ((value * 527 + 23) >> 6) as u8;
+    let r = expand5(pixel >> 11);
+    let g = ((((pixel >> 5) & 63) * 259 + 33) >> 6) as u8;
+    let b = expand5(pixel & 31);
+    [r, g, b, 255]
 }
 
 pub(super) fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
-    let r = (u16::from(r) * 31 + 127) / 255;
-    let g = (u16::from(g) * 63 + 127) / 255;
-    let b = (u16::from(b) * 31 + 127) / 255;
+    // Round to the nearest 5- or 6-bit channel without widening.
+    let narrow5 = |value| (u16::from(value) * 249 + 1014) >> 11;
+    let r = narrow5(r);
+    let g = (u16::from(g) * 253 + 505) >> 10;
+    let b = narrow5(b);
     (r << 11) | (g << 5) | b
 }
 
