@@ -141,7 +141,8 @@ impl DirectDraw {
         // asks for a specific one, which is what lets a palettized game blit
         // between its buffers without conversion.
         let format = if desc.dwFlags.contains(DDSD::PIXELFORMAT)
-            && desc.ddpfPixelFormat.dwRGBBitCount != 0
+            && (desc.ddpfPixelFormat.dwRGBBitCount != 0
+                || desc.ddpfPixelFormat.dwFlags & super::dxt::FOURCC != 0)
         {
             desc.ddpfPixelFormat.clone()
         } else {
@@ -206,7 +207,11 @@ impl DirectDraw {
             refs: 1,
             width: params.width,
             height: params.height,
-            bytes_per_pixel: params.format.dwRGBBitCount.div_ceil(8),
+            bytes_per_pixel: if params.format.dwFlags & super::dxt::FOURCC != 0 {
+                0
+            } else {
+                params.format.dwRGBBitCount.div_ceil(8)
+            },
             format: params.format.clone(),
             caps: params.caps.clone(),
             z_buffer: None,
@@ -287,6 +292,21 @@ pub struct Surface {
 }
 
 impl Surface {
+    pub(super) fn data_size(&self) -> u32 {
+        match super::dxt::Dxt::from_format(&self.format) {
+            Some(format) => format.size(self.width, self.height),
+            None => self.width * self.height * self.bytes_per_pixel,
+        }
+    }
+
+    pub(super) fn layout(&self) -> (DDSD, u32) {
+        if self.format.dwFlags & super::dxt::FOURCC != 0 {
+            (DDSD::LINEARSIZE, self.data_size())
+        } else {
+            (DDSD::PITCH, self.width * self.bytes_per_pixel)
+        }
+    }
+
     pub fn lock(&mut self, mem: &mut Memory) -> u32 {
         super::d3d7::sync_surface(mem, self);
         self.lock_pixels(mem)
@@ -296,7 +316,7 @@ impl Surface {
         match self.pixels {
             Some(addr) => addr,
             None => {
-                let size = self.width * self.height * self.bytes_per_pixel;
+                let size = self.data_size();
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
                 // scribble on pixels so we can see it
                 mem[addr..][..size as usize].fill(0x8F);
@@ -335,8 +355,11 @@ impl Surface {
         palette: &Option<Rc<RefCell<Palette>>>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         let addr = self.pixels?;
-        let size = self.width * self.height * self.bytes_per_pixel;
+        let size = self.data_size();
         let pixels = &mem[addr..][..size as usize];
+        if let Some(format) = super::dxt::Dxt::from_format(&self.format) {
+            return Some(format.decode(pixels, self.width, self.height).into());
+        }
         Some(match self.bytes_per_pixel {
             1 => {
                 let palette = palette.as_ref()?;
@@ -471,7 +494,7 @@ pub(super) fn is_rgb565(format: &DDPIXELFORMAT) -> bool {
         && format.dwRGBAlphaBitMask == 0
 }
 
-fn unpack_rgb565(pixel: u16) -> [u8; 4] {
+pub(super) fn unpack_rgb565(pixel: u16) -> [u8; 4] {
     let r = ((pixel >> 11) * 255 + 15) / 31;
     let g = (((pixel >> 5) & 63) * 255 + 31) / 63;
     let b = ((pixel & 31) * 255 + 15) / 31;
@@ -608,12 +631,7 @@ pub(super) fn video_memory() -> (u32, u32) {
         .surf
         .borrow()
         .values()
-        .map(|surface| {
-            let surface = surface.borrow();
-            u64::from(surface.width)
-                * u64::from(surface.height)
-                * u64::from(surface.bytes_per_pixel)
-        })
+        .map(|surface| u64::from(surface.borrow().data_size()))
         .sum();
     let total = kernel32::lock().process_heap.size;
     (total, u64::from(total).saturating_sub(used) as u32)
@@ -721,33 +739,83 @@ pub fn blit_copy(
     src_ptr: u32,
     src_rect: Option<RECT>,
     color_key: Option<ColorKey>,
-) {
+) -> DD {
     let src_rc = state().surf.borrow_mut().get(&src_ptr).unwrap().clone();
     let dst_rc = state().surf.borrow_mut().get(&dst_ptr).unwrap().clone();
+    let (dest_format, dest_bpp, dest_size) = {
+        let dst = dst_rc.borrow();
+        (
+            dst.format.clone(),
+            dst.bytes_per_pixel,
+            (dst.width, dst.height),
+        )
+    };
+    if let Some(format) = super::dxt::Dxt::from_format(&dest_format) {
+        let pixels = {
+            let mut src = src_rc.borrow_mut();
+            if src_rect.is_some()
+                || dst_rect.is_some()
+                || color_key.is_some()
+                || super::dxt::Dxt::from_format(&src.format) != Some(format)
+                || dest_size != (src.width, src.height)
+            {
+                return DD::ERR_UNSUPPORTED;
+            }
+            let addr = src.lock(&mut ctx.memory);
+            ctx.memory[addr..][..src.data_size() as usize].to_vec()
+        };
+        let mut dst = dst_rc.borrow_mut();
+        let addr = dst.lock(&mut ctx.memory);
+        ctx.memory[addr..][..pixels.len()].copy_from_slice(&pixels);
+        dst.unlock(&mut ctx.memory);
+        return DD::OK;
+    }
 
     let (rows, row_bytes, row_count, bpp) = {
         let mut src = src_rc.borrow_mut();
         let addr = src.lock(&mut ctx.memory);
-        let bpp = src.bytes_per_pixel;
-        let stride = src.width * bpp;
         let rect = src_rect
             .unwrap_or_else(|| RECT::from_size(src.width, src.height))
             .clip_to_size(src.width, src.height);
-        let row_bytes = ((rect.right - rect.left).max(0) as u32 * bpp) as usize;
+        let width = (rect.right - rect.left).max(0) as usize;
         let row_count = (rect.bottom - rect.top).max(0) as usize;
-        let mut rows = Vec::with_capacity(row_bytes * row_count);
-        for y in rect.top..rect.bottom {
-            let start = addr + y as u32 * stride + rect.left as u32 * bpp;
-            rows.extend_from_slice(&ctx.memory[start..][..row_bytes]);
+        if super::dxt::Dxt::from_format(&src.format).is_some() {
+            if color_key.is_some()
+                || !(2..=4).contains(&dest_bpp)
+                || dest_format.dwFlags & 0x40 == 0
+            {
+                return DD::ERR_UNSUPPORTED;
+            }
+            let rgba = src.to_rgba(&ctx.memory, &None).unwrap();
+            let color = PackedColor::new(&dest_format);
+            let row_bytes = width * dest_bpp as usize;
+            let mut rows = Vec::with_capacity(row_bytes * row_count);
+            for y in rect.top..rect.bottom {
+                let start = (y as usize * src.width as usize + rect.left as usize) * 4;
+                for pixel in rgba[start..][..width * 4].chunks_exact(4) {
+                    let packed = color.pack(pixel.try_into().unwrap()).to_le_bytes();
+                    rows.extend_from_slice(&packed[..dest_bpp as usize]);
+                }
+            }
+            (rows, row_bytes, row_count, dest_bpp)
+        } else {
+            let bpp = src.bytes_per_pixel;
+            if dest_bpp != bpp || bpp == 0 {
+                log::warn!("blit between different pixel formats");
+                return DD::OK;
+            }
+            let stride = src.width * bpp;
+            let row_bytes = width * bpp as usize;
+            let mut rows = Vec::with_capacity(row_bytes * row_count);
+            for y in rect.top..rect.bottom {
+                let start = addr + y as u32 * stride + rect.left as u32 * bpp;
+                rows.extend_from_slice(&ctx.memory[start..][..row_bytes]);
+            }
+            (rows, row_bytes, row_count, bpp)
         }
-        (rows, row_bytes, row_count, bpp)
     };
 
     let mut dst = dst_rc.borrow_mut();
-    if dst.bytes_per_pixel != bpp {
-        log::warn!("blit between different pixel formats");
-        return;
-    }
     let addr = dst.lock(&mut ctx.memory);
     let stride = dst.width * bpp;
     let want = dst_rect.unwrap_or_else(|| RECT::from_size(dst.width, dst.height));
@@ -776,7 +844,7 @@ pub fn blit_copy(
                         4 => u32::from_le_bytes(pixel.try_into().unwrap()),
                         _ => {
                             log::warn!("colorkey blit at {bpp} bytes per pixel");
-                            return;
+                            return DD::OK;
                         }
                     };
                     if key.matches(value) {
@@ -789,6 +857,7 @@ pub fn blit_copy(
         }
     }
     dst.unlock(&mut ctx.memory);
+    DD::OK
 }
 
 pub fn surface_src_color_key(surface: u32) -> Option<ColorKey> {
@@ -875,8 +944,7 @@ pub fn blt(
     };
 
     let src_rect = read_rect(ctx, lpSrcRect);
-    blit_copy(ctx, this, dst_rect, lpDDSrcSurface, src_rect, color_key);
-    DD::OK
+    blit_copy(ctx, this, dst_rect, lpDDSrcSurface, src_rect, color_key)
 }
 
 pub fn blt_fast(
@@ -933,8 +1001,7 @@ pub fn blt_fast(
         lpDDSrcSurface,
         src_rect,
         color_key,
-    );
-    DD::OK
+    )
 }
 
 pub fn set_color_key(ctx: &mut Context, this: u32, dwFlags: u32, lpDDColorKey: u32) -> DD {

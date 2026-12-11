@@ -130,7 +130,6 @@ pub mod IDirect3DTexture2 {
         if !matching_dimensions {
             return DD::ERR_INVALIDPARAMS;
         }
-        super::super::ddraw::blit_copy(ctx, dst, None, src, None, None);
-        DD::OK
+        super::super::ddraw::blit_copy(ctx, dst, None, src, None, None)
     }
 }

@@ -123,6 +123,13 @@ pub mod IDirectDraw7 {
         let desc = <DDSURFACEDESC2>::read_from_prefix(&ctx.memory[lpDDSurfaceDesc2..])
             .unwrap()
             .0;
+        if desc.dwFlags.contains(DDSD::PIXELFORMAT)
+            && desc.ddpfPixelFormat.dwFlags & super::super::dxt::FOURCC != 0
+            && super::super::dxt::Dxt::from_format(&desc.ddpfPixelFormat).is_none()
+        {
+            ctx.memory.write(lplpDDSurface, 0u32);
+            return DD::ERR_UNSUPPORTED;
+        }
 
         let mut lock = kernel32::lock();
         let surface = ddraw.create_surface(&desc, &mut || {
@@ -719,12 +726,13 @@ pub mod IDirectDrawSurface7 {
     }
 
     fn describe(surface: &super::super::Surface) -> DDSURFACEDESC2 {
+        let (layout, size) = surface.layout();
         DDSURFACEDESC2 {
             dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
-            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT | DDSD::CAPS,
+            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | layout | DDSD::PIXELFORMAT | DDSD::CAPS,
             dwWidth: surface.width,
             dwHeight: surface.height,
-            lPitch_dwLinearSize: surface.width * surface.bytes_per_pixel,
+            lPitch_dwLinearSize: size,
             ddpfPixelFormat: surface.format.clone(),
             ddsCaps: surface.caps.clone(),
             ..Default::default()
@@ -774,8 +782,20 @@ pub mod IDirectDrawSurface7 {
             {
                 return DD::ERR_INVALIDPARAMS;
             }
-            offset = rect.top as u32 * desc.lPitch_dwLinearSize
-                + rect.left as u32 * surface.bytes_per_pixel;
+            if let Some(format) = super::super::dxt::Dxt::from_format(&surface.format) {
+                if rect.left % 4 != 0 || rect.top % 4 != 0 {
+                    return DD::ERR_INVALIDPARAMS;
+                }
+                offset = (rect.top as u32 / 4 * surface.width.div_ceil(4) + rect.left as u32 / 4)
+                    * format.block_bytes();
+                // A partial-width rectangle's rows are not contiguous.
+                desc.dwFlags.remove(DDSD::LINEARSIZE);
+                desc.dwFlags.insert(DDSD::PITCH);
+                desc.lPitch_dwLinearSize = surface.width.div_ceil(4) * format.block_bytes();
+            } else {
+                offset = rect.top as u32 * desc.lPitch_dwLinearSize
+                    + rect.left as u32 * surface.bytes_per_pixel;
+            }
             desc.dwWidth = (rect.right - rect.left) as u32;
             desc.dwHeight = (rect.bottom - rect.top) as u32;
         }

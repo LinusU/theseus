@@ -113,6 +113,13 @@ pub mod IDirectDraw {
         let desc = <DDSURFACEDESC>::ref_from_prefix(&ctx.memory[desc..])
             .unwrap()
             .0;
+        if desc.dwFlags.contains(DDSD::PIXELFORMAT)
+            && desc.ddpfPixelFormat.dwFlags & super::super::dxt::FOURCC != 0
+            && super::super::dxt::Dxt::from_format(&desc.ddpfPixelFormat).is_none()
+        {
+            ctx.memory.write(lplpDDSurface, 0u32);
+            return DD::ERR_UNSUPPORTED;
+        }
         let desc2 = DDSURFACEDESC2::from_desc(&desc);
         let mut state = kernel32::lock();
         let surface = ddraw.create_surface(&desc2, &mut || {
@@ -553,8 +560,11 @@ pub mod IDirectDrawSurface {
         let desc = {
             let surfaces = state().surf.borrow_mut();
             let surface = surfaces.get(&this).unwrap().borrow();
+            let (layout, size) = surface.layout();
             let bpp = surface.bytes_per_pixel * 8;
-            let pixel_format = if bpp == 8 {
+            let pixel_format = if layout == DDSD::LINEARSIZE {
+                surface.format.clone()
+            } else if bpp == 8 {
                 DDPIXELFORMAT {
                     dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
                     dwFlags: 0x40 | 0x20, // DDPF_RGB | DDPF_PALETTEINDEXED8
@@ -570,10 +580,10 @@ pub mod IDirectDrawSurface {
             };
             DDSURFACEDESC {
                 dwSize: std::mem::size_of::<DDSURFACEDESC>() as u32,
-                dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT,
+                dwFlags: DDSD::WIDTH | DDSD::HEIGHT | layout | DDSD::PIXELFORMAT,
                 dwWidth: surface.width,
                 dwHeight: surface.height,
-                lPitch_dwLinearSize: surface.width * surface.bytes_per_pixel,
+                lPitch_dwLinearSize: size,
                 ddpfPixelFormat: pixel_format,
                 ..DDSURFACEDESC::default()
             }
@@ -614,9 +624,11 @@ pub mod IDirectDrawSurface {
         assert_eq!(rect, 0);
 
         let pixels = surface.lock(&mut ctx.memory);
+        let (layout, size) = surface.layout();
         let desc = DDSURFACEDESC {
             dwSize: std::mem::size_of::<DDSURFACEDESC>() as u32,
-            lPitch_dwLinearSize: surface.width * surface.bytes_per_pixel,
+            dwFlags: layout | DDSD::LPSURFACE,
+            lPitch_dwLinearSize: size,
             lpSurface: pixels,
             ..DDSURFACEDESC::default()
         };

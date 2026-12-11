@@ -11,6 +11,7 @@ mod ddraw;
 mod ddraw1;
 mod ddraw2;
 mod ddraw7;
+mod dxt;
 mod gpu;
 pub mod types;
 
