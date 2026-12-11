@@ -750,16 +750,65 @@ pub fn SetWindowLongW(ctx: &mut Context, hwnd: HWND, index: i32, value: u32) -> 
 
 #[win32_derive::dllexport]
 pub fn SetWindowPos(
-    _ctx: &mut Context,
-    _hWnd: HWND,
+    ctx: &mut Context,
+    hWnd: HWND,
     _hWndInsertAfter: u32,
-    _X: i32,
-    _Y: i32,
-    _cx: i32,
-    _cy: i32,
-    _uFlags: u32,
+    X: i32,
+    Y: i32,
+    cx: i32,
+    cy: i32,
+    uFlags: u32,
 ) -> bool {
-    stub!(true)
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    let resized;
+    let moved;
+    let (width, height) = (cx.max(0) as u32, cy.max(0) as u32);
+    {
+        let windows = state().window.borrow();
+        let Some(window) = windows
+            .as_ref()
+            .filter(|window| window.borrow().hwnd == hWnd)
+        else {
+            kernel32::SetLastError(ctx, 1400); // ERROR_INVALID_WINDOW_HANDLE
+            return false;
+        };
+        let mut window = window.borrow_mut();
+        let origin = POINT { x: X, y: Y };
+        moved = {
+            let mut geometry = WINDOW_GEOMETRY.lock().unwrap();
+            let geometry = geometry.as_mut().unwrap();
+            let moved =
+                uFlags & SWP_NOMOVE == 0 && (geometry.origin.x != X || geometry.origin.y != Y);
+            if moved {
+                geometry.origin = origin;
+            }
+            moved
+        };
+        resized = uFlags & SWP_NOSIZE == 0 && (window.width != width || window.height != height);
+        if resized {
+            window.resize(ctx, width, height);
+            window.dirty = true;
+        }
+    }
+    use super::post_message;
+    if moved {
+        post_message(
+            hWnd,
+            WM::MOVE as u32,
+            0,
+            (Y as u32 & 0xffff) << 16 | X as u32 & 0xffff,
+        );
+    }
+    if resized {
+        post_message(
+            hWnd,
+            WM::SIZE as u32,
+            0,
+            (height & 0xffff) << 16 | width & 0xffff,
+        );
+    }
+    true
 }
 
 #[win32_derive::dllexport]
