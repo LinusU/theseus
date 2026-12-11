@@ -31,6 +31,11 @@ Look at how an existing program works under `out/`, e.g.
 files you add by hand. You then build/run the resulting project with the normal
 Rust build commands.
 
+Native runners can seed the guest registry with `THESEUS_REGISTRY`, a path to
+a Windows `.reg` file. Set `THESEUS_REGISTRY_STATE` to a separate writable file
+to keep guest registry changes across launches. Theseus creates the state file
+when the guest exits and loads it in preference to the seed on later launches.
+
 See [doc/development.md](doc/development.md) for more details on the code.
 
 ## License

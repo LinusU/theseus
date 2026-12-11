@@ -9,6 +9,7 @@ use crate::{
 
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
+    crate::advapi32::save_state();
     std::process::exit(uExitCode as i32);
 }
 

@@ -2,8 +2,12 @@
 //!
 //! The registry is an in-memory tree. It starts out empty unless
 //! THESEUS_REGISTRY names a file in Windows `.reg` syntax (see [`Registry::load`]),
-//! which is how a program's installer-written settings are supplied. Writes
-//! update the tree but are not persisted.
+//! which is how a program's installer-written settings are supplied. On native
+//! hosts THESEUS_REGISTRY_STATE can name a separate writable file for guest
+//! registry changes. Once created, it takes precedence over the seed file.
+
+#[cfg(not(target_family = "wasm"))]
+mod state_file;
 
 use std::{
     collections::{BTreeMap, HashMap, btree_map::Entry},
@@ -33,6 +37,7 @@ const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_family = "wasm"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {
     Sz(String),
     Dword(u32),
@@ -74,13 +79,17 @@ pub struct Registry {
     /// Open key handles => key path.
     handles: HashMap<HKEY, String>,
     next_handle: HKEY,
+    #[cfg(not(target_family = "wasm"))]
+    state_path: Option<std::path::PathBuf>,
 }
 
+#[cfg_attr(not(target_family = "wasm"), derive(serde::Serialize, serde::Deserialize))]
 struct RegistryKey {
     path: String,
     values: BTreeMap<String, NamedValue>,
 }
 
+#[cfg_attr(not(target_family = "wasm"), derive(serde::Serialize, serde::Deserialize))]
 struct NamedValue {
     name: String,
     value: Value,
@@ -256,9 +265,20 @@ pub fn registry() -> MutexGuard<'static, Option<Registry>> {
                 Err(err) => log::error!("THESEUS_REGISTRY={path}: {err}"),
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(path) = std::env::var_os("THESEUS_REGISTRY_STATE") {
+            registry.load_state(path.into());
+        }
         *lock = Some(registry);
     }
     lock
+}
+
+pub(crate) fn save_state() {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(registry) = REGISTRY.lock().unwrap().as_ref() {
+        registry.save_state();
+    }
 }
 
 fn read_opt_str(ctx: &Context, ptr: Ptr<u8>) -> String {

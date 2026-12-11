@@ -138,6 +138,7 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
         );
     }
     ctx.call32_x86(exe.entry_point, vec![]);
+    advapi32::save_state();
     // TODO: per Windows, we need to join any spawned threads here.
 }
 

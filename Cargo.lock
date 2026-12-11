@@ -1535,6 +1535,8 @@ dependencies = [
  "log",
  "pollster",
  "runtime",
+ "serde",
+ "serde_json",
  "wgpu",
  "widestring",
  "win32-derive",
