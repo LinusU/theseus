@@ -1,0 +1,6 @@
+# Generated from the game by translate.sh; not ours to commit.
+/data
+/src/generated
+/src/generated.rs
+/target
+/Cargo.lock

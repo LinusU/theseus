@@ -1,0 +1,17 @@
+# Not a member of the Theseus workspace: its code is generated from the game,
+# which not everyone has. Build it with
+#   cargo build --release --manifest-path out/bw1/Cargo.toml
+[package]
+name = "bw1"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+host = { path = "../../host" }
+runtime = { path = "../../runtime" }
+winapi = { path = "../../win32/winapi" }
+
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"
