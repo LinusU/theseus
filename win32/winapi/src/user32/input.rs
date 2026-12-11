@@ -440,6 +440,182 @@ fn shifted(shift: bool, plain: u8, shifted: u8) -> u8 {
     if shift { shifted } else { plain }
 }
 
+fn key_name(scan_code: u8, extended: bool) -> Option<&'static [u8]> {
+    Some(match scan_code {
+        0x01 => b"Esc",
+        0x02 => b"1",
+        0x03 => b"2",
+        0x04 => b"3",
+        0x05 => b"4",
+        0x06 => b"5",
+        0x07 => b"6",
+        0x08 => b"7",
+        0x09 => b"8",
+        0x0a => b"9",
+        0x0b => b"0",
+        0x0c => b"-",
+        0x0d => b"=",
+        0x0e => b"Backspace",
+        0x0f => b"Tab",
+        0x10 => b"Q",
+        0x11 => b"W",
+        0x12 => b"E",
+        0x13 => b"R",
+        0x14 => b"T",
+        0x15 => b"Y",
+        0x16 => b"U",
+        0x17 => b"I",
+        0x18 => b"O",
+        0x19 => b"P",
+        0x1a => b"[",
+        0x1b => b"]",
+        0x1c => {
+            if extended {
+                b"Num Enter"
+            } else {
+                b"Enter"
+            }
+        }
+        0x1d => {
+            if extended {
+                b"Right Ctrl"
+            } else {
+                b"Ctrl"
+            }
+        }
+        0x1e => b"A",
+        0x1f => b"S",
+        0x20 => b"D",
+        0x21 => b"F",
+        0x22 => b"G",
+        0x23 => b"H",
+        0x24 => b"J",
+        0x25 => b"K",
+        0x26 => b"L",
+        0x27 => b";",
+        0x28 => b"'",
+        0x29 => b"`",
+        0x2a => b"Left Shift",
+        0x2b => b"\\",
+        0x2c => b"Z",
+        0x2d => b"X",
+        0x2e => b"C",
+        0x2f => b"V",
+        0x30 => b"B",
+        0x31 => b"N",
+        0x32 => b"M",
+        0x33 => b",",
+        0x34 => b".",
+        0x35 if extended => b"Num /",
+        0x35 => b"/",
+        0x36 => b"Right Shift",
+        0x37 if extended => b"Print Screen",
+        0x37 => b"Num *",
+        0x38 => {
+            if extended {
+                b"Right Alt"
+            } else {
+                b"Alt"
+            }
+        }
+        0x39 => b"Space",
+        0x3a => b"Caps Lock",
+        0x3b => b"F1",
+        0x3c => b"F2",
+        0x3d => b"F3",
+        0x3e => b"F4",
+        0x3f => b"F5",
+        0x40 => b"F6",
+        0x41 => b"F7",
+        0x42 => b"F8",
+        0x43 => b"F9",
+        0x44 => b"F10",
+        0x45 => b"Num Lock",
+        0x46 => b"Scroll Lock",
+        0x47 if extended => b"Home",
+        0x47 => b"Num 7",
+        0x48 if extended => b"Up",
+        0x48 => b"Num 8",
+        0x49 if extended => b"Page Up",
+        0x49 => b"Num 9",
+        0x4a => b"Num -",
+        0x4b if extended => b"Left",
+        0x4b => b"Num 4",
+        0x4c => b"Num 5",
+        0x4d if extended => b"Right",
+        0x4d => b"Num 6",
+        0x4e => b"Num +",
+        0x4f if extended => b"End",
+        0x4f => b"Num 1",
+        0x50 if extended => b"Down",
+        0x50 => b"Num 2",
+        0x51 if extended => b"Page Down",
+        0x51 => b"Num 3",
+        0x52 if extended => b"Insert",
+        0x52 => b"Num 0",
+        0x53 if extended => b"Delete",
+        0x53 => b"Num Del",
+        0x57 => b"F11",
+        0x58 => b"F12",
+        0x5b if extended => b"Left Windows",
+        0x5c if extended => b"Right Windows",
+        0x5d if extended => b"Application",
+        _ => return None,
+    })
+}
+
+fn get_key_name_text(
+    ctx: &mut Context,
+    lparam: u32,
+    output: u32,
+    capacity: i32,
+    wide: bool,
+) -> i32 {
+    if capacity <= 0 || output < 0x1000 {
+        return 0;
+    }
+    let scan_code = (lparam >> 16) as u8;
+    let extended = lparam & (1 << 24) != 0;
+    let generic_modifier = lparam & (1 << 25) != 0;
+    let name = match (scan_code, generic_modifier) {
+        (0x1d, true) => Some(&b"Ctrl"[..]),
+        (0x2a | 0x36, true) => Some(&b"Shift"[..]),
+        (0x38, true) => Some(&b"Alt"[..]),
+        _ => key_name(scan_code, extended),
+    };
+    let Some(name) = name else {
+        return 0;
+    };
+    let count = name.len().min(capacity as usize - 1);
+    let stride = if wide { 2 } else { 1 };
+    let Some(output) = ctx
+        .memory
+        .bytes
+        .get_mut(output as usize..)
+        .and_then(|bytes| bytes.get_mut(..(count + 1) * stride))
+    else {
+        return 0;
+    };
+    for (dst, src) in output
+        .chunks_exact_mut(stride)
+        .zip(name[..count].iter().copied().chain(std::iter::once(0)))
+    {
+        dst.fill(0);
+        dst[0] = src;
+    }
+    count as i32
+}
+
+#[win32_derive::dllexport]
+pub fn GetKeyNameTextA(ctx: &mut Context, lParam: u32, lpString: u32, cchSize: i32) -> i32 {
+    get_key_name_text(ctx, lParam, lpString, cchSize, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetKeyNameTextW(ctx: &mut Context, lParam: u32, lpString: u32, cchSize: i32) -> i32 {
+    get_key_name_text(ctx, lParam, lpString, cchSize, true)
+}
+
 /// The character a WM_KEYDOWN translates to, or None for keys that produce no
 /// text. Used by TranslateMessage.
 pub fn char_for_key(vkey: u8) -> Option<u8> {
