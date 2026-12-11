@@ -57,7 +57,7 @@ fn month_lengths(year: u64) -> [u64; 12] {
     ]
 }
 
-fn filetime_from_calendar(fields: [u16; 8]) -> Option<u64> {
+pub(super) fn filetime_from_calendar(fields: [u16; 8]) -> Option<u64> {
     let [year, month, _, day, hour, minute, second, millis] = fields.map(u64::from);
     if !(FIRST_YEAR..=LAST_YEAR).contains(&year)
         || !(1..=12).contains(&month)
@@ -82,7 +82,7 @@ fn filetime_from_calendar(fields: [u16; 8]) -> Option<u64> {
     (time <= i64::MAX as u64).then_some(time)
 }
 
-fn calendar_from_filetime(time: u64) -> Option<[u16; 8]> {
+pub(super) fn calendar_from_filetime(time: u64) -> Option<[u16; 8]> {
     if time > i64::MAX as u64 {
         return None;
     }

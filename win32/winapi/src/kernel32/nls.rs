@@ -65,6 +65,229 @@ fn locale_text(kind: u32) -> Option<&'static str> {
     })
 }
 
+fn nls_error(ctx: &mut Context, error: u32) -> i32 {
+    super::SetLastError(ctx, error);
+    0
+}
+
+fn write_format(ctx: &mut Context, out: Ptr<u16>, capacity: i32, text: &str) -> i32 {
+    let utf16: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let count = utf16.len() as i32;
+    if capacity == 0 {
+        return count;
+    }
+    if capacity < 0 {
+        return nls_error(ctx, 87); // ERROR_INVALID_PARAMETER
+    }
+    if capacity < count || out.addr < 0x1000 {
+        return nls_error(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+    }
+    let Some(bytes) = ctx
+        .memory
+        .bytes
+        .get_mut(out.addr as usize..)
+        .and_then(|bytes| bytes.get_mut(..utf16.len() * 2))
+    else {
+        return nls_error(ctx, 87);
+    };
+    for (dst, ch) in bytes.chunks_exact_mut(2).zip(utf16) {
+        dst.copy_from_slice(&ch.to_le_bytes());
+    }
+    count
+}
+
+fn date_time_fields(ctx: &Context, value: Ptr<[u16; 8]>) -> Option<[u16; 8]> {
+    if value.addr == 0 {
+        super::time::calendar_from_filetime(super::time::filetime_from_host(
+            std::time::SystemTime::now(),
+        ))
+    } else {
+        value.read(&ctx.memory)
+    }
+}
+
+/// Expand runs of format letters, leaving quoted text and unknown letters
+/// unchanged. Empty replacements omit a field and its adjacent separator.
+fn format_picture(picture: &str, field: impl Fn(char, usize) -> Option<String>) -> String {
+    let mut chars = picture.chars().peekable();
+    let mut out = String::new();
+    let mut literal = String::new();
+    let mut omit_separator = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            while let Some(next) = chars.next() {
+                if next == '\'' {
+                    if chars.next_if_eq(&'\'').is_some() {
+                        literal.push('\'');
+                    } else {
+                        break;
+                    }
+                } else {
+                    literal.push(next);
+                }
+            }
+            continue;
+        }
+        let mut count = 1;
+        while chars.next_if_eq(&ch).is_some() {
+            count += 1;
+        }
+        match field(ch, count) {
+            Some(part) if part.is_empty() => {
+                literal.clear();
+                omit_separator = true;
+            }
+            Some(part) => {
+                if !omit_separator || !out.is_empty() {
+                    out += &literal;
+                }
+                literal.clear();
+                out += &part;
+                omit_separator = false;
+            }
+            None => literal.extend(std::iter::repeat_n(ch, count)),
+        }
+    }
+    if !omit_separator {
+        out += &literal;
+    }
+    out
+}
+
+#[win32_derive::dllexport]
+pub fn GetDateFormatW(
+    ctx: &mut Context,
+    locale: u32,
+    flags: u32,
+    date: Ptr<[u16; 8]>,
+    pattern: Ptr<u16>,
+    out: Ptr<u16>,
+    capacity: i32,
+) -> i32 {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    if !matches!(locale, 0 | 0x7f | 0x400 | 0x800 | DEFAULT_LCID) {
+        return nls_error(ctx, 87);
+    }
+    let Some([year, month, _, day, ..]) = date_time_fields(ctx, date) else {
+        return nls_error(ctx, 87);
+    };
+    let Some([_, _, weekday, ..]) =
+        super::time::filetime_from_calendar([year, month, 0, day, 0, 0, 0, 0])
+            .and_then(super::time::calendar_from_filetime)
+    else {
+        return nls_error(ctx, 87);
+    };
+    if flags & !0xc000_000f != 0 || (pattern.addr != 0 && flags & !0x4000_0000 != 0) {
+        return nls_error(ctx, 1004); // ERROR_INVALID_FLAGS
+    }
+    let picture = if pattern.addr != 0 {
+        ctx.memory.read_wstr(pattern.addr).to_string_lossy()
+    } else {
+        match flags & 0x0b {
+            0 | 1 => locale_text(0x001f).unwrap(),
+            2 => locale_text(0x0020).unwrap(),
+            8 => "MMMM yyyy",
+            _ => return nls_error(ctx, 1004),
+        }
+        .to_owned()
+    };
+    let weekday = DAYS[weekday as usize];
+    let month_name = MONTHS[month as usize - 1];
+    let text = format_picture(&picture, |ch, count| {
+        Some(match (ch, count) {
+            ('d', 1) => day.to_string(),
+            ('d', 2) => format!("{day:02}"),
+            ('d', 3) => weekday[..3].to_owned(),
+            ('d', _) => weekday.to_owned(),
+            ('M', 1) => month.to_string(),
+            ('M', 2) => format!("{month:02}"),
+            ('M', 3) => month_name[..3].to_owned(),
+            ('M', _) => month_name.to_owned(),
+            ('y', 1 | 2) => format!("{:02}", year % 100),
+            ('y', _) => format!("{year:04}"),
+            ('g', _) => "A.D.".to_owned(),
+            _ => return None,
+        })
+    });
+    write_format(ctx, out, capacity, &text)
+}
+
+#[win32_derive::dllexport]
+pub fn GetTimeFormatW(
+    ctx: &mut Context,
+    locale: u32,
+    flags: u32,
+    time: Ptr<[u16; 8]>,
+    pattern: Ptr<u16>,
+    out: Ptr<u16>,
+    capacity: i32,
+) -> i32 {
+    const NO_MINUTES_OR_SECONDS: u32 = 1;
+    const NO_SECONDS: u32 = 2;
+    const NO_MARKER: u32 = 4;
+    const FORCE_24_HOURS: u32 = 8;
+    if !matches!(locale, 0 | 0x7f | 0x400 | 0x800 | DEFAULT_LCID) {
+        return nls_error(ctx, 87);
+    }
+    if flags & !0xc000_000f != 0 || (pattern.addr != 0 && flags & 0x8000_0000 != 0) {
+        return nls_error(ctx, 1004);
+    }
+    let Some([_, _, _, _, hour, minute, second, millis]) = date_time_fields(ctx, time) else {
+        return nls_error(ctx, 87);
+    };
+    if hour >= 24 || minute >= 60 || second >= 60 || millis >= 1000 {
+        return nls_error(ctx, 87);
+    }
+    let picture = if pattern.addr == 0 {
+        locale_text(0x1003).unwrap().to_owned()
+    } else {
+        ctx.memory.read_wstr(pattern.addr).to_string_lossy()
+    };
+    let marker = locale_text(if hour < 12 { 0x0028 } else { 0x0029 }).unwrap();
+    let text = format_picture(&picture, |ch, count| {
+        let value = match ch {
+            'm' if flags & NO_MINUTES_OR_SECONDS != 0 => return Some(String::new()),
+            's' if flags & (NO_MINUTES_OR_SECONDS | NO_SECONDS) != 0 => return Some(String::new()),
+            't' if flags & NO_MARKER != 0 => return Some(String::new()),
+            't' if count == 1 => return Some(marker[..1].to_owned()),
+            't' => return Some(marker.to_owned()),
+            'h' if flags & FORCE_24_HOURS == 0 => (hour + 11) % 12 + 1,
+            'h' | 'H' => hour,
+            'm' => minute,
+            's' => second,
+            _ => return None,
+        };
+        Some(if count == 1 {
+            value.to_string()
+        } else {
+            format!("{value:02}")
+        })
+    });
+    write_format(ctx, out, capacity, &text)
+}
+
 fn get_locale_info(
     ctx: &mut Context,
     locale: u32,
