@@ -8,6 +8,8 @@
 
 use std::sync::LazyLock;
 
+#[cfg(not(target_family = "wasm"))]
+pub mod control;
 pub mod fs;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;

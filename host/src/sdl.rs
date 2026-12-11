@@ -305,6 +305,9 @@ impl MainThread {
     }
 
     pub fn poll(&self) -> Option<host::Message> {
+        if let Some(msg) = host::control::take_injected() {
+            return Some(msg);
+        }
         let event = unsafe {
             let mut event = MaybeUninit::uninit();
             if !sdl::events::SDL_PollEvent(event.as_mut_ptr()) {
@@ -318,10 +321,14 @@ impl MainThread {
 
     pub fn wait(&self) -> host::Message {
         loop {
+            if let Some(msg) = host::control::take_injected() {
+                return msg;
+            }
             let event = unsafe {
                 let mut event = MaybeUninit::uninit();
-                if !sdl::events::SDL_WaitEvent(event.as_mut_ptr()) {
-                    panic!();
+                // Wake now and then for injected messages, which SDL knows nothing of.
+                if !sdl::events::SDL_WaitEventTimeout(event.as_mut_ptr(), 10) {
+                    continue;
                 };
                 event.assume_init()
             };
@@ -335,11 +342,23 @@ impl MainThread {
 pub struct Surface {
     /// null when running in headless mode
     texture: *mut sdl::render::SDL_Texture,
+    width: u32,
+    height: u32,
+    /// The last pixels set, tightly packed, kept only for a present hook.
+    pixels: Vec<u8>,
 }
 
 impl Surface {
     /// pixels are RGBA in memory
     pub fn set_pixels(&mut self, pixels: &[u8], stride: u32) {
+        if host::control::present_hook().is_some() {
+            let row = self.width as usize * 4;
+            self.pixels.clear();
+            for y in 0..self.height as usize {
+                let start = y * stride as usize;
+                self.pixels.extend_from_slice(&pixels[start..start + row]);
+            }
+        }
         if self.texture.is_null() {
             return;
         }
@@ -373,6 +392,9 @@ impl Window {
         if self.window.is_null() {
             return Surface {
                 texture: std::ptr::null_mut(),
+                width,
+                height,
+                pixels: Vec::new(),
             };
         }
         unsafe {
@@ -384,7 +406,12 @@ impl Window {
                 width as i32,
                 height as i32,
             ));
-            Surface { texture }
+            Surface {
+                texture,
+                width,
+                height,
+                pixels: Vec::new(),
+            }
         }
     }
 
@@ -402,6 +429,11 @@ impl Window {
     }
 
     pub fn render(&mut self, surface: &mut Surface) {
+        if let Some(hook) = host::control::present_hook() {
+            if !surface.pixels.is_empty() {
+                hook(&surface.pixels, surface.width, surface.height);
+            }
+        }
         if self.window.is_null() {
             return;
         }
@@ -569,11 +601,19 @@ impl Host {
         }
     }
 
+    /// Guest milliseconds: stands still while a controller has the clock
+    /// stopped (see [`control::pause_clock`](crate::control::pause_clock)).
     pub fn time(&self) -> u32 {
-        unsafe { sdl::timer::SDL_GetTicks() as u32 }
+        (self.performance_counter() / 1_000) as u32
     }
 
+    /// Guest microseconds, like [`time`](Self::time).
     pub fn performance_counter(&self) -> u64 {
+        crate::control::guest_micros(self.raw_performance_counter())
+    }
+
+    /// Host microseconds, which keep running whatever the guest's clock does.
+    pub fn raw_performance_counter(&self) -> u64 {
         unsafe { sdl::timer::SDL_GetTicksNS() / 1_000 }
     }
 
