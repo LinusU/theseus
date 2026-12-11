@@ -78,6 +78,7 @@ pub enum WM {
     RBUTTONUP = 0x205,
     MBUTTONDOWN = 0x207,
     MBUTTONUP = 0x208,
+    MOUSEWHEEL = 0x20a,
     MOUSELEAVE = 0x2a3,
 }
 
@@ -354,6 +355,7 @@ impl MessageQueue {
                 host::Message::MouseDown(mouse)
                 | host::Message::MouseUp(mouse)
                 | host::Message::MouseMove(mouse) => input.on_mouse(mouse),
+                host::Message::MouseWheel(mouse, delta) => input.on_mouse_wheel(mouse, *delta),
                 _ => {}
             }
         }
@@ -378,6 +380,19 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
+            MouseWheel(mouse, delta) => {
+                let mut msg = mouse_msg(WM::MOUSEWHEEL, hwnd, &mouse);
+                let input = lock_input();
+                if input.key_down(0x10) {
+                    msg.wParam |= MK::SHIFT.bits();
+                }
+                if input.key_down(0x11) {
+                    msg.wParam |= MK::CONTROL.bits();
+                }
+                msg.wParam |= u32::from(delta as u16) << 16;
+                msg.lParam = u32::from(msg.pt.y as u16) << 16 | u32::from(msg.pt.x as u16);
+                msg
+            }
             MouseLeave => unreachable!(),
             KeyDown(key) => key_msg(hwnd, &key, true),
             KeyUp(key) => key_msg(hwnd, &key, false),

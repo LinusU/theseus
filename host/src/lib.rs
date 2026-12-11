@@ -71,6 +71,7 @@ pub enum Message {
     MouseDown(MouseMessage),
     MouseUp(MouseMessage),
     MouseMove(MouseMessage),
+    MouseWheel(MouseMessage, i16),
     MouseLeave,
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),

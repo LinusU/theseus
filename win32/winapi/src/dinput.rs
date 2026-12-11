@@ -442,12 +442,9 @@ pub mod IDirectInputDevice {
                 buf[..keys].copy_from_slice(&input.dik_state()[..keys]);
             }
             DeviceKind::Mouse => {
-                let (dx, dy) = input.mouse.take_motion();
                 // DIMOUSESTATE: lX, lY, lZ, then rgbButtons.
-                for (ofs, value) in [(0, dx), (4, dy), (8, 0)] {
-                    if ofs + 4 <= len {
-                        buf[ofs..ofs + 4].copy_from_slice(&value.to_le_bytes());
-                    }
+                for (axis, value) in buf[..12].chunks_exact_mut(4).zip(input.mouse.take_motion()) {
+                    axis.copy_from_slice(&value.to_le_bytes());
                 }
                 for (index, &button) in input.mouse.buttons.iter().enumerate() {
                     if 12 + index < len {

@@ -288,6 +288,15 @@ impl WebHostSendChannel {
                     host::Message::KeyUp(key)
                 }
             }
+            7 => host::Message::MouseWheel(
+                host::MouseMessage {
+                    x: buf[1] as u32,
+                    y: buf[2] as u32,
+                    button: host::MouseButton::empty(),
+                    buttons: host::MouseButton::from_bits_truncate((buf[3] >> 16) as u16),
+                },
+                buf[3] as i16,
+            ),
             msg => todo!("host message {msg}"),
         })
     }

@@ -211,6 +211,25 @@ impl MainThread {
                         buttons: mouse_buttons_from_sdl(event.state),
                     }));
                 }
+                SDL_EventType::MOUSE_WHEEL => {
+                    let event = &event.wheel;
+                    let delta = (event.y * 120.0).round() as i16;
+                    let delta = if event.direction == sdl::mouse::SDL_MOUSEWHEEL_FLIPPED {
+                        delta.saturating_neg()
+                    } else {
+                        delta
+                    };
+                    if delta == 0 {
+                        return None;
+                    }
+                    let mouse = host::MouseMessage {
+                        x: event.mouse_x as i32 as u32,
+                        y: event.mouse_y as i32 as u32,
+                        button: host::MouseButton::empty(),
+                        buttons: self.buttons.get(),
+                    };
+                    return Some(host::Message::MouseWheel(mouse, delta));
+                }
                 SDL_EventType::MOUSE_BUTTON_DOWN | SDL_EventType::MOUSE_BUTTON_UP => {
                     let event = &event.button;
                     let button = match event.button as _ {

@@ -98,6 +98,7 @@ pub struct DIMOUSESTATE {
 
 const MOUSE_AXIS_X: u32 = std::mem::offset_of!(DIMOUSESTATE, lX) as u32;
 const MOUSE_AXIS_Y: u32 = std::mem::offset_of!(DIMOUSESTATE, lY) as u32;
+const MOUSE_AXIS_Z: u32 = std::mem::offset_of!(DIMOUSESTATE, lZ) as u32;
 const MOUSE_BUTTON_0: u32 = std::mem::offset_of!(DIMOUSESTATE, rgbButtons) as u32;
 
 pub struct Mouse {
@@ -108,6 +109,7 @@ pub struct Mouse {
     /// report relative motion, so reading resets this.
     dx: i32,
     dy: i32,
+    wheel: i32,
     /// Button state, indexed as DIMOUSESTATE::rgbButtons: left, right, middle.
     pub buttons: [u8; MOUSE_BUTTONS],
     /// False until the first host mouse event, so the initial position doesn't
@@ -122,6 +124,7 @@ impl Default for Mouse {
             y: 0,
             dx: 0,
             dy: 0,
+            wheel: 0,
             buttons: [0; MOUSE_BUTTONS],
             have_position: false,
         }
@@ -131,11 +134,12 @@ impl Default for Mouse {
 impl Mouse {
     /// Consume the accumulated relative motion, as a read of a relative-axis
     /// device does.
-    pub fn take_motion(&mut self) -> (i32, i32) {
-        let motion = (self.dx, self.dy);
-        self.dx = 0;
-        self.dy = 0;
-        motion
+    pub fn take_motion(&mut self) -> [i32; 3] {
+        [
+            std::mem::take(&mut self.dx),
+            std::mem::take(&mut self.dy),
+            std::mem::take(&mut self.wheel),
+        ]
     }
 
     /// Move the tracked cursor without generating relative motion, so a
@@ -356,6 +360,18 @@ impl Input {
         } else {
             self.mouse_buffer.size
         }
+    }
+
+    pub fn on_mouse_wheel(&mut self, mouse: &host::MouseMessage, delta: i16) {
+        self.on_mouse(mouse);
+        self.mouse.wheel = self.mouse.wheel.saturating_add(i32::from(delta));
+        let sequence = self.next_sequence();
+        self.mouse_buffer.push(DeviceEvent {
+            ofs: MOUSE_AXIS_Z,
+            data: i32::from(delta) as u32,
+            time: host::host().time(),
+            sequence,
+        });
     }
 
     pub fn set_buffer_size(&mut self, keyboard: bool, size: usize) {

@@ -37,6 +37,7 @@ class MessageQueue {
     dom.onmousedown = this.enqueue;
     dom.onmouseup = this.enqueue;
     dom.onmousemove = this.enqueue;
+    dom.addEventListener("wheel", this.enqueue, { passive: false });
     dom.oncontextmenu = this.discard;
   }
 }
@@ -138,6 +139,7 @@ class Host implements exe.WasmHost {
       mousedown: 2,
       mouseup: 3,
       mousemove: 4,
+      wheel: 7,
     };
     const code = typeToCode[event.type];
     if (code === undefined) throw new Error();
@@ -147,6 +149,15 @@ class Host implements exe.WasmHost {
       case "mousemove": {
         const e = event as MouseEvent;
         return [typeToCode[e.type]!, e.offsetX, e.offsetY, 1 << e.button];
+      }
+      case "wheel": {
+        const e = event as WheelEvent;
+        const units = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40
+          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 120
+          : 1.2;
+        const delta = Math.max(-32768, Math.min(32767, Math.round(-e.deltaY * units)));
+        const buttons = (e.buttons & 1) | ((e.buttons & 2) << 1) | ((e.buttons & 4) >> 1);
+        return [code, e.offsetX, e.offsetY, (buttons << 16) | (delta & 0xffff)];
       }
       default:
         throw new Error();
