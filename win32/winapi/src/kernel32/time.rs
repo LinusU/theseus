@@ -254,3 +254,144 @@ mod tests {
         assert_eq!(calendar_from_filetime(1 << 63), None);
     }
 }
+
+/// Format a SYSTEMTIME (or now, if `time` is null) with a Windows date or
+/// time picture such as "dd/MM/yyyy" or "HH:mm:ss", in English.
+fn format_time(ctx: &mut Context, time: crate::Ptr<[u16; 8]>, picture: &str) -> String {
+    let fields = if time.addr != 0 {
+        time.read(&ctx.memory).unwrap_or_default()
+    } else {
+        calendar_from_filetime(filetime_from_host(std::time::SystemTime::now())).unwrap_or_default()
+    };
+    let [year, month, weekday, day, hour, minute, second, _] = fields.map(u32::from);
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let month_name = MONTHS[(month.clamp(1, 12) - 1) as usize];
+    let day_name = DAYS[(weekday % 7) as usize];
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+    let mut out = String::new();
+    let chars: Vec<char> = picture.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            let end = chars[i + 1..]
+                .iter()
+                .position(|&c| c == '\'')
+                .map_or(chars.len(), |p| i + 1 + p);
+            out.extend(&chars[i + 1..end]);
+            i = end + 1;
+            continue;
+        }
+        let run = chars[i..].iter().take_while(|&&r| r == c).count();
+        let n = run;
+        i += run;
+        match (c, n) {
+            ('d', 1) => out += &day.to_string(),
+            ('d', 2) => out += &format!("{day:02}"),
+            ('d', 3) => out += &day_name[..3],
+            ('d', _) => out += day_name,
+            ('M', 1) => out += &month.to_string(),
+            ('M', 2) => out += &format!("{month:02}"),
+            ('M', 3) => out += &month_name[..3],
+            ('M', _) => out += month_name,
+            ('y', 1) => out += &(year % 100).to_string(),
+            ('y', 2) => out += &format!("{:02}", year % 100),
+            ('y', _) => out += &year.to_string(),
+            ('g', _) => out += "A.D.",
+            ('h', 1) => out += &hour12.to_string(),
+            ('h', _) => out += &format!("{hour12:02}"),
+            ('H', 1) => out += &hour.to_string(),
+            ('H', _) => out += &format!("{hour:02}"),
+            ('m', 1) => out += &minute.to_string(),
+            ('m', _) => out += &format!("{minute:02}"),
+            ('s', 1) => out += &second.to_string(),
+            ('s', _) => out += &format!("{second:02}"),
+            ('t', 1) => out += if hour < 12 { "A" } else { "P" },
+            ('t', _) => out += if hour < 12 { "AM" } else { "PM" },
+            _ => out.extend(std::iter::repeat_n(c, n)),
+        }
+    }
+    out
+}
+
+/// Write `text` for a Get*FormatA caller: its length with the NUL, or the
+/// length it needs when `size` is 0.
+fn put_formatted(ctx: &mut Context, out: crate::Ptr<u8>, size: u32, text: &str) -> u32 {
+    let len = text.len() as u32 + 1;
+    if size == 0 {
+        return len;
+    }
+    if size < len {
+        super::SetLastError(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    ctx.memory[out.addr..][..text.len()].copy_from_slice(text.as_bytes());
+    ctx.memory.write::<u8>(out.addr + text.len() as u32, 0);
+    len
+}
+
+#[win32_derive::dllexport]
+pub fn GetDateFormatA(
+    ctx: &mut Context,
+    _Locale: u32,
+    dwFlags: u32,
+    lpDate: crate::Ptr<[u16; 8]>,
+    lpFormat: crate::Ptr<u8>,
+    lpDateStr: crate::Ptr<u8>,
+    cchDate: u32,
+) -> u32 {
+    const DATE_LONGDATE: u32 = 2;
+    let picture = if lpFormat.addr != 0 {
+        ctx.memory.read_str(lpFormat.addr)
+    } else if dwFlags & DATE_LONGDATE != 0 {
+        "dddd, MMMM dd, yyyy".into()
+    } else {
+        "M/d/yyyy".into()
+    };
+    let text = format_time(ctx, lpDate, &picture);
+    put_formatted(ctx, lpDateStr, cchDate, &text)
+}
+
+#[win32_derive::dllexport]
+pub fn GetTimeFormatA(
+    ctx: &mut Context,
+    _Locale: u32,
+    dwFlags: u32,
+    lpTime: crate::Ptr<[u16; 8]>,
+    lpFormat: crate::Ptr<u8>,
+    lpTimeStr: crate::Ptr<u8>,
+    cchTime: u32,
+) -> u32 {
+    const TIME_NOSECONDS: u32 = 2;
+    let picture = if lpFormat.addr != 0 {
+        ctx.memory.read_str(lpFormat.addr)
+    } else if dwFlags & TIME_NOSECONDS != 0 {
+        "h:mm tt".into()
+    } else {
+        "h:mm:ss tt".into()
+    };
+    let text = format_time(ctx, lpTime, &picture);
+    put_formatted(ctx, lpTimeStr, cchTime, &text)
+}
