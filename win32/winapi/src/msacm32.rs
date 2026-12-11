@@ -1,6 +1,8 @@
-//! Audio Compression Manager. Games probe it to decide whether sound is
-//! available; we report a working ACM with no codecs installed, which is all
-//! PCM playback needs.
+//! Audio Compression Manager, including synchronous Microsoft ADPCM decoding.
+
+mod stream;
+
+pub use stream::*;
 
 use runtime::Context;
 
@@ -30,10 +32,8 @@ pub fn acmMetrics(
         // format buffer with this, so it has to cover WAVEFORMATEX plus the
         // extra bytes a compressed format would carry.
         Ok(ACM_METRIC::MAX_SIZE_FORMAT) | Ok(ACM_METRIC::MAX_SIZE_FILTER) => 64,
-        // No codecs: PCM needs no conversion.
-        Ok(ACM_METRIC::COUNT_DRIVERS)
-        | Ok(ACM_METRIC::COUNT_CODECS)
-        | Ok(ACM_METRIC::COUNT_CONVERTERS)
+        Ok(ACM_METRIC::COUNT_DRIVERS) | Ok(ACM_METRIC::COUNT_CODECS) => 1,
+        Ok(ACM_METRIC::COUNT_CONVERTERS)
         | Ok(ACM_METRIC::COUNT_FILTERS)
         | Ok(ACM_METRIC::COUNT_DISABLED) => 0,
         Err(metric) => {
