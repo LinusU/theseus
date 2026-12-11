@@ -584,6 +584,76 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     host::fs::remove_file(&resolve_path(&name)).is_ok()
 }
 
+#[win32_derive::dllexport]
+pub fn CopyFileA(ctx: &mut Context, source: Ptr<u8>, dest: Ptr<u8>, fail_if_exists: bool) -> bool {
+    if source.addr == 0 || dest.addr == 0 {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let source = ctx.memory.read_str(source.addr);
+    let dest = ctx.memory.read_str(dest.addr);
+    copy_file(ctx, &source, &dest, fail_if_exists)
+}
+
+#[win32_derive::dllexport]
+pub fn CopyFileW(
+    ctx: &mut Context,
+    source: Ptr<u16>,
+    dest: Ptr<u16>,
+    fail_if_exists: bool,
+) -> bool {
+    if source.addr == 0 || dest.addr == 0 {
+        super::SetLastError(ctx, 87);
+        return false;
+    }
+    let source = ctx.memory.read_wstr(source.addr).to_string_lossy();
+    let dest = ctx.memory.read_wstr(dest.addr).to_string_lossy();
+    copy_file(ctx, &source, &dest, fail_if_exists)
+}
+
+fn copy_file(ctx: &mut Context, source: &str, dest: &str, fail_if_exists: bool) -> bool {
+    use std::io::ErrorKind;
+    let source_path = resolve_path(source);
+    let dest_path = resolve_path(dest);
+    let result = (|| {
+        let mut source = host::fs::OpenOptions::new().read(true).open(&source_path)?;
+        let info = source.info()?;
+        if info.is_directory {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+        let mut dest = host::fs::OpenOptions::new()
+            .write(true)
+            .create(!fail_if_exists)
+            .create_new(fail_if_exists)
+            .open(&dest_path)?;
+        let dest_info = dest.info()?;
+        if source_path == dest_path
+            || (info.file_index != 0
+                && info.file_index == dest_info.file_index
+                && info.volume == dest_info.volume)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        dest.set_len(0)?;
+        std::io::copy(&mut source, &mut dest)?;
+        dest.flush()
+    })();
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            let code = match err.kind() {
+                ErrorKind::AlreadyExists => 80, // ERROR_FILE_EXISTS
+                ErrorKind::NotFound if !host::fs::exists(&source_path) => 2, // ERROR_FILE_NOT_FOUND
+                ErrorKind::NotFound | ErrorKind::NotADirectory => 3, // ERROR_PATH_NOT_FOUND
+                ErrorKind::InvalidInput => 32,  // ERROR_SHARING_VIOLATION
+                _ => 5,                         // ERROR_ACCESS_DENIED
+            };
+            super::SetLastError(ctx, code);
+            false
+        }
+    }
+}
+
 fn create_directory(ctx: &mut Context, name: &str) -> bool {
     if name.is_empty() {
         super::SetLastError(ctx, 3); // ERROR_PATH_NOT_FOUND
