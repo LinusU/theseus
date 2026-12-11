@@ -57,6 +57,8 @@ impl Renderer {
                 dst.copy_from_slice(&raw[..size]);
             }
         }
+        surface.mark_changed();
+        target.generation = surface.generation;
         target.dirty = false;
         true
     }
