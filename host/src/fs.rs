@@ -168,6 +168,39 @@ mod imp {
         std::fs::remove_file(path)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn rename(source: &Path, dest: &Path) -> Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let source = CString::new(source.as_os_str().as_bytes())?;
+        let dest = CString::new(dest.as_os_str().as_bytes())?;
+        // Both path buffers are NUL-terminated and live through the call.
+        #[cfg(target_os = "macos")]
+        let status = unsafe { libc::renamex_np(source.as_ptr(), dest.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(target_os = "linux")]
+        let status = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                dest.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn rename(source: &Path, dest: &Path) -> Result<()> {
+        if dest.symlink_metadata().is_ok() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::rename(source, dest)
+    }
+
     pub fn create_dir(path: &Path) -> Result<()> {
         std::fs::create_dir(path)
     }
@@ -471,6 +504,27 @@ mod imp {
         Ok(())
     }
 
+    pub fn rename(source: &Path, dest: &Path) -> Result<()> {
+        let source = normalize(source);
+        let dest = normalize(dest);
+        let data = {
+            let mut state = fs();
+            let state = state.as_mut().unwrap();
+            if state.files.contains_key(&dest) || state.is_dir(&dest) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            let (parent, _) = dest.rsplit_once('/').unwrap();
+            if !state.is_dir(if parent.is_empty() { "/" } else { parent }) {
+                return Err(not_found());
+            }
+            let data = state.files.remove(&source).ok_or_else(not_found)?;
+            state.files.insert(dest.clone(), data.clone());
+            data
+        };
+        crate::host().persist_file(&dest, &data);
+        Ok(())
+    }
+
     /// The prefix every path inside `dir` starts with, without doubling the
     /// slash at the root.
     fn dir_prefix(dir: &str) -> String {
@@ -510,5 +564,6 @@ mod imp {
 #[cfg(target_family = "wasm")]
 pub use imp::mount;
 pub use imp::{
-    File, create_dir, current_dir, exists, is_dir, open, read_dir, remove_file, set_current_dir,
+    File, create_dir, current_dir, exists, is_dir, open, read_dir, remove_file, rename,
+    set_current_dir,
 };

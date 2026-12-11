@@ -442,6 +442,7 @@ dependencies = [
  "bitflags",
  "console_error_panic_hook",
  "js-sys",
+ "libc",
  "log",
  "logger",
  "sdl3-sys",

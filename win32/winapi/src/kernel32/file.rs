@@ -654,6 +654,48 @@ fn copy_file(ctx: &mut Context, source: &str, dest: &str, fail_if_exists: bool) 
     }
 }
 
+#[win32_derive::dllexport]
+pub fn MoveFileA(ctx: &mut Context, source: Ptr<u8>, dest: Ptr<u8>) -> bool {
+    if source.addr == 0 || dest.addr == 0 {
+        super::SetLastError(ctx, 87);
+        return false;
+    }
+    let source = ctx.memory.read_str(source.addr);
+    let dest = ctx.memory.read_str(dest.addr);
+    move_file(ctx, &source, &dest)
+}
+
+#[win32_derive::dllexport]
+pub fn MoveFileW(ctx: &mut Context, source: Ptr<u16>, dest: Ptr<u16>) -> bool {
+    if source.addr == 0 || dest.addr == 0 {
+        super::SetLastError(ctx, 87);
+        return false;
+    }
+    let source = ctx.memory.read_wstr(source.addr).to_string_lossy();
+    let dest = ctx.memory.read_wstr(dest.addr).to_string_lossy();
+    move_file(ctx, &source, &dest)
+}
+
+fn move_file(ctx: &mut Context, source: &str, dest: &str) -> bool {
+    use std::io::ErrorKind;
+    let source = resolve_path(source);
+    let dest = resolve_path(dest);
+    match host::fs::rename(&source, &dest) {
+        Ok(()) => true,
+        Err(err) => {
+            let code = match err.kind() {
+                ErrorKind::AlreadyExists => 183, // ERROR_ALREADY_EXISTS
+                ErrorKind::NotFound if !host::fs::exists(&source) => 2, // ERROR_FILE_NOT_FOUND
+                ErrorKind::NotFound | ErrorKind::NotADirectory => 3, // ERROR_PATH_NOT_FOUND
+                ErrorKind::CrossesDevices => 17, // ERROR_NOT_SAME_DEVICE
+                _ => 5,                          // ERROR_ACCESS_DENIED
+            };
+            super::SetLastError(ctx, code);
+            false
+        }
+    }
+}
+
 fn create_directory(ctx: &mut Context, name: &str) -> bool {
     if name.is_empty() {
         super::SetLastError(ctx, 3); // ERROR_PATH_NOT_FOUND
