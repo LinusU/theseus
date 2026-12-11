@@ -23,6 +23,8 @@ pub mod ole32;
 mod point;
 mod ptr;
 mod rect;
+#[cfg(not(target_family = "wasm"))]
+pub mod serve;
 pub mod shell32;
 pub mod trace;
 pub mod user32;

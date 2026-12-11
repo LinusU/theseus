@@ -1532,6 +1532,7 @@ dependencies = [
  "bytemuck",
  "exe",
  "host",
+ "libc",
  "log",
  "pollster",
  "runtime",
