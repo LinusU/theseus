@@ -55,7 +55,7 @@ struct VIn {
     @location(6) fog_color: vec3f,
 };
 struct VOut {
-    @builtin(position) pos: vec4f,
+    @invariant @builtin(position) pos: vec4f,
     @location(0) color: vec4f,
     @location(1) specular: vec4f,
     @location(2) uv: vec2f,
