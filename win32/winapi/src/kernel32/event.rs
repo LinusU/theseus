@@ -11,7 +11,7 @@ use crate::{HANDLE, Ptr, kernel32::lock};
 pub enum Object {
     Thread(Arc<super::ThreadObject>),
     Event(Arc<Event>),
-    Mutex,
+    Mutex(Arc<GuestMutex>),
     File(host::fs::File),
     FindHandle(crate::kernel32::FindHandle),
 }
@@ -53,54 +53,113 @@ impl Event {
     }
 }
 
+pub struct GuestMutex {
+    state: Mutex<MutexOwnership>,
+}
+
+#[derive(Default)]
+struct MutexOwnership {
+    owner: u32,
+    depth: u32,
+    abandoned: bool,
+}
+
+enum Waitable {
+    Event(Arc<Event>),
+    Mutex(Arc<GuestMutex>),
+}
+
+impl Waitable {
+    fn from_object(object: &Object) -> Option<Self> {
+        match object {
+            Object::Event(event) => Some(Self::Event(event.clone())),
+            Object::Thread(thread) => Some(Self::Event(thread.completion.clone())),
+            Object::Mutex(mutex) => Some(Self::Mutex(mutex.clone())),
+            _ => None,
+        }
+    }
+
+    fn ready(&self, thread: u32) -> bool {
+        match self {
+            Self::Event(event) => event.is_signaled(),
+            Self::Mutex(mutex) => {
+                let state = mutex.state.lock().unwrap();
+                state.depth == 0 || state.owner == thread
+            }
+        }
+    }
+
+    fn acquire(&self, thread: u32) -> bool {
+        match self {
+            Self::Event(event) => {
+                event.consume();
+                false
+            }
+            Self::Mutex(mutex) => {
+                let mut state = mutex.state.lock().unwrap();
+                state.owner = thread;
+                state.depth += 1;
+                std::mem::take(&mut state.abandoned)
+            }
+        }
+    }
+}
+
+pub(super) fn abandon_mutexes(thread: u32) {
+    let objects = lock();
+    let _guard = WAIT_LOCK.lock().unwrap();
+    let mut changed = false;
+    for (_, object) in objects.objects.iter() {
+        let Object::Mutex(mutex) = object else {
+            continue;
+        };
+        let mut state = mutex.state.lock().unwrap();
+        if state.depth != 0 && state.owner == thread {
+            state.owner = 0;
+            state.depth = 0;
+            state.abandoned = true;
+            changed = true;
+        }
+    }
+    if changed {
+        WAIT_CHANGED.notify_all();
+    }
+}
+
 // One monitor lets a wait-all operation test and acquire its events together.
 static WAIT_LOCK: Mutex<()> = Mutex::new(());
 static WAIT_CHANGED: Condvar = Condvar::new();
 
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_ABANDONED_0: u32 = 0x80;
 const WAIT_TIMEOUT: u32 = 0x102;
 const WAIT_FAILED: u32 = u32::MAX;
 
-fn wait_for_objects(
-    ctx: &mut Context,
-    handles: &[HANDLE],
-    wait_all: bool,
-    milliseconds: u32,
-) -> u32 {
-    let events = {
-        let kernel32 = lock();
-        handles
-            .iter()
-            .map(|&handle| match kernel32.objects.get(handle) {
-                Some(Object::Event(event)) => Some(Some(event.clone())),
-                Some(Object::Thread(thread)) => Some(Some(thread.completion.clone())),
-                Some(Object::Mutex) => Some(None),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-    };
-    let Some(events) = events else {
-        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
-        return WAIT_FAILED;
-    };
-
+fn wait_for_objects(objects: &[Waitable], thread: u32, wait_all: bool, milliseconds: u32) -> u32 {
     let deadline = (milliseconds != u32::MAX)
         .then(|| Instant::now() + Duration::from_millis(u64::from(milliseconds)));
-    let ready = |event: &Option<Arc<Event>>| event.as_ref().is_none_or(|event| event.is_signaled());
+    let ready = |object: &Waitable| object.ready(thread);
     let mut guard = WAIT_LOCK.lock().unwrap();
     loop {
         if wait_all {
-            if events.iter().all(ready) {
-                for event in events.iter().flatten() {
-                    event.consume();
+            if objects.iter().all(ready) {
+                let mut abandoned = false;
+                for object in objects {
+                    abandoned |= object.acquire(thread);
                 }
-                return WAIT_OBJECT_0;
+                return if abandoned {
+                    WAIT_ABANDONED_0
+                } else {
+                    WAIT_OBJECT_0
+                };
             }
-        } else if let Some(index) = events.iter().position(ready) {
-            if let Some(event) = &events[index] {
-                event.consume();
-            }
-            return WAIT_OBJECT_0 + index as u32;
+        } else if let Some(index) = objects.iter().position(ready) {
+            let code = if objects[index].acquire(thread) {
+                WAIT_ABANDONED_0
+            } else {
+                WAIT_OBJECT_0
+            };
+            return code + index as u32;
         }
 
         guard = match deadline {
@@ -117,7 +176,12 @@ fn wait_for_objects(
 
 #[win32_derive::dllexport]
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 {
-    wait_for_objects(ctx, &[hHandle], false, dwMilliseconds)
+    let object = lock().objects.get(hHandle).and_then(Waitable::from_object);
+    let Some(object) = object else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return WAIT_FAILED;
+    };
+    wait_for_objects(&[object], ctx.thread_id, false, dwMilliseconds)
 }
 
 #[win32_derive::dllexport]
@@ -144,17 +208,43 @@ pub fn CreateEventA(
 
 #[win32_derive::dllexport]
 pub fn CreateMutexA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _lpMutexAttributes: Ptr<()>,
-    _bInitialOwner: bool,
+    initial_owner: bool,
     _lpName: Ptr<u8>,
 ) -> HANDLE {
-    // Single x86 thread; no contention possible.
-    lock().objects.add(Object::Mutex)
+    let ownership = if initial_owner {
+        MutexOwnership {
+            owner: ctx.thread_id,
+            depth: 1,
+            abandoned: false,
+        }
+    } else {
+        MutexOwnership::default()
+    };
+    lock().objects.add(Object::Mutex(Arc::new(GuestMutex {
+        state: Mutex::new(ownership),
+    })))
 }
 
 #[win32_derive::dllexport]
-pub fn ReleaseMutex(_ctx: &mut Context, _hMutex: HANDLE) -> bool {
+pub fn ReleaseMutex(ctx: &mut Context, handle: HANDLE) -> bool {
+    let objects = lock();
+    let Some(Object::Mutex(mutex)) = objects.objects.get(handle) else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return false;
+    };
+    let _guard = WAIT_LOCK.lock().unwrap();
+    let mut state = mutex.state.lock().unwrap();
+    if state.depth == 0 || state.owner != ctx.thread_id {
+        super::SetLastError(ctx, 288); // ERROR_NOT_OWNER
+        return false;
+    }
+    state.depth -= 1;
+    if state.depth == 0 {
+        state.owner = 0;
+        WAIT_CHANGED.notify_all();
+    }
     true
 }
 
@@ -185,7 +275,18 @@ pub fn WaitForMultipleObjects(
         }
         objects[index] = handle;
     }
-    wait_for_objects(ctx, &objects[..count], wait_all, milliseconds)
+    let waitables = {
+        let kernel32 = lock();
+        objects[..count]
+            .iter()
+            .map(|&handle| kernel32.objects.get(handle).and_then(Waitable::from_object))
+            .collect::<Option<Vec<_>>>()
+    };
+    let Some(waitables) = waitables else {
+        super::SetLastError(ctx, 6); // ERROR_INVALID_HANDLE
+        return WAIT_FAILED;
+    };
+    wait_for_objects(&waitables, ctx.thread_id, wait_all, milliseconds)
 }
 
 #[win32_derive::dllexport]

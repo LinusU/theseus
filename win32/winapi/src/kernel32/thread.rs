@@ -124,6 +124,7 @@ impl kernel32::State {
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             thread.wait_to_start();
             let result = catch_unwind(AssertUnwindSafe(|| proc(&mut new_ctx)));
+            super::event::abandon_mutexes(new_ctx.thread_id);
             thread.completion.signal();
             if let Err(error) = result
                 && !error.is::<ExitThreadSignal>()
