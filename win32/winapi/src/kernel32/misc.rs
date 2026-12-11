@@ -415,3 +415,49 @@ pub fn GetPrivateProfileStringW(
 ) -> u32 {
     stub!(ERROR_FILE_NOT_FOUND)
 }
+
+/// Messages for system error codes are a numbered placeholder: there is no
+/// message table to read them from. Inserts (`%1`) are left as they are.
+#[win32_derive::dllexport]
+pub fn FormatMessageA(
+    ctx: &mut Context,
+    dwFlags: u32,
+    lpSource: Ptr<u8>,
+    dwMessageId: u32,
+    _dwLanguageId: u32,
+    lpBuffer: u32,
+    nSize: u32,
+    _Arguments: u32,
+) -> u32 {
+    const ALLOCATE_BUFFER: u32 = 0x100;
+    const FROM_STRING: u32 = 0x400;
+    const FROM_SYSTEM: u32 = 0x1000;
+    let text = if dwFlags & FROM_STRING != 0 {
+        ctx.memory.read_str(lpSource.addr)
+    } else if dwFlags & FROM_SYSTEM != 0 {
+        format!("Error {dwMessageId}.\r\n")
+    } else {
+        SetLastError(ctx, 317); // ERROR_MR_MID_NOT_FOUND
+        return 0;
+    };
+    log::warn!("FormatMessageA({dwMessageId}): {text:?}");
+    let bytes = text.as_bytes();
+    let len = bytes.len() as u32;
+    let out = if dwFlags & ALLOCATE_BUFFER != 0 {
+        let out = super::LocalAlloc(ctx, super::GMEM::empty(), (len + 1).max(nSize));
+        if out == 0 {
+            return 0;
+        }
+        ctx.memory.write::<u32>(lpBuffer, out);
+        out
+    } else {
+        if len + 1 > nSize {
+            SetLastError(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        lpBuffer
+    };
+    ctx.memory[out..][..bytes.len()].copy_from_slice(bytes);
+    ctx.memory.write::<u8>(out + len, 0);
+    len
+}
