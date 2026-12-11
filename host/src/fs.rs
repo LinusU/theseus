@@ -140,6 +140,125 @@ mod imp {
         }
     }
 
+    /// With `THESEUS_OVERLAY` set, the program's writes go to that directory
+    /// instead of the one it runs in (the root of its C: drive), and it reads
+    /// its own writes back from there: the root stays as it was. Files it
+    /// deletes from the root are listed in `<overlay>.deleted` instead.
+    struct Overlay {
+        root: PathBuf,
+        upper: PathBuf,
+        /// Paths, relative to the root, deleted from it.
+        deleted: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    }
+
+    fn overlay() -> Option<&'static Overlay> {
+        static OVERLAY: std::sync::OnceLock<Option<Overlay>> = std::sync::OnceLock::new();
+        OVERLAY
+            .get_or_init(|| {
+                let upper = PathBuf::from(std::env::var_os("THESEUS_OVERLAY")?);
+                std::fs::create_dir_all(&upper).ok()?;
+                let upper = upper.canonicalize().ok()?;
+                let deleted =
+                    std::fs::read_to_string(upper.with_extension("deleted")).unwrap_or_default();
+                Some(Overlay {
+                    root: std::env::current_dir().ok()?,
+                    upper,
+                    deleted: std::sync::Mutex::new(deleted.lines().map(PathBuf::from).collect()),
+                })
+            })
+            .as_ref()
+    }
+
+    impl Overlay {
+        /// The path relative to the root, if it is under the root (or under
+        /// the overlay, which stands in for it).
+        fn relative(&self, path: &Path) -> Option<PathBuf> {
+            let path = std::env::current_dir().ok()?.join(path);
+            let rel = path
+                .strip_prefix(&self.upper)
+                .or_else(|_| path.strip_prefix(&self.root))
+                .ok()?;
+            Some(rel.to_path_buf())
+        }
+
+        /// Where to read `path` from: the overlay's copy if there is one, and
+        /// nowhere that exists if the program deleted it.
+        fn read(&self, path: &Path) -> PathBuf {
+            match self.relative(path) {
+                Some(rel)
+                    if self.upper.join(&rel).symlink_metadata().is_ok()
+                        || self.is_deleted(&rel) =>
+                {
+                    self.upper.join(rel)
+                }
+                Some(rel) => self.root.join(rel),
+                None => path.to_path_buf(),
+            }
+        }
+
+        fn is_deleted(&self, rel: &Path) -> bool {
+            self.deleted.lock().unwrap().contains(rel)
+        }
+
+        fn set_deleted(&self, rel: &Path, deleted: bool) {
+            let mut list = self.deleted.lock().unwrap();
+            let changed = if deleted {
+                list.insert(rel.to_path_buf())
+            } else {
+                list.remove(rel)
+            };
+            if changed {
+                let text: String = list.iter().map(|p| format!("{}\n", p.display())).collect();
+                if let Err(err) = std::fs::write(self.upper.with_extension("deleted"), text) {
+                    log::error!("overlay: keeping the list of deleted files: {err}");
+                }
+            }
+        }
+
+        /// Delete `path`: the overlay's copy, and the root's by listing it.
+        fn remove(&self, path: &Path) -> Result<()> {
+            let Some(rel) = self.relative(path) else {
+                return std::fs::remove_file(path);
+            };
+            let upper = self.upper.join(&rel);
+            let in_upper = upper.symlink_metadata().is_ok();
+            let in_root = !self.is_deleted(&rel) && self.root.join(&rel).is_file();
+            if !in_upper && !in_root {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            if in_upper {
+                std::fs::remove_file(&upper)?;
+            }
+            if in_root {
+                self.set_deleted(&rel, true);
+            }
+            Ok(())
+        }
+
+        /// Where to write `path`: in the overlay, with the root's contents
+        /// copied up first when `keep` says they are still wanted.
+        fn write(&self, path: &Path, keep: bool) -> Result<PathBuf> {
+            let Some(rel) = self.relative(path) else {
+                return Ok(path.to_path_buf());
+            };
+            let (upper, lower) = (self.upper.join(&rel), self.root.join(&rel));
+            if upper.symlink_metadata().is_err() {
+                if let Some(parent) = upper.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if keep && !self.is_deleted(&rel) && lower.is_file() {
+                    std::fs::copy(&lower, &upper)?;
+                }
+            }
+            self.set_deleted(&rel, false);
+            Ok(upper)
+        }
+    }
+
+    fn read_path(path: &Path) -> PathBuf {
+        overlay().map_or_else(|| path.to_path_buf(), |o| o.read(path))
+    }
+
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(options.read)
@@ -147,31 +266,83 @@ mod imp {
             .create(options.create)
             .create_new(options.create_new)
             .truncate(options.truncate);
+        let path = match overlay() {
+            Some(o) if options.write || options.create || options.create_new => {
+                if options.create_new && o.read(path).symlink_metadata().is_ok() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                o.write(path, !options.truncate)?
+            }
+            Some(o) => o.read(path),
+            None => path.to_path_buf(),
+        };
         opts.open(path).map(File)
     }
 
-    pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
-        let mut entries = Vec::new();
+    fn list(path: &Path, entries: &mut Vec<DirEntry>) -> Result<()> {
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entries.iter().any(|e| e.name == name) {
+                continue;
+            }
             let meta = entry.metadata().ok();
             entries.push(DirEntry {
-                name: entry.file_name().to_string_lossy().into_owned(),
+                name,
                 is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
                 len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
             });
         }
+        Ok(())
+    }
+
+    pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
+        let mut entries = Vec::new();
+        let Some((o, rel)) = overlay().and_then(|o| Some((o, o.relative(path)?))) else {
+            list(path, &mut entries)?;
+            return Ok(entries);
+        };
+        // The overlay's entries hide the root's of the same name.
+        let upper = list(&o.upper.join(&rel), &mut entries);
+        let from_upper = entries.len();
+        let lower = list(&o.root.join(&rel), &mut entries);
+        upper.or(lower)?;
+        let mut index = 0;
+        entries.retain(|entry| {
+            index += 1;
+            index <= from_upper || !o.is_deleted(&rel.join(&entry.name))
+        });
         Ok(entries)
     }
 
     pub fn remove_file(path: &Path) -> Result<()> {
-        std::fs::remove_file(path)
+        match overlay() {
+            Some(o) => o.remove(path),
+            None => std::fs::remove_file(path),
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rename(source: &Path, dest: &Path) -> Result<()> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
+        let (source, dest) = match overlay() {
+            Some(o) => {
+                if o.read(dest).symlink_metadata().is_ok() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                let moved = (o.write(source, true)?, o.write(dest, false)?);
+                // The root's copy, if any, went up to the overlay and moves on
+                // from there; listing it deleted is all that is left to do.
+                if let Some(rel) = o.relative(source) {
+                    if o.root.join(&rel).is_file() {
+                        o.set_deleted(&rel, true);
+                    }
+                }
+                moved
+            }
+            None => (source.to_path_buf(), dest.to_path_buf()),
+        };
         let source = CString::new(source.as_os_str().as_bytes())?;
         let dest = CString::new(dest.as_os_str().as_bytes())?;
         // Both path buffers are NUL-terminated and live through the call.
@@ -195,30 +366,103 @@ mod imp {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn rename(source: &Path, dest: &Path) -> Result<()> {
-        if dest.symlink_metadata().is_ok() {
+        if read_path(dest).symlink_metadata().is_ok() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
+        let (source, dest) = match overlay() {
+            Some(o) => {
+                let moved = (o.write(source, true)?, o.write(dest, false)?);
+                if let Some(rel) = o.relative(source) {
+                    if o.root.join(&rel).is_file() {
+                        o.set_deleted(&rel, true);
+                    }
+                }
+                moved
+            }
+            None => (source.to_path_buf(), dest.to_path_buf()),
+        };
         std::fs::rename(source, dest)
     }
 
     pub fn create_dir(path: &Path) -> Result<()> {
-        std::fs::create_dir(path)
+        match overlay() {
+            Some(o) => {
+                if o.read(path).exists() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                std::fs::create_dir(o.write(path, false)?)
+            }
+            None => std::fs::create_dir(path),
+        }
     }
 
     pub fn exists(path: &Path) -> bool {
-        path.exists()
+        read_path(path).exists()
     }
 
     pub fn is_dir(path: &Path) -> bool {
-        path.is_dir()
+        read_path(path).is_dir()
     }
 
+    /// Under an overlay, a directory only it has is still reported where the
+    /// program thinks it is: under the root.
     pub fn current_dir() -> Result<PathBuf> {
-        std::env::current_dir()
+        let cwd = std::env::current_dir()?;
+        Ok(match overlay() {
+            Some(o) => match cwd.strip_prefix(&o.upper) {
+                Ok(rel) => o.root.join(rel),
+                Err(_) => cwd,
+            },
+            None => cwd,
+        })
     }
 
     pub fn set_current_dir(path: &Path) -> Result<()> {
-        std::env::set_current_dir(path)
+        std::env::set_current_dir(read_path(path))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn overlay_leaves_the_root_alone() {
+            let base = std::env::temp_dir().join(format!("theseus-overlay-{}", std::process::id()));
+            let (root, upper) = (base.join("root"), base.join("upper"));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&upper).unwrap();
+            std::fs::write(root.join("a.txt"), "root").unwrap();
+            let o = Overlay {
+                root: root.clone(),
+                upper: upper.clone(),
+                deleted: Default::default(),
+            };
+            let a = root.join("a.txt");
+
+            // Writing keeps the root's contents but changes only the overlay.
+            let w = o.write(&a, true).unwrap();
+            std::fs::write(&w, "changed").unwrap();
+            assert_eq!(std::fs::read_to_string(o.read(&a)).unwrap(), "changed");
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "root");
+
+            // Deleting hides the root's file without touching it.
+            o.remove(&a).unwrap();
+            assert!(!o.read(&a).exists());
+            assert!(a.exists());
+            assert!(o.remove(&a).is_err());
+            assert!(
+                std::fs::read_to_string(upper.with_extension("deleted"))
+                    .unwrap()
+                    .contains("a.txt")
+            );
+
+            // Opening it to write again does not bring back the root's copy.
+            let w = o.write(&a, true).unwrap();
+            assert!(!w.exists());
+            assert!(!o.is_deleted(Path::new("a.txt")));
+
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 }
 
