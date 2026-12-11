@@ -666,3 +666,24 @@ pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     }
     true
 }
+
+/// US English, the one layout the guest has.
+const US_LAYOUT: u32 = 0x0409_0409;
+
+#[win32_derive::dllexport]
+pub fn GetKeyboardLayout(_ctx: &mut Context, _idThread: u32) -> u32 {
+    US_LAYOUT
+}
+
+#[win32_derive::dllexport]
+pub fn GetKeyboardLayoutList(ctx: &mut Context, nBuff: i32, lpList: crate::Ptr<u32>) -> i32 {
+    if nBuff > 0 && lpList.addr != 0 {
+        lpList.write(&mut ctx.memory, US_LAYOUT);
+    }
+    1
+}
+
+#[win32_derive::dllexport]
+pub fn MessageBeep(_ctx: &mut Context, _uType: u32) -> bool {
+    true
+}
