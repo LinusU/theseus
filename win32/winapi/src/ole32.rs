@@ -28,6 +28,16 @@ pub fn CoUninitialize(_ctx: &mut Context) {}
 pub fn CoFreeUnusedLibraries(_ctx: &mut Context) {}
 
 #[win32_derive::dllexport]
+pub fn CoFileTimeToDosDateTime(
+    ctx: &mut Context,
+    file: crate::Ptr<u64>,
+    date: crate::Ptr<u16>,
+    time: crate::Ptr<u16>,
+) -> bool {
+    crate::kernel32::FileTimeToDosDateTime(ctx, file, date, time)
+}
+
+#[win32_derive::dllexport]
 pub fn CoCreateInstance(
     ctx: &mut Context,
     class: u32,

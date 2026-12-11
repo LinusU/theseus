@@ -140,6 +140,33 @@ pub fn FileTimeToSystemTime(
 }
 
 #[win32_derive::dllexport]
+pub fn FileTimeToDosDateTime(
+    ctx: &mut Context,
+    file: crate::Ptr<u64>,
+    date: crate::Ptr<u16>,
+    time: crate::Ptr<u16>,
+) -> bool {
+    let fits = |address: u32, length: usize| {
+        address >= 0x1000 && (address as usize).saturating_add(length) <= ctx.memory.bytes.len()
+    };
+    if fits(file.addr, 8)
+        && fits(date.addr, 2)
+        && fits(time.addr, 2)
+        && let Some([year, month, _, day, hour, minute, second, _]) =
+            file.read(&ctx.memory).and_then(calendar_from_filetime)
+        && (1980..=2107).contains(&year)
+    {
+        let dos_date = (year - 1980) << 9 | month << 5 | day;
+        let dos_time = hour << 11 | minute << 5 | second / 2;
+        date.write(&mut ctx.memory, dos_date);
+        time.write(&mut ctx.memory, dos_time);
+        return true;
+    }
+    super::SetLastError(ctx, 87);
+    false
+}
+
+#[win32_derive::dllexport]
 pub fn SystemTimeToFileTime(
     ctx: &mut Context,
     system: crate::Ptr<[u16; 8]>,
