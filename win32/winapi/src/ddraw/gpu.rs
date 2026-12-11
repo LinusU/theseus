@@ -633,11 +633,24 @@ impl Gpu {
         }
         let base = self.pending_vertices.len() as u32;
         self.pending_vertices.extend_from_slice(vertices);
-        self.pending_batches
-            .extend(batches.iter().cloned().map(|mut batch| {
-                batch.range = batch.range.start + base..batch.range.end + base;
-                batch
-            }));
+        for batch in batches {
+            let range = batch.range.start + base..batch.range.end + base;
+            // The renderer emits complete primitives in point, line or triangle lists.
+            // Adjacent draws with the same state can share a draw without reordering them.
+            if let Some(previous) = self.pending_batches.last_mut()
+                && previous.range.end == range.start
+                && previous.pipeline == batch.pipeline
+                && previous.texture == batch.texture
+                && previous.sampler == batch.sampler
+            {
+                previous.range.end = range.end;
+            } else {
+                self.pending_batches.push(Batch {
+                    range,
+                    ..batch.clone()
+                });
+            }
+        }
         if self.pending_vertices.len() >= 65_536 {
             self.flush();
         }
@@ -916,33 +929,21 @@ mod tests {
         gpu.clear(None, Some([0.0, 0.0, 1.0, 1.0]), Some(1.0));
         gpu.texture(1, 0, 1, 1, || Some(vec![255, 0, 0, 255]));
         let vertices = quad([0.25, 0.25, 0.75, 0.75], 0.25, [1.0; 4], 1);
-        gpu.draw(
-            &vertices,
-            &[Batch {
-                pipeline: PipelineKey {
-                    depth_test: Some(4),
-                    depth_write: true,
-                    ..PipelineKey::REPLACE
-                },
-                texture: Some(1),
-                sampler: SamplerKey::NEAREST,
-                range: 0..6,
-            }],
-        );
+        let batch = Batch {
+            pipeline: PipelineKey {
+                depth_test: Some(4),
+                depth_write: true,
+                ..PipelineKey::REPLACE
+            },
+            texture: Some(1),
+            sampler: SamplerKey::NEAREST,
+            range: 0..6,
+        };
+        gpu.draw(&vertices, std::slice::from_ref(&batch));
         let farther = quad([0.25, 0.25, 0.75, 0.75], 0.75, [0.0, 1.0, 0.0, 1.0], 0);
-        gpu.draw(
-            &farther,
-            &[Batch {
-                pipeline: PipelineKey {
-                    depth_test: Some(4),
-                    depth_write: true,
-                    ..PipelineKey::REPLACE
-                },
-                texture: None,
-                sampler: SamplerKey::NEAREST,
-                range: 0..6,
-            }],
-        );
+        gpu.draw(&farther, &[batch]);
+        assert_eq!(gpu.pending_batches.len(), 2);
+        assert_eq!(gpu.pending_batches[1].range, 6..18);
         let image = gpu.read().expect("read back the rendered target");
         assert_eq!(&image[..4], &[0, 0, 255, 255]);
         let center = (8 * 16 + 8) * 4;
