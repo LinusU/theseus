@@ -261,6 +261,62 @@ impl<'a> CodeGen<'a> {
         self.line(format!("todo!({msg:?});"));
     }
 
+    /// Opcodes whose current implementations always write the arithmetic
+    /// flags described by iced. Variable-count shifts and repeated string
+    /// operations can leave flags untouched, so they cannot kill liveness.
+    fn arithmetic_flag_writes(instr: &iced_x86::Instruction) -> u32 {
+        use iced_x86::{Mnemonic::*, RflagsBits};
+        const TRACKED: u32 =
+            RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+        match instr.mnemonic() {
+            Add | Sub | And | Or | Xor | Inc | Dec | Neg | Cmp | Test => {
+                instr.rflags_modified() & TRACKED
+            }
+            _ => 0,
+        }
+    }
+
+    fn dead_arithmetic_flags(instrs: &[Instr]) -> Vec<bool> {
+        // Other blocks and inline hints can inspect any flag. Only discard
+        // writes that must be overwritten inside the current block.
+        let mut live = u32::MAX;
+        let mut dead = vec![false; instrs.len()];
+        for (instr, dead) in instrs.iter().zip(&mut dead).rev() {
+            if instr.hint.is_some() {
+                live = u32::MAX;
+                continue;
+            }
+            let writes = Self::arithmetic_flag_writes(&instr.iced);
+            let reads = instr.iced.rflags_read();
+            *dead = writes != 0 && reads == 0 && live & writes == 0;
+            live = (live & !writes) | reads;
+        }
+        dead
+    }
+
+    fn gen_dead_flag_instr(&mut self, instr: &Instr) {
+        use iced_x86::Mnemonic::*;
+        let i = &instr.iced;
+        let lhs = self.get_op(i, 0);
+        let expr = match i.mnemonic() {
+            Add => format!("({lhs}).wrapping_add({})", self.get_op(i, 1)),
+            Sub => format!("({lhs}).wrapping_sub({})", self.get_op(i, 1)),
+            And => format!("{lhs} & {}", self.get_op(i, 1)),
+            Or => format!("{lhs} | {}", self.get_op(i, 1)),
+            Xor => format!("{lhs} ^ {}", self.get_op(i, 1)),
+            Inc => format!("({lhs}).wrapping_add(1)"),
+            Dec => format!("({lhs}).wrapping_sub(1)"),
+            Neg => format!("({lhs}).wrapping_neg()"),
+            Cmp | Test => {
+                // Memory operand reads still need their bounds checks.
+                self.line(format!("let _ = ({lhs}, {});", self.get_op(i, 1)));
+                return;
+            }
+            _ => unreachable!(),
+        };
+        self.line(self.set_op(i, 0, expr));
+    }
+
     fn gen_block(&mut self, block: &Block) {
         match &block.ty {
             BlockType::Instrs(instrs) => {
@@ -269,7 +325,8 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                for instr in instrs {
+                let dead = Self::dead_arithmetic_flags(instrs);
+                for (instr, dead) in instrs.iter().zip(dead) {
                     if self.trace {
                         match self.module {
                             Module::DOS(_) => {
@@ -278,7 +335,10 @@ impl<'a> CodeGen<'a> {
                             Module::Windows(_) => todo!(),
                         }
                     }
-                    if let Err(e) = self.gen_instr(instr) {
+                    if dead && !self.trace {
+                        self.line(format!("// {} {}", instr.ip, instr.iced));
+                        self.gen_dead_flag_instr(instr);
+                    } else if let Err(e) = self.gen_instr(instr) {
                         self.line(format!("panic!({:?});", e.to_string()));
                         break;
                     }
@@ -648,4 +708,36 @@ fn rustfmt(text: &str) -> Result<String> {
         bail!("rustfmt failed: {}", std::str::from_utf8(&output.stderr)?);
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+    use crate::IP;
+
+    fn dead_flags(bytes: &[u8]) -> Vec<bool> {
+        use iced_x86::{Decoder, DecoderOptions};
+        let instrs: Vec<_> = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        CodeGen::dead_arithmetic_flags(&instrs)
+    }
+
+    #[test]
+    fn overwrites_kill_flags_but_variable_writes_do_not() {
+        // inc eax; dec ecx; jnz
+        assert_eq!(dead_flags(&[0x40, 0x49, 0x75, 0]), [true, false, false]);
+        // add eax,1; shl ecx,cl; jnz: the shift count may be zero.
+        assert_eq!(
+            dead_flags(&[0x83, 0xc0, 1, 0xd3, 0xe1, 0x75, 0]),
+            [false; 3]
+        );
+        // add eax,1; adc eax,1: ADC reads the first instruction's carry.
+        assert_eq!(dead_flags(&[0x83, 0xc0, 1, 0x83, 0xd0, 1]), [false; 2]);
+    }
 }
