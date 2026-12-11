@@ -2,7 +2,7 @@ use runtime::Context;
 
 use zerocopy::FromBytes;
 
-use crate::{ddraw::GUID, dsound};
+use crate::{ddraw::GUID, dinput, dsound};
 
 pub(crate) const IID_IUNKNOWN: GUID = GUID::new(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
@@ -69,11 +69,16 @@ pub fn CoCreateInstance(
     let Some(interface) = read_guid(ctx, interface) else {
         return E_POINTER;
     };
-    if class != dsound::CLSID_DIRECTSOUND || context & CLSCTX_INPROC_SERVER == 0 {
+    if (class != dsound::CLSID_DIRECTSOUND && class != dinput::CLSID_DIRECTINPUT)
+        || context & CLSCTX_INPROC_SERVER == 0
+    {
         return REGDB_E_CLASSNOTREG;
     }
     if outer != 0 {
         return CLASS_E_NOAGGREGATION;
+    }
+    if class == dinput::CLSID_DIRECTINPUT {
+        return dinput::create_com(ctx, interface, out);
     }
     if interface != dsound::IID_IDIRECTSOUND && interface != IID_IUNKNOWN {
         return E_NOINTERFACE;

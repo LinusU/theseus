@@ -7,7 +7,73 @@ use std::{collections::HashMap, sync::Mutex};
 
 use runtime::Context;
 
-use crate::{ddraw::GUID, heap::Heap, kernel32, locked_state::LockedState, user32};
+use crate::{ddraw::GUID, heap::Heap, kernel32, locked_state::LockedState, ole32, user32};
+
+const LEGACY_GUID_SUFFIX: [u8; 8] = [0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0];
+pub(crate) const CLSID_DIRECTINPUT: GUID =
+    GUID::new(0x25e609e0, 0xb259, 0x11cf, LEGACY_GUID_SUFFIX);
+const IID_IDIRECTINPUTA: GUID = GUID::new(0x89521360, 0xaa8a, 0x11cf, LEGACY_GUID_SUFFIX);
+const IID_IDIRECTINPUTDEVICEA: GUID = GUID::new(0x5944e680, 0xc92e, 0x11cf, LEGACY_GUID_SUFFIX);
+const IID_IDIRECTINPUTDEVICE2A: GUID = GUID::new(0x5944e682, 0xc92e, 0x11cf, LEGACY_GUID_SUFFIX);
+
+const E_NOINTERFACE: u32 = 0x8000_4002;
+const E_POINTER: u32 = 0x8000_4003;
+
+fn query_interface(
+    ctx: &mut Context,
+    this: u32,
+    iid: u32,
+    out: u32,
+    supports: impl FnOnce(GUID) -> bool,
+) -> u32 {
+    if !write_interface(ctx, out, 0) {
+        return E_POINTER;
+    }
+    let Some(iid) = ole32::read_guid(ctx, iid) else {
+        return E_POINTER;
+    };
+    if iid != ole32::IID_IUNKNOWN && !supports(iid) {
+        return E_NOINTERFACE;
+    }
+    write_interface(ctx, out, this);
+    add_ref(ctx, this);
+    DI_OK
+}
+
+fn write_interface(ctx: &mut Context, out: u32, interface: u32) -> bool {
+    if out < 0x1000 {
+        return false;
+    }
+    let Some(slot) = ctx
+        .memory
+        .bytes
+        .get_mut(out as usize..)
+        .and_then(|bytes| bytes.get_mut(..4))
+    else {
+        return false;
+    };
+    slot.copy_from_slice(&interface.to_le_bytes());
+    true
+}
+
+fn add_ref(ctx: &mut Context, this: u32) -> u32 {
+    let count = ctx.memory.read::<u32>(this + 4) + 1;
+    ctx.memory.write(this + 4, count);
+    count
+}
+
+fn release(ctx: &mut Context, this: u32) -> u32 {
+    let count = ctx.memory.read::<u32>(this + 4) - 1;
+    ctx.memory.write(this + 4, count);
+    count
+}
+
+pub(crate) fn create_com(ctx: &mut Context, iid: GUID, out: u32) -> u32 {
+    if iid != IID_IDIRECTINPUTA && iid != ole32::IID_IUNKNOWN {
+        return E_NOINTERFACE;
+    }
+    DirectInputCreateA(ctx, 0, 0, out, 0)
+}
 
 const GUID_SysMouse: GUID = GUID::new(
     0x6F1D2B60,
@@ -124,24 +190,29 @@ pub mod IDirectInput {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
+        let addr = heap.alloc(&mut ctx.memory, 8);
         ctx.memory.write(addr, unsafe { VTABLE });
+        ctx.memory.write(addr + 4, 1u32);
         addr
     }
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        todo!()
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        query_interface(ctx, this, riid, ppv, |iid| iid == IID_IDIRECTINPUTA)
     }
 
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        1
+    pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
+        add_ref(ctx, this)
     }
 
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
-        0
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let count = release(ctx, this);
+        if count == 0 {
+            kernel32::lock().process_heap.free(&mut ctx.memory, this);
+        }
+        count
     }
 
     #[win32_derive::dllexport]
@@ -240,8 +311,9 @@ pub mod IDirectInputDevice {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context, heap: &mut Heap) -> u32 {
-        let addr = heap.alloc(&mut ctx.memory, 4);
+        let addr = heap.alloc(&mut ctx.memory, 8);
         ctx.memory.write(addr, unsafe { VTABLE });
+        ctx.memory.write(addr + 4, 1u32);
         addr
     }
 
@@ -262,19 +334,25 @@ pub mod IDirectInputDevice {
     }
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        todo!()
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        query_interface(ctx, this, riid, ppv, |iid| {
+            iid == IID_IDIRECTINPUTDEVICEA || iid == IID_IDIRECTINPUTDEVICE2A
+        })
     }
 
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        1
+    pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
+        add_ref(ctx, this)
     }
 
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        lock().devices.remove(&this);
-        0
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let count = release(ctx, this);
+        if count == 0 {
+            lock().devices.remove(&this);
+            kernel32::lock().process_heap.free(&mut ctx.memory, this);
+        }
+        count
     }
 
     #[win32_derive::dllexport]
