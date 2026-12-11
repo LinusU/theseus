@@ -56,16 +56,13 @@ pub struct STARTUPINFOA {
 
 #[win32_derive::dllexport]
 pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
-    let size = ctx.memory.read::<u32>(lpStartupInfo.addr);
-    if size > 0 && size < std::mem::size_of::<STARTUPINFOA>() as u32 {
-        log::error!("GetStartupInfoA: undersized buffer");
-        return;
-    }
-
     let info = STARTUPINFOA {
+        cb: std::mem::size_of::<STARTUPINFOA>() as u32,
         ..Default::default()
     };
-    lpStartupInfo.write(&mut ctx.memory, info).unwrap();
+    if lpStartupInfo.write(&mut ctx.memory, info).is_none() {
+        log::error!("GetStartupInfoA: invalid output pointer {lpStartupInfo:?}");
+    }
 }
 
 const WINDOWS_MAJOR_VERSION: u32 = 6;
