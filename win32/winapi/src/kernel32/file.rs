@@ -1204,3 +1204,78 @@ mod tests {
         }
     }
 }
+
+/// Plenty of room, in 4 KiB clusters, whatever the host has.
+#[win32_derive::dllexport]
+pub fn GetDiskFreeSpaceA(
+    ctx: &mut Context,
+    _lpRootPathName: Ptr<u8>,
+    lpSectorsPerCluster: Ptr<u32>,
+    lpBytesPerSector: Ptr<u32>,
+    lpNumberOfFreeClusters: Ptr<u32>,
+    lpTotalNumberOfClusters: Ptr<u32>,
+) -> bool {
+    // 2 GiB free of 4, the most a program of this age expects to be told.
+    for (out, value) in [
+        (lpSectorsPerCluster, 8),
+        (lpBytesPerSector, 512),
+        (lpNumberOfFreeClusters, 0x8_0000),
+        (lpTotalNumberOfClusters, 0xf_ffff),
+    ] {
+        if out.addr != 0 {
+            out.write(&mut ctx.memory, value);
+        }
+    }
+    true
+}
+
+/// Attributes are not kept: a file that exists takes any.
+#[win32_derive::dllexport]
+pub fn SetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>, _dwFileAttributes: u32) -> bool {
+    let name = ctx.memory.read_str(lpFileName.addr);
+    if host::fs::exists(&resolve_path(&name)) {
+        return true;
+    }
+    super::SetLastError(ctx, 2); // ERROR_FILE_NOT_FOUND
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
+    let name = ctx.memory.read_str(lpPathName.addr);
+    log::warn!("RemoveDirectoryA({name}): directories are not removed");
+    super::SetLastError(ctx, 5); // ERROR_ACCESS_DENIED
+    false
+}
+
+#[win32_derive::dllexport]
+pub fn GetVolumeInformationA(
+    ctx: &mut Context,
+    _lpRootPathName: Ptr<u8>,
+    lpVolumeNameBuffer: Ptr<u8>,
+    nVolumeNameSize: u32,
+    lpVolumeSerialNumber: Ptr<u32>,
+    lpMaximumComponentLength: Ptr<u32>,
+    lpFileSystemFlags: Ptr<u32>,
+    lpFileSystemNameBuffer: Ptr<u8>,
+    nFileSystemNameSize: u32,
+) -> bool {
+    let mut put = |out: Ptr<u8>, size: u32, text: &[u8]| {
+        if out.addr != 0 && size as usize > text.len() {
+            ctx.memory[out.addr..][..text.len()].copy_from_slice(text);
+            ctx.memory.write::<u8>(out.addr + text.len() as u32, 0);
+        }
+    };
+    put(lpVolumeNameBuffer, nVolumeNameSize, b"THESEUS");
+    put(lpFileSystemNameBuffer, nFileSystemNameSize, b"NTFS");
+    for (out, value) in [
+        (lpVolumeSerialNumber, 0x7e5e_0001),
+        (lpMaximumComponentLength, 255),
+        (lpFileSystemFlags, 0x3), // case-sensitive search, case-preserved names
+    ] {
+        if out.addr != 0 {
+            out.write(&mut ctx.memory, value);
+        }
+    }
+    true
+}
