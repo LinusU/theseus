@@ -22,7 +22,7 @@ pub struct DirectDraw {
     refs: u32,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
-    pub(super) previous_mode: Option<(u32, u32, u32)>,
+    pub(super) previous_mode: Option<(u32, u32, u32, user32::DisplayMode)>,
 }
 
 pub(super) const IID_IDIRECTDRAW: GUID = GUID::new(

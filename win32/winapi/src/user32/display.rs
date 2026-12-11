@@ -26,20 +26,25 @@ const DISPLAY_FIELDS: u32 =
     DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY;
 
 #[derive(Clone, Copy)]
-pub(super) struct DisplayMode {
-    width: u32,
-    height: u32,
-    bpp: u32,
+pub(crate) struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub bpp: u32,
 }
 
-impl Default for DisplayMode {
-    fn default() -> Self {
-        Self {
-            width: 640,
-            height: 480,
-            bpp: 32,
-        }
-    }
+const DEFAULT_MODE: DisplayMode = DisplayMode {
+    width: 640,
+    height: 480,
+    bpp: 32,
+};
+static DISPLAY_MODE: std::sync::Mutex<DisplayMode> = std::sync::Mutex::new(DEFAULT_MODE);
+
+pub(crate) fn display_mode() -> DisplayMode {
+    *DISPLAY_MODE.lock().unwrap()
+}
+
+pub(crate) fn replace_display_mode(mode: DisplayMode) -> DisplayMode {
+    std::mem::replace(&mut *DISPLAY_MODE.lock().unwrap(), mode)
 }
 
 fn valid_devmode(ctx: &Context, addr: u32) -> bool {
@@ -61,8 +66,8 @@ pub fn EnumDisplaySettingsA(
     const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
     const ENUM_REGISTRY_SETTINGS: u32 = u32::MAX - 1;
     let mode_value = match index {
-        ENUM_CURRENT_SETTINGS => state().display_mode.get(),
-        ENUM_REGISTRY_SETTINGS => DisplayMode::default(),
+        ENUM_CURRENT_SETTINGS => display_mode(),
+        ENUM_REGISTRY_SETTINGS => DEFAULT_MODE,
         _ => {
             let index = index as usize;
             let Some(&(width, height)) = DISPLAY_RESOLUTIONS.get(index / DEPTHS.len()) else {
@@ -98,12 +103,12 @@ pub fn ChangeDisplaySettingsA(ctx: &mut Context, mode: Ptr<u8>, flags: u32) -> i
         return -4; // DISP_CHANGE_BADFLAGS
     }
 
-    let mut next = DisplayMode::default();
+    let mut next = DEFAULT_MODE;
     if mode.addr != 0 {
         if !valid_devmode(ctx, mode.addr) {
             return -5; // DISP_CHANGE_BADPARAM
         }
-        next = state().display_mode.get();
+        next = display_mode();
         let fields = ctx.memory.read::<u32>(mode.addr + FIELDS_OFFSET);
         let [bpp, width, height, display_flags, frequency] =
             ctx.memory.read::<[u32; 5]>(mode.addr + DISPLAY_OFFSET);
@@ -126,7 +131,7 @@ pub fn ChangeDisplaySettingsA(ctx: &mut Context, mode: Ptr<u8>, flags: u32) -> i
     }
 
     if flags & CDS_TEST == 0 {
-        state().display_mode.set(next);
+        replace_display_mode(next);
         if let Some(window) = state().window.borrow().as_ref() {
             let mut window = window.borrow_mut();
             if (window.width, window.height) != (next.width, next.height) {

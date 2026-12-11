@@ -38,7 +38,6 @@ pub struct State {
     pub window: RefCell<Option<Rc<RefCell<Window>>>>,
     message_queue: RefCell<MessageQueue>,
     pub cursors: RefCell<Cursors>,
-    display_mode: Cell<display::DisplayMode>,
     accelerators: RefCell<HashMap<HACCEL, u32>>,
     mouse_leave: Cell<Option<HWND>>,
 }
@@ -56,7 +55,6 @@ pub fn state() -> &'static State {
         wndclass: Default::default(),
         message_queue: Default::default(),
         cursors: Default::default(),
-        display_mode: Default::default(),
         accelerators: Default::default(),
         mouse_leave: Default::default(),
     })

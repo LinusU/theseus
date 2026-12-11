@@ -13,7 +13,13 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
         16, 16, 12, 15, 18, 18, 8, 160, 24, 652, 492, 648, 460, 3, 0, 0, 0, 0, 4, 4, 0, 13, 13, 0,
         0, 1, 0, 0, 640, 480, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    METRICS[nIndex as usize]
+    let mode = display_mode();
+    match nIndex {
+        0 | 16 | 78 => mode.width as i32, // SM_CXSCREEN, SM_CXFULLSCREEN, SM_CXVIRTUALSCREEN
+        1 | 79 => mode.height as i32,     // SM_CYSCREEN, SM_CYVIRTUALSCREEN
+        17 => (mode.height as i32 - (METRICS[1] - METRICS[17])).max(0), // SM_CYFULLSCREEN
+        _ => METRICS.get(nIndex as usize).copied().unwrap_or(0),
+    }
 }
 
 #[win32_derive::dllexport]
