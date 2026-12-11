@@ -675,6 +675,111 @@ fn write_directory(ctx: &mut Context, lpBuffer: Ptr<u8>, nBufferLength: u32, byt
 }
 
 #[win32_derive::dllexport]
+pub fn GetTempPathA(ctx: &mut Context, size: u32, out: Ptr<u8>) -> u32 {
+    let path = {
+        let kernel = lock();
+        ["TMP", "TEMP", "USERPROFILE"].iter().find_map(|name| {
+            kernel
+                .env
+                .iter()
+                .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+                .map(|(_, value)| value.clone())
+        })
+    };
+    let mut path = match path {
+        Some(path) => path,
+        None => {
+            let path = r"C:\Temp";
+            let host_path = resolve_path(path);
+            if !host::fs::is_dir(&host_path)
+                && host::fs::create_dir(&host_path).is_err()
+                && !host::fs::is_dir(&host_path)
+            {
+                super::SetLastError(ctx, 5); // ERROR_ACCESS_DENIED
+                return 0;
+            }
+            path.to_owned()
+        }
+    };
+    if !path.ends_with(['\\', '/']) {
+        path.push('\\');
+    }
+    write_directory(ctx, out, size, path.as_bytes())
+}
+
+#[win32_derive::dllexport]
+pub fn GetTempFileNameA(
+    ctx: &mut Context,
+    directory: Ptr<u8>,
+    prefix: Ptr<u8>,
+    unique: u32,
+    out: Ptr<u8>,
+) -> u32 {
+    const MAX_PATH: u32 = 260;
+    if directory.addr == 0 || prefix.addr == 0 || out.addr == 0 {
+        super::SetLastError(ctx, 87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let directory = ctx.memory.read_str(directory.addr);
+    let prefix = ctx
+        .memory
+        .read_str(prefix.addr)
+        .chars()
+        .take(3)
+        .collect::<String>();
+    if directory.len() > MAX_PATH as usize - 14 {
+        super::SetLastError(ctx, 111); // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    if prefix.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        super::SetLastError(ctx, 123); // ERROR_INVALID_NAME
+        return 0;
+    }
+    if directory.is_empty() || !host::fs::is_dir(&resolve_path(&directory)) {
+        super::SetLastError(ctx, 3); // ERROR_PATH_NOT_FOUND
+        return 0;
+    }
+    let separator = if directory.ends_with(['\\', '/']) {
+        ""
+    } else {
+        "\\"
+    };
+    let file_name = |number| format!("{directory}{separator}{prefix}{number:04X}.TMP");
+    let number = unique as u16;
+    if number != 0 {
+        write_directory(ctx, out, MAX_PATH, file_name(number).as_bytes());
+        return u32::from(number);
+    }
+    let start = super::GetTickCount(ctx) as u16;
+    let mut options = host::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    for offset in 0..=u16::MAX {
+        let number = start.wrapping_add(offset);
+        if number == 0 {
+            continue;
+        }
+        let name = file_name(number);
+        match options.open(&resolve_path(&name)) {
+            Ok(_) => {
+                write_directory(ctx, out, MAX_PATH, name.as_bytes());
+                return u32::from(number);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                let code = match err.kind() {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => 3,
+                    _ => 5, // ERROR_ACCESS_DENIED
+                };
+                super::SetLastError(ctx, code);
+                return 0;
+            }
+        }
+    }
+    super::SetLastError(ctx, 80); // ERROR_FILE_EXISTS
+    0
+}
+
+#[win32_derive::dllexport]
 pub fn GetSystemDirectoryA(ctx: &mut Context, out: Ptr<u8>, size: u32) -> u32 {
     write_directory(ctx, out, size, b"C:\\Windows\\System32")
 }
