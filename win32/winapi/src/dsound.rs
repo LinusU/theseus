@@ -137,6 +137,17 @@ impl Buffer {
         (self.size / self.format.frame_bytes()) as f64
     }
 
+    fn cursors(&self) -> (u32, u32) {
+        if self.size == 0 {
+            return (0, 0);
+        }
+        let frame_bytes = self.format.frame_bytes();
+        let play = (self.cursor as u32)
+            .saturating_mul(frame_bytes)
+            .min(self.size.saturating_sub(frame_bytes));
+        (play, (play + frame_bytes) % self.size)
+    }
+
     /// Per-channel amplitude, combining volume and pan.
     fn gains(&self) -> (f32, f32) {
         let volume = gain(self.volume);
@@ -718,9 +729,7 @@ pub mod IDirectSoundBuffer {
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        let frame_bytes = buffer.format.frame_bytes();
-        let size = buffer.size;
-        let play = ((buffer.cursor as u32).saturating_mul(frame_bytes)).min(size.saturating_sub(1));
+        let (play, write) = buffer.cursors();
         drop(state);
 
         if pdwCurrentPlayCursor != 0 {
@@ -729,11 +738,6 @@ pub mod IDirectSoundBuffer {
         if pdwCurrentWriteCursor != 0 {
             // Real hardware keeps the write cursor a little ahead of playback,
             // wrapping like the play cursor does.
-            let write = if size > 0 {
-                (play + frame_bytes) % size
-            } else {
-                0
-            };
             ctx.memory.write(pdwCurrentWriteCursor, write);
         }
         DS_OK
@@ -864,29 +868,45 @@ pub mod IDirectSoundBuffer {
         pdwAudioBytes2: u32,
         dwFlags: DSBLOCK,
     ) -> u32 {
+        if ppvAudioPtr1 == 0 || pdwAudioBytes1 == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
+            pump(ctx);
+        }
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
 
-        let (offset, len) = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
-            (0, buffer.size)
+        let offset = if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
+            buffer.cursors().1
         } else {
-            let offset = dwOffset.min(buffer.size);
-            (offset, dwBytes.min(buffer.size - offset))
+            dwOffset
         };
-        // Some callers rely on getting null back for an empty region.
-        let addr = if len == 0 { 0 } else { buffer.addr + offset };
+        if offset > buffer.size {
+            return DSERR_INVALIDPARAM;
+        }
+        let len = if dwFlags.contains(DSBLOCK::ENTIREBUFFER) {
+            buffer.size
+        } else {
+            dwBytes.min(buffer.size)
+        };
+        let first = len.min(buffer.size - offset);
+        let second = len - first;
+        let base = buffer.addr;
         drop(state);
 
-        ctx.memory.write(ppvAudioPtr1, addr);
-        ctx.memory.write(pdwAudioBytes1, len);
-        // We never split a locked region, so the second one is always empty.
+        ctx.memory
+            .write(ppvAudioPtr1, if first == 0 { 0 } else { base + offset });
+        ctx.memory.write(pdwAudioBytes1, first);
         if ppvAudioPtr2 != 0 {
-            ctx.memory.write(ppvAudioPtr2, 0u32);
+            ctx.memory
+                .write(ppvAudioPtr2, if second == 0 { 0 } else { base });
         }
         if pdwAudioBytes2 != 0 {
-            ctx.memory.write(pdwAudioBytes2, 0u32);
+            ctx.memory
+                .write(pdwAudioBytes2, if ppvAudioPtr2 == 0 { 0 } else { second });
         }
         DS_OK
     }
