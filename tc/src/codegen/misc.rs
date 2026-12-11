@@ -70,7 +70,8 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 0, "source".to_string()));
                 self.line("}}");
             }
-            Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe => {
+            Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
+            | Setns | Seto | Setno | Setp | Setnp => {
                 self.line(self.set_op(instr, 0, format!("ctx.{}()", instr_name(instr))))
             }
 
