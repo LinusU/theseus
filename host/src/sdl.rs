@@ -292,7 +292,11 @@ impl MainThread {
                 sdl::hints::SDL_HINT_RENDER_VSYNC,
                 c"1".as_ptr(),
             ));
-            check(sdl::init::SDL_Init(if headless {
+            // A headless run has no sound unless THESEUS_AUDIO=device asks for it.
+            let audio = std::env::var("THESEUS_AUDIO").unwrap_or_default() == "device";
+            check(sdl::init::SDL_Init(if headless && audio {
+                sdl::init::SDL_INIT_EVENTS | sdl::init::SDL_INIT_AUDIO
+            } else if headless {
                 sdl::init::SDL_INIT_EVENTS
             } else {
                 sdl::init::SDL_INIT_VIDEO | sdl::init::SDL_INIT_AUDIO
