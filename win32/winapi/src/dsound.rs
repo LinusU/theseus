@@ -15,6 +15,9 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use runtime::{Context, Memory};
+
+mod spatial;
+pub use spatial::IDirectSound3DListener;
 use zerocopy::FromBytes;
 
 use crate::{dllexport::win32flags, heap::Heap, kernel32, locked_state::LockedState};
@@ -126,6 +129,7 @@ struct Buffer {
     cursor: f64,
     volume: i32,
     pan: i32,
+    listener: Option<spatial::Listener>,
 }
 
 impl Buffer {
@@ -466,6 +470,7 @@ pub mod IDirectSound {
                 cursor: 0.0,
                 volume: 0,
                 pan: 0,
+                listener: None,
             },
         );
         drop(state);
@@ -523,6 +528,7 @@ pub mod IDirectSound {
             cursor: 0.0,
             volume: original.volume,
             pan: original.pan,
+            listener: None,
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -598,8 +604,35 @@ pub mod IDirectSoundBuffer {
     ];
 
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppv: u32) -> u32 {
-        DSERR_INVALIDPARAM
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: crate::Ptr<u32>) -> u32 {
+        if ppv.write(&mut ctx.memory, 0).is_none() {
+            return DSERR_INVALIDPARAM;
+        }
+        let Some(iid) = crate::ole32::read_guid(ctx, riid) else {
+            return DSERR_INVALIDPARAM;
+        };
+        let mut state = lock();
+        let Some(buffer) = state.buffers.get_mut(&this) else {
+            return DSERR_INVALIDPARAM;
+        };
+        let address = match iid {
+            crate::ole32::IID_IUNKNOWN | spatial::IID_BUFFER => this,
+            spatial::IID_LISTENER
+                if buffer.primary && buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRL3D) =>
+            {
+                if buffer.listener.is_none() {
+                    buffer.listener = spatial::Listener::new(ctx, this);
+                }
+                let Some(listener) = &buffer.listener else {
+                    return 0x8007_000e; // E_OUTOFMEMORY
+                };
+                listener.address
+            }
+            _ => return 0x8000_4002, // E_NOINTERFACE
+        };
+        buffer.refs += 1;
+        ppv.write(&mut ctx.memory, address);
+        DS_OK
     }
 
     #[win32_derive::dllexport]
@@ -633,6 +666,14 @@ pub mod IDirectSoundBuffer {
             if buffer.addr != 0 && !shared {
                 state.heap().free(&mut ctx.memory, buffer.addr);
             }
+            drop(state);
+            let kernel32 = kernel32::lock();
+            if let Some(listener) = buffer.listener {
+                kernel32
+                    .process_heap
+                    .free(&mut ctx.memory, listener.address);
+            }
+            kernel32.process_heap.free(&mut ctx.memory, this);
         }
         0
     }
@@ -1044,11 +1085,15 @@ pub struct WAVEFORMATEX {
     pub cbSize: u16,
 }
 
-pub const VTABLES: [(&'static str, &[&str]); 2] = [
+pub const VTABLES: [(&'static str, &[&str]); 3] = [
     ("IDirectSound", IDirectSound::VTABLE_ENTRIES.as_slice()),
     (
         "IDirectSoundBuffer",
         IDirectSoundBuffer::VTABLE_ENTRIES.as_slice(),
+    ),
+    (
+        "IDirectSound3DListener",
+        IDirectSound3DListener::VTABLE_ENTRIES.as_slice(),
     ),
 ];
 
