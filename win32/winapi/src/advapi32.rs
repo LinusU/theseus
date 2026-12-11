@@ -70,10 +70,15 @@ impl Value {
 pub struct Registry {
     /// Full key path (root name plus subkeys, case-insensitive) => values by
     /// name (case-insensitive; the default value is the empty name).
-    keys: HashMap<String, BTreeMap<String, NamedValue>>,
+    keys: HashMap<String, RegistryKey>,
     /// Open key handles => key path.
     handles: HashMap<HKEY, String>,
     next_handle: HKEY,
+}
+
+struct RegistryKey {
+    path: String,
+    values: BTreeMap<String, NamedValue>,
 }
 
 struct NamedValue {
@@ -124,8 +129,40 @@ impl Registry {
             .any(|k| *k == path || k.starts_with(&format!("{path}\\")))
     }
 
+    fn ensure_key(&mut self, path: &str) -> &mut RegistryKey {
+        self.keys
+            .entry(normalize(path))
+            .or_insert_with(|| RegistryKey {
+                path: path.trim_matches('\\').to_owned(),
+                values: BTreeMap::new(),
+            })
+    }
+
+    fn direct_subkeys(&self, parent: &str) -> BTreeMap<&str, &str> {
+        let prefix = format!("{}\\", normalize(parent));
+        let mut children = BTreeMap::new();
+        for (path, key) in &self.keys {
+            let Some(remainder) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            let name = remainder.split('\\').next().unwrap();
+            let end = prefix.len() + name.len();
+            let spelling = self
+                .keys
+                .get(&path[..end])
+                .map_or(&key.path[prefix.len()..end], |key| {
+                    &key.path[prefix.len()..end]
+                });
+            children
+                .entry(name)
+                .and_modify(|previous| *previous = std::cmp::min(*previous, spelling))
+                .or_insert(spelling);
+        }
+        children
+    }
+
     pub fn set(&mut self, path: &str, name: &str, value: Value) {
-        let values = self.keys.entry(normalize(path)).or_default();
+        let values = &mut self.ensure_key(path).values;
         match values.entry(name.to_ascii_lowercase()) {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().value = value;
@@ -143,6 +180,7 @@ impl Registry {
         let entry = self
             .keys
             .get(&normalize(path))?
+            .values
             .get(&name.to_ascii_lowercase())?;
         Some(&entry.value)
     }
@@ -163,7 +201,7 @@ impl Registry {
                 continue;
             }
             if let Some(k) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                self.keys.entry(normalize(k)).or_default();
+                self.ensure_key(k);
                 key = Some(k.to_string());
                 continue;
             }
@@ -277,7 +315,7 @@ fn open_key(
             log::warn!("RegOpenKeyEx({path:?}): not found");
             return ERROR_FILE_NOT_FOUND;
         }
-        registry.keys.entry(normalize(&path)).or_default();
+        registry.ensure_key(&path);
     }
     let handle = registry.open(path);
     drop(lock);
@@ -427,6 +465,128 @@ fn copy_value(
 }
 
 #[win32_derive::dllexport]
+pub fn RegQueryInfoKeyA(
+    ctx: &mut Context,
+    key: HKEY,
+    class: Ptr<u8>,
+    class_len: Ptr<u32>,
+    reserved: u32,
+    subkeys: Ptr<u32>,
+    max_subkey: Ptr<u32>,
+    max_class: Ptr<u32>,
+    values: Ptr<u32>,
+    max_value_name: Ptr<u32>,
+    max_value_data: Ptr<u32>,
+    security: Ptr<u32>,
+    last_write: Ptr<u64>,
+) -> u32 {
+    let fits = |addr: u32, length: usize| {
+        addr == 0
+            || (addr >= 0x1000 && (addr as usize).saturating_add(length) <= ctx.memory.bytes.len())
+    };
+    let outputs = [
+        subkeys,
+        max_subkey,
+        max_class,
+        values,
+        max_value_name,
+        max_value_data,
+        security,
+    ];
+    if reserved != 0
+        || (class.addr != 0 && class_len.addr == 0)
+        || !fits(class.addr, 1)
+        || !fits(class_len.addr, 4)
+        || !fits(last_write.addr, 8)
+        || outputs.iter().any(|out| !fits(out.addr, 4))
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let guard = registry();
+    let registry = guard.as_ref().unwrap();
+    let Some(path) = registry.resolve(key, "") else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let keys = registry.direct_subkeys(&path);
+    let list = registry.keys.get(&normalize(&path)).map(|key| &key.values);
+    let longest_name = list
+        .into_iter()
+        .flat_map(|list| list.values().map(|value| value.name.len()))
+        .max()
+        .unwrap_or(0);
+    let longest_data = list
+        .into_iter()
+        .flat_map(|list| {
+            list.values().map(|value| match &value.value {
+                Value::Sz(s) => s.len() + 1,
+                Value::Dword(_) => 4,
+                Value::Binary(data) => data.len(),
+            })
+        })
+        .max()
+        .unwrap_or(0);
+    let sizes = [
+        keys.len(),
+        keys.values().map(|name| name.len()).max().unwrap_or(0),
+        0,
+        list.map_or(0, BTreeMap::len),
+        longest_name,
+        longest_data,
+        0,
+    ];
+    let class_buffer_full = class.addr != 0 && class_len.read(&ctx.memory) == Some(0);
+    if class.addr != 0 && !class_buffer_full {
+        class.write(&mut ctx.memory, 0);
+    }
+    if class_len.addr != 0 {
+        class_len.write(&mut ctx.memory, 0);
+    }
+    if last_write.addr != 0 {
+        last_write.write(&mut ctx.memory, 0);
+    }
+    for (out, size) in outputs.iter().zip(sizes) {
+        if out.addr != 0 {
+            out.write(&mut ctx.memory, size as u32);
+        }
+    }
+    if class_buffer_full {
+        ERROR_MORE_DATA
+    } else {
+        ERROR_SUCCESS
+    }
+}
+
+#[win32_derive::dllexport]
+pub fn RegEnumKeyA(ctx: &mut Context, key: HKEY, index: u32, name: Ptr<u8>, capacity: u32) -> u32 {
+    let lock = registry();
+    let registry = lock.as_ref().unwrap();
+    let Some(path) = registry.resolve(key, "") else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let children = registry.direct_subkeys(&path);
+    let Some(&child) = children.values().nth(index as usize) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    if capacity as usize <= child.len() {
+        return ERROR_MORE_DATA;
+    }
+    let addr = name.addr as usize;
+    let Some(out) = ctx
+        .memory
+        .bytes
+        .get_mut(addr..addr.saturating_add(child.len() + 1))
+    else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if addr < 0x1000 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    out[..child.len()].copy_from_slice(child.as_bytes());
+    out[child.len()] = 0;
+    ERROR_SUCCESS
+}
+
+#[win32_derive::dllexport]
 pub fn RegEnumValueA(
     ctx: &mut Context,
     hKey: HKEY,
@@ -453,7 +613,7 @@ pub fn RegEnumValueA(
     let Some(NamedValue { name, value }) = registry
         .keys
         .get(&normalize(&path))
-        .and_then(|values| values.values().nth(dwIndex as usize))
+        .and_then(|key| key.values.values().nth(dwIndex as usize))
     else {
         return ERROR_NO_MORE_ITEMS;
     };
@@ -600,7 +760,7 @@ pub fn RegDeleteValueA(ctx: &mut Context, hKey: HKEY, lpValueName: Ptr<u8>) -> u
     match registry
         .keys
         .get_mut(&normalize(&path))
-        .and_then(|values| values.remove(&name))
+        .and_then(|key| key.values.remove(&name))
     {
         Some(_) => ERROR_SUCCESS,
         None => ERROR_FILE_NOT_FOUND,
