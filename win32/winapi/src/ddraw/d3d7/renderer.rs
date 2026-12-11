@@ -298,10 +298,10 @@ pub(super) fn draw(
     if indices.iter().any(|&index| index >= count) {
         return DD::ERR_INVALIDPARAMS;
     }
-    let Some(triangles) = triangle_indices(primitive, &indices) else {
+    let Some((topology, primitives)) = primitive_indices(primitive, &indices) else {
         return DD::ERR_UNSUPPORTED;
     };
-    if triangles.is_empty() {
+    if primitives.is_empty() {
         return DD::OK;
     }
 
@@ -368,11 +368,13 @@ pub(super) fn draw(
         return DD::ERR_UNSUPPORTED;
     };
     drop(vertex_bytes);
-    let mut vertices = triangles
-        .into_iter()
+    let mut vertices = primitives
+        .iter()
+        .copied()
         .map(|index| decoded[index as usize])
         .collect::<Vec<_>>();
     let pipeline = gpu::PipelineKey {
+        topology,
         blend: (rs(27, 0) != 0).then(|| (rs(19, 2) as u8, rs(20, 1) as u8)),
         depth_test: (rs(7, 1) != 0).then(|| rs(23, 4) as u8),
         depth_write: rs(7, 1) != 0 && rs(14, 1) != 0,
@@ -461,26 +463,35 @@ fn guest_bytes<'a>(mem: &'a Memory, addr: u32, count: u32, stride: u32) -> Optio
     mem.bytes.get(addr as usize..end as usize)
 }
 
-fn triangle_indices(primitive: u32, indices: &[u32]) -> Option<Vec<u32>> {
-    let mut result = Vec::new();
-    match primitive {
-        4 => result.extend_from_slice(&indices[..indices.len() / 3 * 3]),
+fn primitive_indices(primitive: u32, indices: &[u32]) -> Option<(gpu::Topology, Cow<'_, [u32]>)> {
+    use gpu::Topology::*;
+    let (topology, vertices) = match primitive {
+        1 => (Points, Cow::Borrowed(indices)),
+        2 => (Lines, Cow::Borrowed(&indices[..indices.len() / 2 * 2])),
+        3 => (
+            Lines,
+            Cow::Owned(indices.windows(2).flatten().copied().collect()),
+        ),
+        4 => (Triangles, Cow::Borrowed(&indices[..indices.len() / 3 * 3])),
         5 => {
-            for (i, triangle) in indices.windows(3).enumerate() {
+            let triangles = indices.windows(3).enumerate().flat_map(|(i, triangle)| {
                 let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
-                result.extend(if i % 2 == 0 { [a, b, c] } else { [b, a, c] });
-            }
+                if i % 2 == 0 { [a, b, c] } else { [b, a, c] }
+            });
+            (Triangles, Cow::Owned(triangles.collect()))
         }
         6 => {
+            let mut triangles = Vec::new();
             if let Some((&first, ring)) = indices.split_first() {
                 for edge in ring.windows(2) {
-                    result.extend([first, edge[0], edge[1]]);
+                    triangles.extend([first, edge[0], edge[1]]);
                 }
             }
+            (Triangles, Cow::Owned(triangles))
         }
         _ => return None,
-    }
-    Some(result)
+    };
+    Some((topology, vertices))
 }
 
 fn int(bytes: &[u8], offset: usize) -> u32 {

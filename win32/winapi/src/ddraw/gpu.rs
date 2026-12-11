@@ -128,9 +128,17 @@ fn alpha_passes(func: u32, a: f32, r: f32) -> bool {
 }
 "#;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Topology {
+    Points,
+    Lines,
+    Triangles,
+}
+
 /// Render state that needs its own pipeline.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PipelineKey {
+    pub topology: Topology,
     /// D3DBLEND_* source and destination factors, when blending.
     pub blend: Option<(u8, u8)>,
     /// D3DCMP_* depth test, when depth testing.
@@ -144,6 +152,7 @@ pub struct PipelineKey {
 impl PipelineKey {
     /// Overwrite everything a draw covers: for clears and uploads.
     pub const REPLACE: PipelineKey = PipelineKey {
+        topology: Topology::Triangles,
         blend: None,
         depth_test: None,
         depth_write: false,
@@ -170,7 +179,7 @@ impl SamplerKey {
     };
 }
 
-/// A run of vertices (three per triangle) drawn with one state.
+/// A run of vertices drawn with one state.
 #[derive(Clone)]
 pub struct Batch {
     pub pipeline: PipelineKey,
@@ -533,13 +542,18 @@ impl Gpu {
                     })],
                 }),
                 primitive: wgpu::PrimitiveState {
+                    topology: match key.topology {
+                        Topology::Points => wgpu::PrimitiveTopology::PointList,
+                        Topology::Lines => wgpu::PrimitiveTopology::LineList,
+                        Topology::Triangles => wgpu::PrimitiveTopology::TriangleList,
+                    },
                     // Both name the winding as it appears on screen, so D3D's
                     // counter-clockwise is wgpu's too (the y flip into clip
                     // space doesn't change the picture).
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: match key.cull {
-                        2 => Some(wgpu::Face::Back),  // D3DCULL_CW
-                        3 => Some(wgpu::Face::Front), // D3DCULL_CCW
+                    cull_mode: match (key.topology, key.cull) {
+                        (Topology::Triangles, 2) => Some(wgpu::Face::Back), // D3DCULL_CW
+                        (Topology::Triangles, 3) => Some(wgpu::Face::Front), // D3DCULL_CCW
                         _ => None,
                     },
                     ..Default::default()
