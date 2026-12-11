@@ -248,3 +248,9 @@ pub fn waveOutWrite(_ctx: &mut Context, _hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     state.sender.send(pwh).unwrap();
     MMSYSERR_NOERROR
 }
+
+/// No microphone.
+#[win32_derive::dllexport]
+pub fn waveInGetNumDevs(_ctx: &mut Context) -> u32 {
+    0
+}
