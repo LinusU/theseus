@@ -28,6 +28,8 @@ pub struct Window {
 #[derive(Clone, Copy)]
 struct WindowGeometry {
     hwnd: HWND,
+    thread_id: u32,
+    focused: bool,
     origin: POINT,
     width: u32,
     height: u32,
@@ -147,7 +149,7 @@ impl std::fmt::Debug for CW {
 }
 
 impl State {
-    fn create_window(&self, args: CreateWindowArgs) -> HWND {
+    fn create_window(&self, ctx: &Context, args: CreateWindowArgs) -> HWND {
         let width = args.width.unwrap_or(640);
         let height = args.height.unwrap_or(480);
 
@@ -172,6 +174,8 @@ impl State {
         self.message_queue.borrow_mut().window = Some(window);
         *WINDOW_GEOMETRY.lock().unwrap() = Some(WindowGeometry {
             hwnd,
+            thread_id: ctx.thread_id,
+            focused: false,
             origin,
             width,
             height,
@@ -197,16 +201,19 @@ pub fn CreateWindowExA(
     _lpParam: Ptr<()>,
 ) -> HWND {
     let name = ctx.memory.read_str(lpWindowName.addr);
-    state().create_window(CreateWindowArgs {
-        name: name.into(),
-        x: X,
-        y: Y,
-        width: nWidth.value(),
-        height: nHeight.value(),
-        style: dwStyle,
-        ex_style: dwExStyle,
-        menu: hMenu,
-    })
+    state().create_window(
+        ctx,
+        CreateWindowArgs {
+            name: name.into(),
+            x: X,
+            y: Y,
+            width: nWidth.value(),
+            height: nHeight.value(),
+            style: dwStyle,
+            ex_style: dwExStyle,
+            menu: hMenu,
+        },
+    )
 }
 
 #[win32_derive::dllexport]
@@ -226,20 +233,31 @@ pub fn CreateWindowExW(
     _lpParam: Ptr<()>,
 ) -> HWND {
     let name = ctx.memory.read_wstr(lpWindowName.addr);
-    state().create_window(CreateWindowArgs {
-        name: name.to_string_lossy(),
-        x: X,
-        y: Y,
-        width: nWidth.value(),
-        height: nHeight.value(),
-        style: dwStyle,
-        ex_style: dwExStyle,
-        menu: hMenu,
-    })
+    state().create_window(
+        ctx,
+        CreateWindowArgs {
+            name: name.to_string_lossy(),
+            x: X,
+            y: Y,
+            width: nWidth.value(),
+            height: nHeight.value(),
+            style: dwStyle,
+            ex_style: dwExStyle,
+            menu: hMenu,
+        },
+    )
 }
 
 #[win32_derive::dllexport]
-pub fn DestroyWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
+pub fn DestroyWindow(_ctx: &mut Context, hWnd: HWND) -> bool {
+    if let Some(window) = WINDOW_GEOMETRY
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|window| window.hwnd == hWnd)
+    {
+        window.focused = false;
+    }
     stub!(true)
 }
 
@@ -247,12 +265,28 @@ pub fn DestroyWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
 pub fn ShowWindow(
     _ctx: &mut Context,
     hWnd: HWND,
-    _nCmdShow: u32, /* SHOW_WINDOW_CMD */
+    nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
-    // The window comes up focused; games often wait for activation before
-    // running their main loop.
+    // The guest has one top-level window and one input queue.
+    let mut geometry = WINDOW_GEOMETRY.lock().unwrap();
+    let Some(window) = geometry.as_mut().filter(|window| window.hwnd == hWnd) else {
+        return false;
+    };
+    let shown = nCmdShow != 0;
+    let activate = shown && !matches!(nCmdShow, 4 | 7 | 8);
+    let was_focused = window.focused;
+    if activate || !shown {
+        window.focused = shown;
+    }
+    drop(geometry);
     use super::message::{WM, post_message};
-    post_message(hWnd, WM::SHOWWINDOW as u32, 1, 0);
+    post_message(hWnd, WM::SHOWWINDOW as u32, shown as u32, 0);
+    if !activate {
+        if !shown && was_focused {
+            post_message(hWnd, WM::KILLFOCUS as u32, 0, 0);
+        }
+        return true;
+    }
     post_message(hWnd, WM::ACTIVATEAPP as u32, 1, 0);
     post_message(hWnd, WM::ACTIVATE as u32, 1, 0); // WA_ACTIVE
     post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
@@ -334,8 +368,41 @@ pub fn DefWindowProcW(
 }
 
 #[win32_derive::dllexport]
-pub fn SetFocus(_ctx: &mut Context, _hWnd: HWND) -> HWND {
-    stub!(HWND::null())
+pub fn SetFocus(ctx: &mut Context, hWnd: HWND) -> HWND {
+    let mut geometry = WINDOW_GEOMETRY.lock().unwrap();
+    let Some(window) = geometry
+        .as_mut()
+        .filter(|window| window.thread_id == ctx.thread_id)
+    else {
+        return HWND::null();
+    };
+    let focused = hWnd == window.hwnd;
+    if !focused && !hWnd.is_null() {
+        kernel32::SetLastError(ctx, 1400); // ERROR_INVALID_WINDOW_HANDLE
+        return HWND::null();
+    }
+    let previous = if window.focused {
+        window.hwnd
+    } else {
+        HWND::null()
+    };
+    let hwnd = window.hwnd;
+    window.focused = focused;
+    drop(geometry);
+    if previous != hWnd {
+        let message = if focused { WM::SETFOCUS } else { WM::KILLFOCUS };
+        super::SendMessageA(ctx, hwnd, message as u32, 0, 0);
+    }
+    previous
+}
+
+#[win32_derive::dllexport]
+pub fn GetFocus(ctx: &mut Context) -> HWND {
+    WINDOW_GEOMETRY
+        .lock()
+        .unwrap()
+        .filter(|window| window.focused && window.thread_id == ctx.thread_id)
+        .map_or_else(HWND::null, |window| window.hwnd)
 }
 
 #[repr(C)]

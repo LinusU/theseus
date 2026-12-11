@@ -56,6 +56,7 @@ pub fn RegisterWindowMessageW(ctx: &mut Context, name: Ptr<u16>) -> u32 {
 pub enum WM {
     ACTIVATE = 0x6,
     SETFOCUS = 0x7,
+    KILLFOCUS = 0x8,
     PAINT = 0xf,
     QUIT = 0x12,
     SHOWWINDOW = 0x18,
