@@ -461,3 +461,39 @@ pub fn FormatMessageA(
     ctx.memory.write::<u8>(out + len, 0);
     len
 }
+
+#[win32_derive::dllexport]
+pub fn MulDiv(_ctx: &mut Context, nNumber: i32, nNumerator: i32, nDenominator: i32) -> i32 {
+    if nDenominator == 0 {
+        return -1;
+    }
+    // Rounded half away from zero, as Windows does.
+    let product = nNumber as i64 * nNumerator as i64;
+    let (d, half) = (nDenominator as i64, (nDenominator as i64).abs() / 2);
+    let rounded = if (product < 0) != (d < 0) {
+        (product - half * d.signum()) / d
+    } else {
+        (product + half * d.signum()) / d
+    };
+    i32::try_from(rounded).unwrap_or(-1)
+}
+
+#[win32_derive::dllexport]
+pub fn IsValidCodePage(_ctx: &mut Context, CodePage: u32) -> bool {
+    matches!(CodePage, 437 | 850 | 1252 | 65001)
+}
+
+#[win32_derive::dllexport]
+pub fn IsValidLocale(_ctx: &mut Context, Locale: u32, _dwFlags: u32) -> bool {
+    Locale & 0x3ff == 0x09 // English, the only language the guest speaks
+}
+
+#[win32_derive::dllexport]
+pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: bool) -> bool {
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn Beep(_ctx: &mut Context, _dwFreq: u32, _dwDuration: u32) -> bool {
+    true
+}
