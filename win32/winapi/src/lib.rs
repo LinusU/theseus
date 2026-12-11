@@ -75,8 +75,21 @@ pub use host::read_timestamp_counter;
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
 
-/// Size of the flat Win32 guest address space.
+/// Default size of the flat Win32 guest address space.
 pub const GUEST_MEMORY_SIZE: u32 = 256 << 20;
+
+fn guest_memory_size() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(value) = std::env::var_os("THESEUS_GUEST_MEMORY_MB") {
+        let size = value.to_str().and_then(|value| value.parse::<u32>().ok());
+        // Keep sizes and exclusive ends representable by the 32-bit guest.
+        if let Some(size) = size.filter(|size| (256..=2048).contains(size)) {
+            return (size << 20) as usize;
+        }
+        log::warn!("THESEUS_GUEST_MEMORY_MB must be a number from 256 to 2048");
+    }
+    GUEST_MEMORY_SIZE as usize
+}
 
 pub fn load(exe: &EXEData) -> Context {
     host::init();
@@ -84,7 +97,7 @@ pub fn load(exe: &EXEData) -> Context {
 
     // Room for the program's image, its heaps and the flat pool games of this
     // era carve out for themselves.
-    let mut memory = Memory::leak_new(GUEST_MEMORY_SIZE as usize);
+    let mut memory = Memory::leak_new(guest_memory_size());
 
     kernel32::init_state(exe.image_base, exe.resources.clone());
 
