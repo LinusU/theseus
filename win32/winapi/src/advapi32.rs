@@ -206,7 +206,12 @@ impl Registry {
         let mut key: Option<String> = None;
         for line in text.lines() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with(';') || line.starts_with("Windows Registry") {
+            // Either header: regedit's own, or the older REGEDIT4.
+            if line.is_empty()
+                || line.starts_with(';')
+                || line.starts_with("Windows Registry")
+                || line == "REGEDIT4"
+            {
                 continue;
             }
             if let Some(k) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
