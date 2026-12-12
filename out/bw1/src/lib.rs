@@ -5,7 +5,7 @@ mod generated;
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "serve") {
-        winapi::serve::stdio(&generated::EXEDATA);
+        winapi::serve::stdio(&generated::EXEDATA, generated::PROBES);
     }
     winapi::run(&generated::EXEDATA);
 }

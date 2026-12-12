@@ -11,11 +11,18 @@
 //!   the registry; `overlay` takes the guest's file writes and its registry
 //!   changes (see `THESEUS_OVERLAY`); `audio: "device"` plays its sound.
 //! - `run {seconds, until_present?}`: let the guest run for up to `seconds` of
-//!   its own time, or until it presents a frame. Replies with `virtual_s`,
-//!   `frames_presented` and `stop`: `"Halted"`, `{"Exited": {"code"}}` or null.
+//!   its own time, or until it presents a frame or reaches a breakpoint.
+//!   Replies with `virtual_s`, `frames_presented` and
+//!   `stop`: `"Halted"`, `{"Exited": {"code"}}`, `{"Breakpoint": {"addr"}}` or
+//!   null.
+//! - `breakpoint.add {addr}`, `breakpoint.remove {addr}`: stop the guest before
+//!   the instruction at `addr`, which must have been translated with
+//!   `tc --probe`.
+//! - `regs.get`: the registers of the guest stopped at a breakpoint.
 //! - `state`: `virtual_s`, `frames_presented`, and `halt`, why the guest stopped.
 //! - `report`: the same, for keeping when the guest halts.
 //! - `memory.read {addr, len}`: guest memory as `hex`.
+//! - `memory.write {addr, hex}`: change guest memory.
 //! - `input {events}`: queue `mouse_move {x, y}`, `mouse_button {button: 0 left,
 //!   1 right, 2 middle, down}`, `wheel {delta}` and `key {vk, scan, extended, down}`.
 //! - `screenshot`: the last presented frame, as `width`, `height` and RGBA
@@ -23,6 +30,7 @@
 //! - `shutdown`: end the process.
 
 use std::{
+    collections::BTreeSet,
     io::{BufRead, Write},
     sync::{Condvar, Mutex, MutexGuard},
     time::Duration,
@@ -45,6 +53,17 @@ struct Control {
     /// The last presented frame: RGBA pixels, width, height.
     frame: Option<(Vec<u8>, u32, u32)>,
     stop: Option<Stop>,
+    /// Instructions the guest stops before.
+    breakpoints: BTreeSet<u32>,
+    /// The breakpoint the guest is stopped at, until it runs again.
+    at: Option<Break>,
+}
+
+struct Break {
+    addr: u32,
+    regs: Value,
+    /// No `run` has said so yet.
+    unreported: bool,
 }
 
 static CONTROL: Mutex<Control> = Mutex::new(Control {
@@ -53,6 +72,8 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
     frames: 0,
     frame: None,
     stop: None,
+    breakpoints: BTreeSet::new(),
+    at: None,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -92,6 +113,27 @@ fn on_present(pixels: &[u8], width: u32, height: u32) {
     hold(ctl);
 }
 
+fn on_probe(ctx: &mut runtime::Context, addr: u32) {
+    let mut ctl = control();
+    if !ctl.breakpoints.contains(&addr) {
+        return;
+    }
+    let r = &ctx.cpu.regs;
+    let regs = json!({
+        "eax": r.eax, "ecx": r.ecx, "edx": r.edx, "ebx": r.ebx,
+        "esp": r.esp, "ebp": r.ebp, "esi": r.esi, "edi": r.edi,
+        "eip": addr,
+    });
+    ctl.at = Some(Break {
+        addr,
+        regs,
+        unreported: true,
+    });
+    ctl.running = false;
+    CHANGED.notify_all();
+    hold(ctl);
+}
+
 /// The guest has stopped for good: hold this thread forever.
 fn end(stop: Stop) -> ! {
     let mut ctl = control();
@@ -109,14 +151,15 @@ fn virtual_s() -> f64 {
 }
 
 /// Serve requests on stdio for `exe`, which runs on the calling thread once
-/// opened. Does not return.
-pub fn stdio(exe: &'static EXEData) -> ! {
+/// opened. `probes` are the instructions it was translated with `--probe` at,
+/// the ones breakpoints can be put on. Does not return.
+pub fn stdio(exe: &'static EXEData, probes: &'static [u32]) -> ! {
     let replies = reply_stream();
     let (opened_tx, opened_rx) = std::sync::mpsc::channel::<Value>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<usize, String>>();
     std::thread::Builder::new()
         .name("serve".into())
-        .spawn(move || serve(replies, opened_tx, ready_rx))
+        .spawn(move || serve(replies, probes, opened_tx, ready_rx))
         .unwrap();
 
     let params = opened_rx.recv().unwrap_or_else(|_| std::process::exit(0));
@@ -128,6 +171,7 @@ pub fn stdio(exe: &'static EXEData) -> ! {
     }
     let mut ctx = crate::load(exe);
     host::control::set_present_hook(Box::new(on_present));
+    runtime::set_probe(on_probe);
     host::control::set_exit_hook(Box::new(|code| end(Stop::Exited(code))));
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -213,6 +257,7 @@ fn reply_stream() -> std::fs::File {
 
 fn serve(
     mut stdout: std::fs::File,
+    probes: &[u32],
     opened: std::sync::mpsc::Sender<Value>,
     ready: std::sync::mpsc::Receiver<Result<usize, String>>,
 ) {
@@ -254,6 +299,28 @@ fn serve(
             )),
             "state" | "report" => Ok(state()),
             "memory.read" => read(memory.unwrap(), params),
+            "memory.write" => write(memory.unwrap(), params),
+            "breakpoint.add" => match params["addr"].as_u64().map(|a| a as u32) {
+                Some(addr) if probes.contains(&addr) => {
+                    control().breakpoints.insert(addr);
+                    Ok(json!({}))
+                }
+                Some(addr) => Err(format!(
+                    "breakpoint.add: {addr:#x} was not translated with --probe"
+                )),
+                None => Err("breakpoint.add: needs addr".into()),
+            },
+            "breakpoint.remove" => match params["addr"].as_u64() {
+                Some(addr) => {
+                    let removed = control().breakpoints.remove(&(addr as u32));
+                    Ok(json!({ "removed": removed }))
+                }
+                None => Err("breakpoint.remove: needs addr".into()),
+            },
+            "regs.get" => match &control().at {
+                Some(at) => Ok(json!({ "regs": at.regs })),
+                None => Err("regs.get: the guest is not at a breakpoint".into()),
+            },
             "input" => {
                 for event in params["events"].as_array().into_iter().flatten() {
                     input.deliver(event);
@@ -290,11 +357,16 @@ fn run(seconds: f64, until_present: bool) -> Value {
     let deadline = virtual_s() + seconds;
     let mut ctl = control();
     let frames = ctl.frames;
-    ctl.running = true;
-    ctl.until_present = until_present;
-    CHANGED.notify_all();
+    // The guest went on after the last run to a breakpoint: that is where this
+    // one stops.
+    if !ctl.at.as_ref().is_some_and(|at| at.unreported) {
+        ctl.at = None;
+        ctl.running = true;
+        ctl.until_present = until_present;
+        CHANGED.notify_all();
+    }
     loop {
-        if ctl.stop.is_some() || (until_present && ctl.frames != frames) {
+        if ctl.stop.is_some() || ctl.at.is_some() || (until_present && ctl.frames != frames) {
             break;
         }
         let left = deadline - virtual_s();
@@ -309,10 +381,15 @@ fn run(seconds: f64, until_present: bool) -> Value {
     // Out of time without a frame: the guest holds at its next one.
     ctl.running = false;
     ctl.until_present = true;
-    let stop = match &ctl.stop {
-        None => Value::Null,
-        Some(Stop::Exited(code)) => json!({ "Exited": { "code": code } }),
-        Some(Stop::Halted(_)) => json!("Halted"),
+    let ctl = &mut *ctl;
+    let stop = match (&ctl.stop, &mut ctl.at) {
+        (Some(Stop::Exited(code)), _) => json!({ "Exited": { "code": code } }),
+        (Some(Stop::Halted(_)), _) => json!("Halted"),
+        (None, Some(at)) => {
+            at.unreported = false;
+            json!({ "Breakpoint": { "addr": at.addr } })
+        }
+        (None, None) => Value::Null,
     };
     json!({ "virtual_s": virtual_s(), "frames_presented": ctl.frames, "stop": stop })
 }
@@ -358,6 +435,41 @@ fn read(memory: usize, params: &Value) -> Result<Value, String> {
         })
         .collect();
     Ok(json!({ "hex": hex }))
+}
+
+fn write(memory: usize, params: &Value) -> Result<Value, String> {
+    let (Some(addr), Some(hex)) = (params["addr"].as_u64(), params["hex"].as_str()) else {
+        return Err("memory.write: needs addr and hex".into());
+    };
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let bytes = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [hi, lo] => Some(digit(*hi)? << 4 | digit(*lo)?),
+            _ => None,
+        })
+        .collect::<Option<Vec<u8>>>()
+        .ok_or("memory.write: hex is not whole bytes of hex digits")?;
+    let size = crate::guest_memory_size() as u64;
+    if addr
+        .checked_add(bytes.len() as u64)
+        .is_none_or(|end| end > size)
+    {
+        return Err(format!(
+            "memory.write: {addr:#x}+{:#x} is outside guest memory",
+            bytes.len()
+        ));
+    }
+    // Safety: as in `read`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (memory + addr as usize) as *mut u8,
+            bytes.len(),
+        );
+    }
+    Ok(json!({ "written": bytes.len() }))
 }
 
 fn base64(data: &[u8]) -> String {
