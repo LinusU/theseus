@@ -13,6 +13,9 @@ args=(
     --scan-memory
     # Imports Theseus does not implement; they stop the program if called.
     --deferred-imports-file out/bw1/deferred-imports.txt
+    # Where unreal-bw1 stops the game to drive its camera: the call of
+    # LH3DTech::UpdateCamera in GCamera::Update.
+    --probe 442622
 )
 # In load order: each after the DLLs it imports.
 # The plug-ins the game loads at runtime are linked in too, for LoadLibrary to find.
