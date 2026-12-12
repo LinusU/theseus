@@ -209,6 +209,9 @@ pub struct CodeGen<'a> {
     mem: &'a Memory,
     blocks: &'a HashMap<u32, Block>,
     trace: bool,
+    /// Instructions to call `runtime::probe` before, and those it was emitted for.
+    probes: &'a std::collections::BTreeSet<u32>,
+    probed: std::collections::BTreeSet<u32>,
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
@@ -225,6 +228,8 @@ impl<'a> CodeGen<'a> {
             mem: &state.mem,
             blocks: &state.blocks,
             trace,
+            probes: &state.probes,
+            probed: Default::default(),
             unknown: Default::default(),
             references: Vec::new(),
             buf: Default::default(),
@@ -327,6 +332,11 @@ impl<'a> CodeGen<'a> {
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
                 let dead = Self::dead_arithmetic_flags(instrs);
                 for (instr, dead) in instrs.iter().zip(dead) {
+                    let ip = instr.iced.ip32();
+                    if self.probes.contains(&ip) {
+                        self.line(format!("runtime::probe(ctx, {ip:#x});"));
+                        self.probed.insert(ip);
+                    }
                     if self.trace {
                         match self.module {
                             Module::DOS(_) => {
@@ -641,6 +651,9 @@ regs.esp = {stack_pointer:#x};
         self.gen_init();
 
         let parts = self.gen_blocks(outdir)?;
+        if let Some(missed) = self.probes.difference(&self.probed).next() {
+            bail!("--probe {missed:x}: no instruction starts there");
+        }
 
         // TODO: split EXEDATA into DOS/Windows.
         let resources = match self.module {
@@ -665,6 +678,11 @@ regs.esp = {stack_pointer:#x};
             res_start = resources.start,
             res_end = resources.end,
             entry_point = entry_point.name(),
+        ));
+
+        self.line(format!(
+            "/// The instructions translated with `--probe`.\npub const PROBES: &[u32] = &{:?};\n",
+            self.probes.iter().collect::<Vec<_>>()
         ));
 
         std::fs::create_dir_all(format!("{outdir}/src"))?;

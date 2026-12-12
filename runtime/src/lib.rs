@@ -45,6 +45,21 @@ pub fn log_missing_addr(addr: u32) {
     }
 }
 
+static PROBE: std::sync::OnceLock<fn(&mut Context, u32)> = std::sync::OnceLock::new();
+
+/// Have `f` called with the address whenever the guest reaches an instruction
+/// translated with `tc --probe`. Only the first call takes effect.
+pub fn set_probe(f: fn(&mut Context, u32)) {
+    let _ = PROBE.set(f);
+}
+
+/// Called by generated code before an instruction translated with `--probe`.
+pub fn probe(ctx: &mut Context, addr: u32) {
+    if let Some(f) = PROBE.get() {
+        f(ctx, addr);
+    }
+}
+
 /// Called by generated code for a statically-known jump target that the
 /// analysis didn't produce a block for.
 pub fn unknown_block(addr: u32) -> Cont {

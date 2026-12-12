@@ -92,6 +92,10 @@ struct Args {
     #[argh(option, long = "extern", from_str_fn(parse_extern))]
     externs: Vec<(IP, Option<String>)>,
 
+    /// address of an instruction to let the host stop the guest before (repeatable)
+    #[argh(option, from_str_fn(parse_hex))]
+    probe: Vec<u32>,
+
     /// emit output that traces each basic block as it's executed
     #[argh(switch)]
     trace: bool,
@@ -102,6 +106,7 @@ fn run() -> anyhow::Result<()> {
     let args: Args = argh::from_env();
 
     let mut state = tc::State::default();
+    state.probes = args.probe.iter().copied().collect();
 
     if let Some(path) = &args.symbols_csv {
         state.load_symbols(std::fs::File::open(path)?)?;

@@ -124,6 +124,9 @@ pub struct State {
     pub deferred_imports: HashSet<String>,
     pub blocks: HashMap<u32, Block>,
     pub report: gather::Report,
+    /// Instructions to call `runtime::probe` before, so a host can stop the
+    /// guest there.
+    pub probes: std::collections::BTreeSet<u32>,
 }
 
 impl Default for State {
@@ -135,6 +138,7 @@ impl Default for State {
             deferred_imports: Default::default(),
             blocks: Default::default(),
             report: Default::default(),
+            probes: Default::default(),
         }
     }
 }
