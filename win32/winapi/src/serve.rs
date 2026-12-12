@@ -9,7 +9,8 @@
 //! - `open {root, reg?, overlay?, audio?}`: get ready to run in `root`, the
 //!   directory that is the guest's C: drive. `reg` lists `.reg` files that seed
 //!   the registry; `overlay` takes the guest's file writes and its registry
-//!   changes (see `THESEUS_OVERLAY`); `audio: "device"` plays its sound.
+//!   changes (see `THESEUS_OVERLAY`), a temporary directory if not given;
+//!   `audio: "device"` plays its sound.
 //! - `run {seconds, until_present?}`: let the guest run for up to `seconds` of
 //!   its own time, or until it presents a frame or reaches a breakpoint.
 //!   Replies with `virtual_s`, `frames_presented`, `cursor {x, y, sets}` (where
@@ -211,15 +212,15 @@ fn configure(params: &Value) -> Result<(), String> {
         if params["audio"].as_str() == Some("device") {
             std::env::set_var("THESEUS_AUDIO", "device");
         }
-        if let Some(overlay) = params["overlay"].as_str() {
-            std::fs::create_dir_all(overlay).map_err(|e| format!("{overlay}: {e}"))?;
-            let files = std::path::Path::new(overlay).join("files");
-            std::env::set_var("THESEUS_OVERLAY", &files);
-            std::env::set_var(
-                "THESEUS_REGISTRY_STATE",
-                std::path::Path::new(overlay).join("registry.reg"),
-            );
-        }
+        // Without an overlay of its own the guest writes to a passing one,
+        // never to `root`.
+        let overlay = match params["overlay"].as_str() {
+            Some(overlay) => std::path::PathBuf::from(overlay),
+            None => std::env::temp_dir().join(format!("theseus-overlay-{}", std::process::id())),
+        };
+        std::fs::create_dir_all(&overlay).map_err(|e| format!("{}: {e}", overlay.display()))?;
+        std::env::set_var("THESEUS_OVERLAY", overlay.join("files"));
+        std::env::set_var("THESEUS_REGISTRY_STATE", overlay.join("registry.reg"));
         let reg: Vec<&str> = params["reg"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_str).collect())
