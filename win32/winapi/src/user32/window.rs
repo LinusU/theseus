@@ -827,7 +827,23 @@ pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // GetCursorPos and DirectInput's relative motion consistent with each other.
     let point = POINT { x: X, y: Y }.sub(screen_origin());
     user32::lock_input().mouse.warp(point.x, point.y);
+    CURSOR_SETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// How many times the guest has put the cursor somewhere with `SetCursorPos`.
+static CURSOR_SETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where the cursor is on the screen, and how many times the guest has put it
+/// somewhere itself.
+pub(crate) fn cursor() -> (i32, i32, u64) {
+    let origin = screen_origin();
+    let input = user32::lock_input();
+    (
+        input.mouse.x + origin.x,
+        input.mouse.y + origin.y,
+        CURSOR_SETS.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 #[win32_derive::dllexport]

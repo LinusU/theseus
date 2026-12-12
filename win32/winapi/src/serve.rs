@@ -12,7 +12,8 @@
 //!   changes (see `THESEUS_OVERLAY`); `audio: "device"` plays its sound.
 //! - `run {seconds, until_present?}`: let the guest run for up to `seconds` of
 //!   its own time, or until it presents a frame or reaches a breakpoint.
-//!   Replies with `virtual_s`, `frames_presented` and
+//!   Replies with `virtual_s`, `frames_presented`, `cursor {x, y, sets}` (where
+//!   the cursor is, and how often the guest has put it somewhere itself) and
 //!   `stop`: `"Halted"`, `{"Exited": {"code"}}`, `{"Breakpoint": {"addr"}}` or
 //!   null.
 //! - `breakpoint.add {addr}`, `breakpoint.remove {addr}`: stop the guest before
@@ -391,7 +392,13 @@ fn run(seconds: f64, until_present: bool) -> Value {
         }
         (None, None) => Value::Null,
     };
-    json!({ "virtual_s": virtual_s(), "frames_presented": ctl.frames, "stop": stop })
+    let (x, y, sets) = crate::user32::cursor();
+    json!({
+        "virtual_s": virtual_s(),
+        "frames_presented": ctl.frames,
+        "stop": stop,
+        "cursor": { "x": x, "y": y, "sets": sets },
+    })
 }
 
 fn state() -> Value {
